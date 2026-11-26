@@ -10,11 +10,15 @@ import "../ptree"
 
 TREE_WIDE_MIN :: 40 // narrower panes drop the UP column; the detail line still has it
 
+// Monotonic time for the process model: CPU %, rerank cadence, and navigation holds.
+mono_ns :: proc(app: ^App) -> i64 {
+	return i64(time.tick_diff(app.t0, time.tick_now())) + 1 // > 0: 0 means "never"
+}
+
 sample_procs :: proc(app: ^App) {
 	app.procs_ok = collect(&app.col, &app.snap)
 	if app.procs_ok {
-		now_ns := i64(time.tick_diff(app.t0, time.tick_now())) + 1 // > 0: 0 means "no sample"
-		ptree.update(&app.tree, app.snap[:], now_ns, time.to_unix_nanoseconds(time.now()) / 1000)
+		ptree.update(&app.tree, app.snap[:], mono_ns(app), time.to_unix_nanoseconds(time.now()) / 1000)
 		if app.searching {
 			ptree.search_refresh(&app.tree, &app.search)
 		}
@@ -328,6 +332,7 @@ handle_search_key :: proc(app: ^App, ch: c.int) {
 	case nc.KEY_ENTER, '\n', '\r':
 		if ptree.search_enter(t, s) {
 			app.searching = false
+			ptree.navigated(t, mono_ns(app)) // the revealed row holds its place
 		}
 	case nc.KEY_RIGHT:
 		ptree.search_right(t, s)

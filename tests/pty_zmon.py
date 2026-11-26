@@ -394,6 +394,29 @@ def ordered(vals, key):
     return all(a >= b for a, b in zip(known, known[1:])) and all(v == "-" for v in vals[first_unknown:])
 
 
+def sort_now(key, header, _unused):
+    """Press key and capture before the next 1 s refresh; retry up to 5 times."""
+    for tries in range(1, 6):
+        keys(key)
+        wait_for(lambda s: re.search(header, s) is not None, timeout=1)
+        lines, _ = cap_marked()
+        _, rows = list_rows(lines)
+        if rows and ordered([r[1] for r in rows] if "CPU ↓" in header else [r[2] for r in rows], float if "CPU ↓" in header else to_bytes):
+            return lines, rows, tries
+        time.sleep(0.3)
+    return lines, rows, tries
+
+
+def order_of(rows):
+    return [r[0] for r in rows]
+
+
+def common_order(a, b):
+    """Names unique in both lists and in both, in each list's order."""
+    common = {n for n in a if a.count(n) == 1 and b.count(n) == 1}
+    return [n for n in a if n in common], [n for n in b if n in common]
+
+
 def sort_checks():
     """Flat list, sort keys, and the list/tree toggle, with the runner's /bin/sleep child."""
     pfx = start(100, 30, "sort", kid=True)
@@ -405,16 +428,39 @@ def sort_checks():
         h, rows = list_rows(lines)
         record("sort: starts as a flat list, MEM ↓ in the header", h is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", lines[h]) is not None
                and not any(re.match(r"^ *[▸▾] ", l) for l in lines[h + 1:]) and "t tree" in lines[-1], lines[h] if h is not None else "")
-        record("sort: rows by MEM, highest first, unknown last", len(rows) > 10 and ordered([r[2] for r in rows], to_bytes), str([r[2] for r in rows][:12]))
+        # The start screen can be a refresh after the first rank, so check the order right
+        # after m (same key: reranks now).
+        _, mrows, tries = sort_now("m", r"PROCESS +CPU% +MEM ↓ +UP", 1)
+        record("sort: m ranks by MEM at once, highest first, unknown last", len(mrows) > 10 and ordered([r[2] for r in mrows], to_bytes), f"{tries} tries: {[r[2] for r in mrows][:12]}")
         record("sort: selection starts on the top row", sel is not None and h is not None and sel == h + 1, f"{sel} vs {h}")
 
-        keys("c")
-        s = wait_for(lambda s: re.search(r"PROCESS +CPU ↓ +MEM +UP", s) is not None)
-        lines, _ = cap_marked()
+        # c ranks at once. The values refresh each second but the order only every 5 s, so
+        # the CPU column is in order only until the next refresh: retry if one came first.
+        lines, rows, tries = sort_now("c", r"PROCESS +CPU ↓ +MEM +UP", 1)
         save("sort-cpu", "\n".join(lines))
-        _, rows = list_rows(lines)
-        record("sort: c sorts by CPU, unknown last", s is not None and len(rows) > 10 and ordered([r[1] for r in rows], float), str([r[1] for r in rows][:12]))
+        record("sort: c sorts by CPU at once, unknown last", ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
         record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
+
+        # Cadence: 2.5 s later (2 refreshes) the order is the same; with j every 1.2 s it
+        # stays the same past the 5 s rerank; 5 s after the last j, it reranks.
+        before = order_of(rows)
+        time.sleep(2.5)
+        _, rows2 = list_rows(cap_marked()[0])
+        same = common_order(before, order_of(rows2))
+        record("sort: order held over 2 refreshes (CPU values moved)", same[0] == same[1] and len(same[0]) >= 8 and [r[1] for r in rows2] != [r[1] for r in rows][:len(rows2)], f"{len(same[0])} names")
+        for _ in range(4):
+            keys("j")
+            time.sleep(1.2)
+        lines3, _ = cap_marked()
+        _, rows3 = list_rows(lines3)
+        same = common_order(before, order_of(rows3))
+        record("sort: j holds the rerank past 5 s", same[0] == same[1] and len(same[0]) >= 8, f"{len(same[0])} names")
+        d = detail("\n".join(lines3))
+        s = wait_for(lambda s: (_r := list_rows(s.splitlines())[1]) and ordered([r[1] for r in _r], float) and common_order(before, order_of(_r))[0] != common_order(before, order_of(_r))[1], timeout=7)
+        record("sort: reranks within 5 s after the last j", s is not None)
+        record("sort: selection kept through the rerank", s is not None and detail(s) is not None and d is not None and detail(s)[0] == d[0], f"{d and d[0]} -> {detail(s) and detail(s)[0]}")
+        lines, rows, tries = sort_now("c", r"PROCESS +CPU ↓ +MEM +UP", 1)
+        record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
 
         s = goto_pid(kid)
         record("sort: / PID enter selects it in the list, view stays a list", s is not None and "t tree" in s and tree_line(s, "sleep") is None, str(detail(cap())))

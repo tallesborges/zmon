@@ -114,8 +114,18 @@ act as commands.
   tree, its ancestors expand so it is visible. Everything else in the tree starts
   collapsed. `▸` marks a collapsed process with children, `▾` an expanded one.
 - In the tree, the sort orders siblings only: a child always stays under its parent.
-- The sort applies at each refresh, so rows move as the values change. The selection
-  stays on its process, and keeps its screen row where it can.
+- Values refresh every second; the order is reranked only every 5 s, so rows do not
+  jump each second. No averaging: a rerank uses that second's values. Between reranks,
+  each process keeps the place it was ranked at (a process that started since is placed
+  by its value when first seen). Exited processes leave at once and new ones show at
+  once. In the tree, the same applies to siblings.
+- `m` and `c` rerank at once, also when that sort is already active; the next
+  automatic rerank is 5 s later.
+- Row navigation (`up`/`down`, `j`/`k`, `pgup`/`pgdn`, `g`/`G`, `home`/`end`, and in
+  the tree `h`/`l`, arrows, `enter`, `space`) holds the automatic rerank until 5 s after
+  the last of these keys. Search `enter` counts as navigation too.
+- Through every rerank the selection stays on its process, and keeps its screen row
+  where it can.
 - Search `enter` selects the process in the current view: in the list it moves to its
   row; in the tree its ancestors expand.
 - Columns: CPU% (percent of one core, like `top`; can pass 100), MEM (physical
@@ -224,7 +234,13 @@ CPU (unknowns last, ties by PID, every process listed), the first row selected a
 start, the selection following its process when its rank changes, a gone selection in
 the list taking the same row number, the tree keys doing nothing in the list, `t`
 keeping the process and expanding its ancestors, and the tree sorting siblings only
-(also when CPU readings arrive).
+(also when CPU readings arrive). Cadence (synthetic clock): the order holding for 4
+refreshes while a value passes others and reranking at 5 s, no averaging (a rerank uses
+that update's values), exits leaving and new processes showing at once (placed by their
+first value, then held), PID reuse as a new process, navigation holding the rerank until
+5 s after the last navigation with the selection kept by identity, `m` on the same key
+reranking at once and dropping the hold, a switch to CPU reranking at once, and tree
+siblings holding until the rerank.
 
 `pty_zmon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
@@ -247,8 +263,12 @@ under the rule and only there, 0% as empty dot columns, the swap label (`600 MiB
 RAM and swap cell), 26x40 (rule, no lane, every RAM cell), 40x12 (one dot row per
 chart, no rule, swap in the readout), and 100x30. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
-MEM column non-increasing with `-` last, the top row selected (checked by its reverse
-video), `c` giving `CPU ↓` with a non-increasing CPU column and no scan, `/PID enter`
+MEM column non-increasing with `-` last right after `m`, the top row selected (checked
+by its reverse video), `c` giving `CPU ↓` with a non-increasing CPU column at once and
+no scan, the order held over 2 refreshes while CPU values move, `j` every 1.2 s holding
+it past 5 s, a rerank within 5 s after the last `j` with the selection kept, `c` again
+reranking at once (the in-order checks capture before the next refresh, retried up to 5
+times), `/PID enter`
 selecting the child in the list, the selection kept over two refreshes as CPU ranks
 move, `t` showing the same child in the tree with its ancestors expanded, `m` ordering
 the tree siblings by memory (`zmon` before `sleep`), and `t` back to the list. On the

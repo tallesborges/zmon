@@ -29,7 +29,13 @@ Row :: struct {
 }
 
 // Row order: highest first, unknown values last, ties by PID. In the tree it orders
-// siblings only; in the flat list, every process.
+// siblings only; in the flat list, every process. Values refresh every update, but the
+// order is reranked only every RERANK_NS (and at once on set_sort), so rows do not jump
+// each second. Between reranks, each process keeps the value it was ranked by: its value
+// at the last rerank, or, for a process that started since, its value when first seen.
+// Exited processes leave at once and new ones show at once.
+RERANK_NS :: i64(5_000_000_000)
+
 Sort :: enum {
 	Mem,
 	Cpu,
@@ -45,6 +51,10 @@ Tree :: struct {
 	roots:     [dynamic]int, // procs without a parent, in sort order
 	sort:      Sort,
 	flat:      bool, // a flat list of every process instead of the tree
+	ranked:    map[Key]f64, // value each live process is ordered by until the next rerank
+	ranked2:   map[Key]f64, // spare map, swapped with ranked
+	ranked_ns: i64, // time of the last rerank; 0 = never
+	hold_ns:   i64, // no automatic rerank before this time (row navigation)
 	by_pid:    map[i32]int,
 	prev_cpu:  map[Key]i64, // cpu_ns at the previous update, live keys only
 	prev_ns:   i64, // monotonic time of the previous update; 0 = none
@@ -83,6 +93,8 @@ destroy :: proc(t: ^Tree) {
 	delete(t.kids)
 	delete(t.order)
 	delete(t.roots)
+	delete(t.ranked)
+	delete(t.ranked2)
 	delete(t.by_pid)
 	delete(t.prev_cpu)
 	delete(t.expanded)
@@ -173,7 +185,7 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	for i in 0 ..< n {
 		t.kid_start[i + 1] += t.kid_start[i]
 	}
-	arrange(t)
+	arrange(t, rerank_due(t, now_ns), now_ns)
 
 	dead := make([dynamic]Key, context.temp_allocator)
 	for k in t.expanded {
@@ -209,11 +221,24 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	set_chain(t)
 }
 
-// Changes the row order. The selection stays on its process.
-set_sort :: proc(t: ^Tree, s: Sort) {
+// Sets the sort and reranks now with the current values, also for the same sort. The
+// next automatic rerank comes RERANK_NS later; a navigation hold is dropped. The
+// selection stays on its process.
+set_sort :: proc(t: ^Tree, s: Sort, now_ns: i64) {
 	t.sort = s
-	arrange(t)
+	t.hold_ns = 0
+	arrange(t, true, now_ns)
 	build_rows(t)
+}
+
+// Row navigation (moving the selection, folding): the order must not move under the
+// user, so the next automatic rerank waits until RERANK_NS after the last navigation.
+navigated :: proc(t: ^Tree, now_ns: i64) {
+	t.hold_ns = now_ns + RERANK_NS
+}
+
+rerank_due :: proc(t: ^Tree, now_ns: i64) -> bool {
+	return t.ranked_ns == 0 || now_ns >= max(t.ranked_ns + RERANK_NS, t.hold_ns)
 }
 
 // Switches between the flat list and the tree. The selection stays on its process; in
@@ -341,18 +366,32 @@ sort_value :: proc(t: ^Tree, i: int) -> f64 {
 }
 
 // Fills order, roots, and each kids range in sort order. Parents and kid_start must be
-// set. Walking the global order once keeps every sibling range sorted too.
+// set. Walking the global order once keeps every sibling range sorted too. With rerank,
+// every process is ordered by its current value; otherwise by its ranked value (see
+// RERANK_NS). The ranked map is rebuilt from the live processes, so it never holds an
+// exited one.
 @(private)
-arrange :: proc(t: ^Tree) {
+arrange :: proc(t: ^Tree, rerank: bool, now_ns: i64) {
 	n := len(t.procs)
 	Item :: struct {
 		v:   f64,
 		pid: i32,
 		idx: int,
 	}
+	clear(&t.ranked2)
 	items := make([]Item, n, context.temp_allocator)
 	for i in 0 ..< n {
-		items[i] = Item{sort_value(t, i), t.procs[i].key.pid, i}
+		k := t.procs[i].key
+		v, ok := t.ranked[k]
+		if rerank || !ok {
+			v = sort_value(t, i)
+		}
+		t.ranked2[k] = v
+		items[i] = Item{v, k.pid, i}
+	}
+	t.ranked, t.ranked2 = t.ranked2, t.ranked
+	if rerank {
+		t.ranked_ns = now_ns
 	}
 	slice.sort_by(items, proc(a, b: Item) -> bool {
 		if (a.v >= 0) != (b.v >= 0) {

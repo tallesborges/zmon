@@ -252,7 +252,7 @@ test_flat_list_sort :: proc(tt: ^testing.T) {
 	}
 	update(&t, s2[:], 2 * SEC, 0)
 	testing.expect_value(tt, sel_name(&t), "big") // MEM order unchanged
-	set_sort(&t, .Cpu)
+	set_sort(&t, .Cpu, 2 * SEC)
 	// CPU: cc, ld (tie), shell, big (10%), then the measured zeros by PID, then unknowns
 	// (root and daemon have no CPU reading) by PID.
 	expect_rows(tt, &t, {"cc", "ld", "shell", "big", "build", "editor", "tie", "root", "daemon"})
@@ -275,7 +275,7 @@ test_flat_selection_follows_rank :: proc(tt: ^testing.T) {
 	testing.expect_value(tt, t.sel_row, 5)
 	s := base()
 	s[6].mem = 30 << 20 // ld grows to the top
-	update(&t, s[:], 2 * SEC, 0)
+	update(&t, s[:], 6 * SEC, 0) // 5 s after the first rank: rerank
 	expect_rows(tt, &t, {"ld", "daemon", "shell", "build", "editor", "cc", "root"})
 	testing.expect_value(tt, sel_name(&t), "ld")
 	testing.expect_value(tt, t.sel_row, 0)
@@ -288,7 +288,7 @@ test_flat_selection_follows_rank :: proc(tt: ^testing.T) {
 			append(&rest, p)
 		}
 	}
-	update(&t, rest[:], 3 * SEC, 0)
+	update(&t, rest[:], 7 * SEC, 0)
 	expect_rows(tt, &t, {"daemon", "shell", "editor", "root"})
 	testing.expect_value(tt, sel_name(&t), "root") // row 3
 }
@@ -322,14 +322,139 @@ test_tree_sorts_siblings_only :: proc(tt: ^testing.T) {
 	select_pid(&t, 30)
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "ld", "cc", "editor"})
 	testing.expect_value(tt, t.rows[4].depth, 3)
-	set_sort(&t, .Cpu) // all CPU unknown on the first sample: PID order
+	set_sort(&t, .Cpu, SEC) // all CPU unknown on the first sample: PID order
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
 	testing.expect_value(tt, sel_name(&t), "cc")
 	s2 := base()
 	s2[4].cpu_ns = SEC // editor busy: before build among shell's children
-	update(&t, s2[:], 2 * SEC, 0)
+	update(&t, s2[:], 6 * SEC, 0) // rerank 5 s after set_sort
 	// shell (measured 0) now sorts before daemon (no CPU reading).
 	expect_rows(tt, &t, {"root", "shell", "editor", "build", "cc", "ld", "daemon"})
 	testing.expect_value(tt, sel_name(&t), "cc")
 	testing.expect_value(tt, t.sel_row, 4)
+}
+
+// Flat MEM list with three known processes: a(10) 30M, b(11) 20M, c(12) 10M.
+abc :: proc(ma, mb, mc: i64) -> [dynamic]Proc {
+	s := make([dynamic]Proc, context.temp_allocator)
+	append(&s, mk(1, 0, 100, "root"), mk(10, 1, 200, "a", 0, ma << 20), mk(11, 1, 201, "b", 0, mb << 20), mk(12, 1, 202, "c", 0, mc << 20))
+	return s
+}
+
+@(test)
+test_rerank_every_5s :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	update(&t, abc(30, 20, 10)[:], 1 * SEC, 0) // first update ranks
+	expect_rows(tt, &t, {"a", "b", "c", "root"})
+	testing.expect_value(tt, t.ranked_ns, 1 * SEC)
+	// c grows past a and b at 2 s: values refresh, the order holds.
+	for sec in i64(2) ..= 5 {
+		update(&t, abc(30, 20, 50)[:], sec * SEC, 0)
+		expect_rows(tt, &t, {"a", "b", "c", "root"})
+		testing.expect_value(tt, t.procs[t.by_pid[12]].mem, 50 << 20) // the shown value is live
+	}
+	update(&t, abc(30, 20, 50)[:], 6 * SEC, 0) // 5 s after the last rank
+	expect_rows(tt, &t, {"c", "a", "b", "root"})
+	testing.expect_value(tt, t.ranked_ns, 6 * SEC)
+	// No averaging: a rerank uses the values of that update only.
+	update(&t, abc(30, 20, 5)[:], 10 * SEC, 0)
+	expect_rows(tt, &t, {"c", "a", "b", "root"})
+	update(&t, abc(30, 20, 5)[:], 11 * SEC, 0)
+	expect_rows(tt, &t, {"a", "b", "c", "root"})
+}
+
+@(test)
+test_rerank_new_and_exited :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	update(&t, abc(30, 20, 10)[:], 1 * SEC, 0)
+	select_pid(&t, 11)
+	// b exits and d (25M) starts between reranks: b leaves at once, d shows at once,
+	// placed by its value when first seen. a and c keep their ranked order even though
+	// c (40M) is now above a.
+	s := abc(30, 20, 40)
+	ordered_remove(&s, 2)
+	append(&s, mk(13, 1, 300, "d", 0, 25 << 20))
+	update(&t, s[:], 2 * SEC, 0)
+	expect_rows(tt, &t, {"a", "d", "c", "root"})
+	testing.expect_value(tt, sel_name(&t), "d") // b's row number (1), b being gone
+	testing.expect(tt, len(t.ranked) == 4) // only live processes
+	// d grows: it was ranked when first seen, so it holds too.
+	s[3].mem = 90 << 20
+	update(&t, s[:], 3 * SEC, 0)
+	expect_rows(tt, &t, {"a", "d", "c", "root"})
+	// PID reuse: c's PID is a new process now; it is ranked by its first-seen value.
+	s[2] = mk(12, 1, 999, "c2", 0, 1 << 20)
+	update(&t, s[:], 4 * SEC, 0)
+	expect_rows(tt, &t, {"a", "d", "c2", "root"})
+	update(&t, s[:], 6 * SEC, 0)
+	expect_rows(tt, &t, {"d", "a", "c2", "root"})
+}
+
+@(test)
+test_navigation_holds_rerank :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	update(&t, abc(30, 20, 10)[:], 1 * SEC, 0)
+	move(&t, 2) // c
+	navigated(&t, 4 * SEC)
+	update(&t, abc(30, 20, 50)[:], 6 * SEC, 0) // 5 s after the rank, but 2 s after navigation
+	expect_rows(tt, &t, {"a", "b", "c", "root"})
+	move(&t, -1)
+	navigated(&t, 8 * SEC)
+	update(&t, abc(30, 20, 50)[:], 12 * SEC, 0) // 4 s after the last navigation
+	expect_rows(tt, &t, {"a", "b", "c", "root"})
+	testing.expect_value(tt, sel_name(&t), "b")
+	update(&t, abc(30, 20, 50)[:], 13 * SEC, 0) // 5 s after it
+	expect_rows(tt, &t, {"c", "a", "b", "root"})
+	testing.expect_value(tt, sel_name(&t), "b") // identity, not the row
+	testing.expect_value(tt, t.sel_row, 2)
+}
+
+@(test)
+test_manual_sort_reranks_now :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	update(&t, abc(30, 20, 10)[:], 1 * SEC, 0)
+	update(&t, abc(30, 20, 50)[:], 2 * SEC, 0)
+	expect_rows(tt, &t, {"a", "b", "c", "root"})
+	navigated(&t, 2 * SEC)
+	set_sort(&t, .Mem, 2 * SEC) // same key: reranks now, and drops the hold
+	expect_rows(tt, &t, {"c", "a", "b", "root"})
+	testing.expect_value(tt, t.ranked_ns, 2 * SEC)
+	update(&t, abc(30, 60, 50)[:], 3 * SEC, 0)
+	expect_rows(tt, &t, {"c", "a", "b", "root"}) // next auto rerank at 7 s
+	update(&t, abc(30, 60, 50)[:], 7 * SEC, 0)
+	expect_rows(tt, &t, {"b", "c", "a", "root"})
+
+	// CPU: a 50%, b 20%, c 0% over the last second; the switch ranks at once.
+	s := abc(30, 60, 50)
+	s[1].cpu_ns, s[2].cpu_ns = SEC / 2, SEC / 5
+	update(&t, s[:], 8 * SEC, 0)
+	set_sort(&t, .Cpu, 8 * SEC)
+	expect_rows(tt, &t, {"a", "b", "c", "root"})
+	set_flat(&t, false) // the tree uses the same ranked values for siblings
+	select_pid(&t, 12)
+	expect_rows(tt, &t, {"root", "a", "b", "c"})
+}
+
+@(test)
+test_tree_siblings_hold :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	update(&t, base()[:], 1 * SEC, 0)
+	select_pid(&t, 30)
+	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
+	s := base()
+	s[6].mem = 90 << 20 // ld passes cc
+	update(&t, s[:], 2 * SEC, 0)
+	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
+	update(&t, s[:], 6 * SEC, 0)
+	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "ld", "cc", "editor"})
+	testing.expect_value(tt, sel_name(&t), "cc")
 }

@@ -744,11 +744,18 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 			app.searching = true
 			ptree.search_set(t, &app.search, "")
 		case 'm':
-			ptree.set_sort(t, .Mem)
+			ptree.set_sort(t, .Mem, mono_ns(app))
 		case 'c':
-			ptree.set_sort(t, .Cpu)
+			ptree.set_sort(t, .Cpu, mono_ns(app))
 		case 't':
 			ptree.set_flat(t, !t.flat)
+		}
+		// Row navigation holds the automatic rerank for 5 s, so rows stay put.
+		switch ch {
+		case nc.KEY_UP, 'k', nc.KEY_DOWN, 'j', nc.KEY_PPAGE, nc.KEY_NPAGE, nc.KEY_HOME, 'g', nc.KEY_END, 'G', nc.KEY_RIGHT, 'l', nc.KEY_LEFT, 'h', nc.KEY_ENTER, '\n', '\r', ' ':
+			ptree.navigated(t, mono_ns(app))
+		}
+		switch ch {
 		case nc.KEY_UP, 'k':
 			ptree.move(t, -1)
 		case nc.KEY_DOWN, 'j':
