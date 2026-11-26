@@ -1252,6 +1252,319 @@ def tree_mem_checks():
                 pass
 
 
+END_C = r"""
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+// zqx-end MODE LOG: "term" exits on SIGTERM, "stubborn" ignores it; both log it.
+static int fd;
+static int stubborn;
+static void on_term(int s) {
+    (void)s;
+    if (stubborn) { write(fd, "TERM-ignored\n", 13); return; }
+    write(fd, "TERM\n", 5);
+    _exit(0);
+}
+int main(int argc, char **argv) {
+    stubborn = strcmp(argv[1], "stubborn") == 0;
+    fd = open(argv[2], O_WRONLY | O_CREAT | O_APPEND, 0644);
+    signal(SIGTERM, on_term);
+    for (;;) pause();
+}
+"""
+
+APP_M = r"""
+#import <AppKit/AppKit.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+// A disposable test app: ZqxQuit MODE LOG. Logs a quit request; "refuse" cancels it
+// (like a document that is not saved), "ok" quits. SIGTERM is logged too, so the test
+// can tell a normal Quit from a signal.
+static int logfd = -1;
+static void on_term(int s) { (void)s; write(logfd, "SIGTERM\n", 8); _exit(0); }
+@interface D : NSObject <NSApplicationDelegate>
+@property BOOL refuse;
+@end
+@implementation D
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    dprintf(logfd, "quit-request\n");
+    return self.refuse ? NSTerminateCancel : NSTerminateNow;
+}
+@end
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        logfd = open(argv[2], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        signal(SIGTERM, on_term);
+        dprintf(logfd, "start %d\n", getpid());
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        D *d = [D new];
+        d.refuse = strcmp(argv[1], "refuse") == 0;
+        app.delegate = d;
+        [app run];
+    }
+}
+"""
+
+APP_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>ZqxQuit</string>
+<key>CFBundleIdentifier</key><string>dev.example.zqx-quit-test</string>
+<key>CFBundleName</key><string>ZqxQuit</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+"""
+LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+
+def build_end():
+    d = os.path.join(OUT, "kids")
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "end.c")
+    with open(src, "w") as f:
+        f.write(END_C)
+    subprocess.run(["cc", "-o", os.path.join(d, "zqx-end"), src], check=True)
+    return os.path.join(d, "zqx-end")
+
+
+def build_app():
+    app = os.path.join(OUT, "ZqxQuit.app")
+    os.makedirs(os.path.join(app, "Contents", "MacOS"), exist_ok=True)
+    with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
+        f.write(APP_PLIST)
+    src = os.path.join(OUT, "app.m")
+    with open(src, "w") as f:
+        f.write(APP_M)
+    subprocess.run(["cc", "-fobjc-arc", "-framework", "AppKit", "-o", os.path.join(app, "Contents", "MacOS", "ZqxQuit"), src], check=True)
+    return app
+
+
+def launch_app(app, mode):
+    """Starts a new instance in the background (-g: it does not take focus); its PID."""
+    log = os.path.join(OUT, f"app-{mode}-{time.monotonic_ns()}.log")
+    subprocess.run(["open", "-g", "-n", app, "--args", mode, log], check=True)
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        if os.path.exists(log):
+            with open(log) as f:
+                m = re.search(r"start (\d+)", f.read())
+            if m:
+                return int(m.group(1)), log
+        time.sleep(0.1)
+    raise RuntimeError("test app did not start")
+
+
+def text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def running(pid):
+    """Alive and not a zombie."""
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return out != "" and not out.startswith("Z")
+
+
+def footer(s):
+    lines = (s or "").splitlines()
+    return lines[-1] if lines else ""
+
+
+def end_prompt(pid):
+    return lambda s: re.search(rf'\(pid {pid}\)\? .*y/N', footer(s)) is not None
+
+
+def end_checks():
+    """K: only disposable processes and a disposable app get a signal or a quit request.
+    Refusal checks press K on real processes but never confirm."""
+    end_bin = build_end()
+    fam = build_fam()
+    app = build_app()
+    pids, apps = [], []
+    logs = {m: os.path.join(OUT, f"end-{m}.log") for m in ("term", "stubborn")}
+    pre = (f"'{end_bin}' term '{logs['term']}' & echo $! > '{OUT}/end.term'\n"
+           f"'{end_bin}' stubborn '{logs['stubborn']}' & echo $! > '{OUT}/end.stubborn'\n"
+           f"'{end_bin}' term /dev/null & echo $! > '{OUT}/end.gone'\n"
+           f"'{fam}' '5[5,5]' & echo $! > '{OUT}/end.fam'\n")
+    pfx = start(120, 30, "end", pre=pre)
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        term, stub, gone, famp = (read(f"{OUT}/end.{n}") for n in ("term", "stubborn", "gone", "fam"))
+        pids += [term, stub, gone, famp]
+        me, runner = read(pfx + ".pid"), read(pfx + ".ppid")
+        record("end: footer hints K end process", "K end process" in footer(cap()), footer(cap()))
+
+        # Graceful, CLI: cancel three ways, then SIGTERM.
+        goto_pid(term)
+        keys("K")
+        s = wait_for(end_prompt(term), timeout=3)
+        record("end: K on a CLI process: SIGTERM prompt with name and PID, y/N", s is not None and f'Send SIGTERM to "zqx-end" (pid {term})? y/N' in footer(s), footer(cap()))
+        for key, label in (("n", "n"), ("Enter", "enter (default is no)"), ("q", "q (cancels, does not quit zmon)")):
+            if key != "n":
+                keys("K")
+                wait_for(end_prompt(term), timeout=3)
+            keys(key)
+            s = wait_for(lambda s: "cancelled: nothing sent" in footer(s), timeout=2)
+            record(f"end: {label} cancels, nothing sent", s is not None and running(term) and text(logs["term"]) == "" and not os.path.exists(pfx + ".exit"))
+        keys("K")
+        wait_for(end_prompt(term), timeout=3)
+        keys("y")
+        s = wait_for(lambda s: f'"zqx-end" (pid {term}) has exited' in footer(s), timeout=4)
+        record("end: y sends SIGTERM, footer reports the exit", s is not None and text(logs["term"]) == "TERM\n" and not running(term), text(logs["term"]))
+
+        # A process that ignores SIGTERM: nothing escalates; force quit is explicit.
+        goto_pid(stub)
+        keys("K")
+        wait_for(end_prompt(stub), timeout=3)
+        keys("y")
+        s = wait_for(lambda s: "SIGTERM sent to" in footer(s), timeout=3)
+        time.sleep(6.5)
+        record("end: SIGTERM ignored, still running 6.5 s later (no auto force)", s is not None and running(stub) and text(logs["stubborn"]) == "TERM-ignored\n", text(logs["stubborn"]))
+        keys("K")
+        s = wait_for(lambda s: f'(pid {stub}) still running (SIGTERM sent' in footer(s) and "f force quit" in footer(s), timeout=2)
+        record("end: K again offers force quit as its own choice", s is not None, footer(cap()))
+        keys("x")
+        s = wait_for(lambda s: "cancelled" in footer(s), timeout=2)
+        record("end: other key at the choice cancels", s is not None and running(stub))
+        keys("K")
+        wait_for(lambda s: "f force quit" in footer(s), timeout=2)
+        keys("r")
+        s = wait_for(end_prompt(stub), timeout=2)
+        record("end: r at the choice asks for SIGTERM again (a y/N prompt)", s is not None and "Send SIGTERM to" in footer(s), footer(cap()))
+        keys("n")
+        wait_for(lambda s: "cancelled" in footer(s), timeout=2)
+        keys("K")
+        wait_for(lambda s: "f force quit" in footer(s), timeout=2)
+        keys("f")
+        s = wait_for(lambda s: f'FORCE QUIT "zqx-end" (pid {stub})? Unsaved data will be lost. y/N' in footer(s), timeout=2)
+        record("end: f asks a separate force confirmation with the data warning", s is not None, footer(cap()))
+        keys("n")
+        s = wait_for(lambda s: "cancelled" in footer(s), timeout=2)
+        record("end: n at the force confirmation cancels", s is not None and running(stub))
+        keys("K")
+        wait_for(lambda s: "f force quit" in footer(s), timeout=2)
+        keys("f")
+        wait_for(lambda s: "FORCE QUIT" in footer(s), timeout=2)
+        keys("y")
+        s = wait_for(lambda s: f'(pid {stub}) was force quit' in footer(s), timeout=4)
+        record("end: f then y force quits (SIGKILL)", s is not None and not running(stub))
+
+        # The target exits while the prompt is open.
+        goto_pid(gone)
+        keys("K")
+        wait_for(end_prompt(gone), timeout=3)
+        os.kill(gone, 9)
+        s = wait_for(lambda s: f'(pid {gone}) has exited' in footer(s), timeout=3)
+        keys("y")  # no prompt any more: y is not a command
+        time.sleep(0.3)
+        record("end: target exits during the prompt: prompt closes, y does nothing", s is not None and "y/N" not in footer(cap()), footer(cap()))
+
+        # Tree: K on a parent signals that PID only, not its children.
+        kids = list(kids_of(famp))
+        pids += kids
+        keys("t")
+        goto_pid(famp)
+        keys("K")
+        s = wait_for(end_prompt(famp), timeout=3)
+        record("end: tree parent: prompt says only this process, not its 2 children", s is not None and "only this process, not its 2 children" in footer(s), footer(cap()))
+        keys("y")
+        s = wait_for(lambda s: f'(pid {famp}) has exited' in footer(s), timeout=4)
+        record("end: parent ended, its 2 children still run", s is not None and len(kids) == 2 and all(running(k) for k in kids), str([running(k) for k in kids]))
+        keys("t")
+
+        # Refusals: K on real processes, never confirmed.
+        def refusal(pid, want, label):
+            goto_pid(pid)
+            keys("K")
+            s = wait_for(lambda s: footer(s).startswith("refused:") or "y/N" in footer(s), timeout=3)
+            f = footer(s)
+            if "y/N" in f:
+                keys("Escape")  # a bug: it was not refused; cancel without confirming
+            record(f"end: refused: {label}", s is not None and f.startswith(f"refused: ") and f"(pid {pid}): {want}" in f, f)
+        refusal(1, "system process", "launchd (PID 1)")
+        refusal(me, "that is zmon itself", "zmon itself")
+        refusal(runner, "zmon runs inside it", "zmon's shell (an ancestor)")
+        ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
+        if ws:
+            refusal(int(ws[0]), "another user's process", "WindowServer (another user)")
+        mine_sys = subprocess.run(["pgrep", "-U", str(os.getuid()), "-x", "cfprefsd"], capture_output=True, text=True).stdout.split()
+        if mine_sys:
+            refusal(int(mine_sys[0]), "macOS system process", "our own cfprefsd (/usr/sbin)")
+        goto_pid(0)
+        keys("K")
+        s = wait_for(lambda s: footer(s).startswith("refused:") or "y/N" in footer(s), timeout=3)
+        if "y/N" in footer(s):
+            keys("Escape")
+        record("end: refused: kernel_task (PID 0)", s is not None and footer(s).startswith("refused:") and "(pid 0)" in footer(s), footer(s))
+
+        # Search: K is text; group rows never act.
+        keys("/")
+        type_text("zqxK")
+        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqxK", timeout=2)
+        record("end: K typed in search is query text", s is not None and "y/N" not in cap())
+        keys("Escape")
+        wait_for(lambda s: prompt(s) is None)
+
+        # Apps: a normal Quit, never SIGTERM; force quit only after it is declined.
+        apid, alog = launch_app(app, "ok")
+        apps.append(apid)
+        goto_pid(apid)
+        keys("K")
+        s = wait_for(end_prompt(apid), timeout=4)
+        record("end: K on an app: Quit app prompt, not SIGTERM", s is not None and f'Quit app "ZqxQuit" (pid {apid})? It may ask to save. y/N' in footer(s), footer(cap()))
+        keys("y")
+        s = wait_for(lambda s: f'(pid {apid}) has exited' in footer(s), timeout=6)
+        record("end: y asks the app to quit; it quits; no SIGTERM", s is not None and "quit-request" in text(alog) and "SIGTERM" not in text(alog) and not running(apid), text(alog))
+        rpid, rlog = launch_app(app, "refuse")
+        apps.append(rpid)
+        goto_pid(rpid)
+        keys("K")
+        wait_for(end_prompt(rpid), timeout=4)
+        keys("y")
+        s = wait_for(lambda s: "quit requested:" in footer(s), timeout=6)
+        time.sleep(3)
+        record("end: an app that declines the quit keeps running, no force", s is not None and "quit-request" in text(rlog) and running(rpid), text(rlog))
+        keys("K")
+        s = wait_for(lambda s: f'(pid {rpid}) still running (quit asked' in footer(s), timeout=2)
+        record("end: K again on the app offers force quit", s is not None, footer(cap()))
+        keys("f")
+        wait_for(lambda s: "FORCE QUIT" in footer(s), timeout=2)
+        keys("y")
+        s = wait_for(lambda s: f'(pid {rpid}) was force quit' in footer(s), timeout=4)
+        record("end: force quit ends the app (no SIGTERM first)", s is not None and not running(rpid) and "SIGTERM" not in text(rlog), text(rlog))
+
+        helpers = subprocess.run(["pgrep", "-f", "zmon --app-helper"], capture_output=True, text=True).stdout.split()
+        record("end: no helper left running", helpers == [], str(helpers))
+        keys("q")
+        code, same = exited(pfx)
+        record("end: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+    finally:
+        for pid in pids + apps:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+        subprocess.run([LSREGISTER, "-u", app], capture_output=True)
+
+
+def demo_end_check():
+    pfx = start(100, 30, "end-demo", args=DEMO)
+    s = wait_for("1H CHANGE")
+    before = footer(s)
+    keys("K")
+    time.sleep(0.4)
+    record("end: K does nothing in --demo", footer(cap()) == before and "y/N" not in cap(), footer(cap()))
+    keys("q")
+    exited(pfx)
+
+
 def main():
     setup()
 
@@ -1333,6 +1646,8 @@ def main():
     ps_fake_checks()
     ps_real_checks()
     search_checks()
+    end_checks()
+    demo_end_check()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

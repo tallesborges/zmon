@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "core:c"
 import "core:sys/posix"
 
+import "../endproc"
 import "../ptree"
 
 // Live process list. sysctl(KERN_PROC_ALL) lists every process with its PPID and start
@@ -18,6 +19,7 @@ foreign libsystem {
 	proc_pidinfo :: proc(pid: c.int, flavor: c.int, arg: u64, buffer: rawptr, size: c.int) -> c.int ---
 	proc_pid_rusage :: proc(pid: c.int, flavor: c.int, buffer: rawptr) -> c.int ---
 	mach_timebase_info :: proc(info: ^[2]u32) -> c.int ---
+	proc_pidpath :: proc(pid: c.int, buffer: rawptr, size: u32) -> c.int ---
 }
 
 CTL_KERN :: 1
@@ -33,6 +35,10 @@ KI_STAT :: 36 // kp_proc.p_stat, i8
 KI_PID :: 40 // kp_proc.p_pid, i32
 KI_COMM :: 243 // kp_proc.p_comm, [17]u8
 KI_PPID :: 560 // kp_eproc.e_ppid, i32
+KI_RUID :: 392 // kp_eproc.e_pcred.p_ruid, u32
+KI_SVUID :: 396 // kp_eproc.e_pcred.p_svuid, u32
+KI_EUID :: 420 // kp_eproc.e_ucred.cr_uid, u32
+KERN_PROC_PID :: 1
 
 // struct proc_bsdinfo (<sys/proc_info.h>)
 PROC_PIDTBSDINFO :: 3
@@ -146,4 +152,31 @@ add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	ticks := load(u64, ru[:], RU_USER) + load(u64, ru[:], RU_SYSTEM)
 	p.cpu_ns = i64(ticks / col.denom * col.numer + ticks % col.denom * col.numer / col.denom)
 	p.mem = i64(load(u64, ru[:], RU_FOOTPRINT))
+}
+
+// A fresh reading of one process for the end-process checks: sysctl(KERN_PROC_PID) for
+// its identity, state, and UIDs, and proc_pidpath for its executable (which works only
+// for our own processes; the path stays empty otherwise).
+read_proc_info :: proc(pid: i32, info: ^endproc.Info) {
+	info^ = {}
+	if pid < 0 {
+		return
+	}
+	mib := [4]c.int{CTL_KERN, KERN_PROC, KERN_PROC_PID, c.int(pid)}
+	k: [KINFO_SIZE]u8
+	size := c.size_t(KINFO_SIZE)
+	if sysctl_raw(&mib[0], 4, &k[0], &size, nil, 0) != 0 || size != KINFO_SIZE {
+		return // no such process: size 0
+	}
+	info.found = true
+	info.pid = load(i32, k[:], KI_PID)
+	info.ppid = load(i32, k[:], KI_PPID)
+	info.start_us = load(i64, k[:], KI_START_SEC) * 1_000_000 + i64(load(i32, k[:], KI_START_USEC))
+	info.zombie = load(i8, k[:], KI_STAT) == SZOMB
+	info.ruid = load(u32, k[:], KI_RUID)
+	info.svuid = load(u32, k[:], KI_SVUID)
+	info.euid = load(u32, k[:], KI_EUID)
+	if n := proc_pidpath(c.int(pid), &info.path[0], endproc.PATH_MAX); n > 0 {
+		info.path_n = int(n)
+	}
 }

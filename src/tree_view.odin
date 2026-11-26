@@ -30,6 +30,7 @@ sample_procs :: proc(app: ^App) {
 	if app.searching {
 		ptree.search_refresh(&app.tree, &app.search)
 	}
+	end_after_sample(app)
 	if ps_active(&app.psq) || now < app.ps_next_ns {
 		return
 	}

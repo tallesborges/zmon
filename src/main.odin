@@ -142,6 +142,7 @@ App :: struct {
 	psc:         fallback.Cache,
 	ps_keys:     [dynamic]ptree.Key,
 	ps_next_ns:  i64, // when the next ps query may start
+	end:         End_State, // live only: K, ending one process
 	tree:        ptree.Tree,
 	procs_ok:    bool, // the last process read succeeded
 	tree_h:      int, // tree rows shown at the last draw, for page keys
@@ -678,9 +679,9 @@ draw :: proc(app: ^App) {
 	if app.live {
 		if app.searching {
 			draw_prompt(app, rows - 1, cols)
-		} else {
+		} else if !draw_end_footer(app, rows - 1, cols) {
 			view := app.tree.flat ? "" : fmt.tprintf("%s fold  ", app.g.fold)
-			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  / search  %sq quit", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
+			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  / search  %sq quit  K end process", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
 		}
 	} else {
 		put(app, 0, 0, fmt.tprintf("DEMO DATA %s fixture, not live", app.g.dot), cols, attr_of(app, .Warn))
@@ -730,6 +731,10 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		handle_search_key(app, ch)
 		return true
 	}
+	if app.end.stage != .None {
+		end_key(app, ch) // a K step is open: every key answers it, q included
+		return true
+	}
 	switch ch {
 	case 'q', 'Q':
 		return false
@@ -745,6 +750,8 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 	if app.live {
 		t := &app.tree
 		switch ch {
+		case 'K':
+			end_begin(app)
 		case '/':
 			app.searching = true
 			ptree.search_set(t, &app.search, "")
@@ -819,7 +826,7 @@ poll_timeout :: proc(app: ^App) -> c.int {
 		left := time.tick_diff(time.tick_now(), app.next_sample)
 		ms = max(0, int(math.ceil(time.duration_milliseconds(left))))
 	}
-	if scan_active(app.scan) || ps_active(&app.psq) {
+	if scan_active(app.scan) || ps_active(&app.psq) || end_active(app) {
 		ms = ms < 0 ? 100 : min(ms, 100) // also catches the ps timeout and its reaping
 	}
 	return c.int(ms)
@@ -834,6 +841,7 @@ run :: proc(app: ^App, wake_rd: posix.FD) {
 		fds := [3]posix.pollfd{{fd = posix.STDIN_FILENO, events = {.IN}}, {fd = wake_rd, events = {.IN}}, {fd = app.psq.fd, events = {.IN}}}
 		posix.poll(&fds[0], 3, poll_timeout(app)) // EINTR: fall through
 		service_ps(app) // before sampling, so a finished query feeds this sample
+		service_end(app)
 		if app.live && time.tick_diff(app.next_sample, time.tick_now()) >= 0 {
 			take_sample(app)
 			app.next_sample = time.tick_add(app.next_sample, SAMPLE_INTERVAL)
@@ -867,6 +875,9 @@ run :: proc(app: ^App, wake_rd: posix.FD) {
 }
 
 main :: proc() {
+	if len(os.args) > 1 && os.args[1] == APP_HELPER_FLAG {
+		os.exit(app_helper_main(os.args[2:]))
+	}
 	root_arg := "."
 	demo, scan_on := false, false
 	args := os.args[1:]
@@ -928,6 +939,7 @@ main :: proc() {
 		home = os.get_env("HOME", context.allocator),
 	}
 	app.psq.fd = -1
+	end_init(&app)
 	app.psq.bin = PS_BIN
 	if bin := os.get_env("ZMON_PS_BIN", context.allocator); strings.has_prefix(bin, "/") {
 		app.psq.bin = bin // test hook: a fake ps
@@ -983,6 +995,7 @@ main :: proc() {
 
 	scan_stop(&scan) // q or a signal mid-scan: cancel, then join the workers
 	ps_destroy(&app.psq) // a running ps query is killed and reaped
+	end_destroy(&app) // and a running app helper
 	restore_terminal()
 	if quit_signal != .NONE {
 		os.exit(128 + int(quit_signal))

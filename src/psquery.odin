@@ -7,11 +7,12 @@ import "core:sys/posix"
 import "../fallback"
 import "../ptree"
 
-// Runs the ps fallback query without blocking the UI: posix_spawn with stdout on a
-// non-blocking pipe that the main poll() watches. At most one query runs at a time; it
-// is killed after fallback.TIMEOUT_NS. The child gets its own process group (terminal
-// signals do not reach it), default signal handling, an empty signal mask, only fds
-// 0-2 (stdin and stderr are /dev/null), and LC_ALL=C so `time` uses a "." decimal.
+// Child processes that never block the UI: posix_spawn with stdout on a non-blocking
+// pipe, read and reaped from the main loop. A child gets its own process group (terminal
+// signals do not reach it), default signal handling, an empty signal mask, and only fds
+// 0-2 (stdin and stderr are /dev/null). Used by the ps fallback query (at most one at a
+// time, killed after fallback.TIMEOUT_NS, run with LC_ALL=C so `time` uses a "."
+// decimal) and by the app helper (see endproc.odin).
 foreign import libsystem_spawn "system:System"
 
 @(default_calling_convention = "c")
@@ -37,46 +38,28 @@ O_WRONLY :: 0x0001
 
 PS_BIN :: "/bin/ps"
 
-Ps_Query :: struct {
-	bin:      string, // PS_BIN, or ZMON_PS_BIN (test hook)
-	pid:      posix.pid_t, // 0 = no query running
+Child :: struct {
+	pid:      posix.pid_t, // 0 = not running
 	fd:       posix.FD, // read end; -1 once closed
 	out:      [dynamic]u8,
-	keys:     [dynamic]ptree.Key, // what the running query asked for
 	start_ns: i64,
 	too_big:  bool,
 }
 
-Ps_Result :: enum {
-	Running,
-	Ok, // exit 0: out holds the rows
-	Empty, // exit 1 with no output: none of the asked PIDs exists any more
-	Failed,
+child_active :: proc(ch: ^Child) -> bool {
+	return ch.pid > 0
 }
 
-ps_active :: proc(q: ^Ps_Query) -> bool {
-	return q.pid > 0
-}
-
-// Starts a query for keys. False if the spawn failed (a failed query, not a crash).
-ps_start :: proc(q: ^Ps_Query, keys: []ptree.Key, now_ns: i64) -> bool {
-	assert(!ps_active(q))
-	clear(&q.out)
-	clear(&q.keys)
-	append(&q.keys, ..keys)
-	q.too_big = false
-	q.start_ns = now_ns
-
-	b := strings.builder_make(context.temp_allocator)
-	for k, i in keys {
-		if i > 0 {
-			strings.write_byte(&b, ',')
-		}
-		strings.write_int(&b, int(k.pid))
-	}
-	bin := strings.clone_to_cstring(q.bin, context.temp_allocator)
-	argv := [?]cstring{bin, "-o", "pid=,rss=,time=", "-p", strings.to_cstring(&b), nil}
-	envp := [?]cstring{"LC_ALL=C", nil}
+// Starts argv (argv[0] is the absolute path) with envp. False if the spawn failed.
+child_spawn :: proc(ch: ^Child, argv: []cstring, envp: []cstring, now_ns: i64) -> bool {
+	assert(!child_active(ch))
+	clear(&ch.out)
+	ch.too_big = false
+	ch.start_ns = now_ns
+	av := make([]cstring, len(argv) + 1, context.temp_allocator)
+	copy(av, argv)
+	ev := make([]cstring, len(envp) + 1, context.temp_allocator)
+	copy(ev, envp)
 
 	fds: [2]posix.FD
 	if posix.pipe(&fds) != .OK {
@@ -106,77 +89,134 @@ ps_start :: proc(q: ^Ps_Query, keys: []ptree.Key, now_ns: i64) -> bool {
 	posix_spawnattr_setsigdefault(&attr, &defaults)
 
 	pid: posix.pid_t
-	err := posix.posix_spawn(&pid, bin, &fa, &attr, raw_data(argv[:]), raw_data(envp[:]))
+	err := posix.posix_spawn(&pid, av[0], &fa, &attr, raw_data(av), raw_data(ev))
 	posix.close(fds[1])
 	if err != .NONE {
 		posix.close(fds[0])
 		return false
 	}
-	q.pid, q.fd = pid, fds[0]
+	ch.pid, ch.fd = pid, fds[0]
 	return true
 }
 
+Child_Exit :: struct {
+	done:   bool, // the child has exited and was reaped
+	normal: bool, // it exited (not killed by a signal) and its output fit
+	code:   int,
+}
+
 // Reads what is ready, then reaps the child if it has exited. Never blocks.
-ps_step :: proc(q: ^Ps_Query) -> Ps_Result {
-	if !ps_active(q) {
-		return .Running
+child_step :: proc(ch: ^Child) -> Child_Exit {
+	if !child_active(ch) {
+		return {}
 	}
-	for q.fd >= 0 {
+	for ch.fd >= 0 {
 		buf: [4096]u8
-		n := posix.read(q.fd, &buf[0], len(buf))
+		n := posix.read(ch.fd, &buf[0], len(buf))
 		if n > 0 {
-			if len(q.out) + int(n) > fallback.OUTPUT_MAX {
-				q.too_big = true
+			if len(ch.out) + int(n) > fallback.OUTPUT_MAX {
+				ch.too_big = true
 			} else {
-				append(&q.out, ..buf[:n])
+				append(&ch.out, ..buf[:n])
 			}
 			continue
 		}
 		if n < 0 && (posix.errno() == .EAGAIN || posix.errno() == .EINTR) {
 			break
 		}
-		posix.close(q.fd) // EOF or a read error
-		q.fd = -1
+		posix.close(ch.fd) // EOF or a read error
+		ch.fd = -1
 	}
 	status: c.int
-	r := posix.waitpid(q.pid, &status, {.NOHANG})
+	r := posix.waitpid(ch.pid, &status, {.NOHANG})
 	if r == 0 {
-		return .Running
+		return {}
 	}
-	q.pid = 0
-	if q.fd >= 0 {
-		posix.close(q.fd)
-		q.fd = -1
+	ch.pid = 0
+	if ch.fd >= 0 {
+		posix.close(ch.fd)
+		ch.fd = -1
 	}
+	if r < 0 || ch.too_big || !posix.WIFEXITED(status) {
+		return {done = true}
+	}
+	return {true, true, int(posix.WEXITSTATUS(status))}
+}
+
+// Kills a running child and reaps it (quick after SIGKILL). Only our own child, by its
+// PID, never a process group.
+child_kill :: proc(ch: ^Child) {
+	if !child_active(ch) {
+		return
+	}
+	posix.kill(ch.pid, .SIGKILL)
+	status: c.int
+	for posix.waitpid(ch.pid, &status, {}) < 0 && posix.errno() == .EINTR {
+	}
+	ch.pid = 0
+	if ch.fd >= 0 {
+		posix.close(ch.fd)
+		ch.fd = -1
+	}
+}
+
+child_destroy :: proc(ch: ^Child) {
+	child_kill(ch)
+	delete(ch.out)
+}
+
+Ps_Query :: struct {
+	using child: Child,
+	bin:         string, // PS_BIN, or ZMON_PS_BIN (test hook)
+	keys:        [dynamic]ptree.Key, // what the running query asked for
+}
+
+Ps_Result :: enum {
+	Running,
+	Ok, // exit 0: out holds the rows
+	Empty, // exit 1 with no output: none of the asked PIDs exists any more
+	Failed,
+}
+
+ps_active :: proc(q: ^Ps_Query) -> bool {
+	return child_active(&q.child)
+}
+
+// Starts a query for keys. False if the spawn failed (a failed query, not a crash).
+ps_start :: proc(q: ^Ps_Query, keys: []ptree.Key, now_ns: i64) -> bool {
+	clear(&q.keys)
+	append(&q.keys, ..keys)
+	b := strings.builder_make(context.temp_allocator)
+	for k, i in keys {
+		if i > 0 {
+			strings.write_byte(&b, ',')
+		}
+		strings.write_int(&b, int(k.pid))
+	}
+	bin := strings.clone_to_cstring(q.bin, context.temp_allocator)
+	return child_spawn(&q.child, {bin, "-o", "pid=,rss=,time=", "-p", strings.to_cstring(&b)}, {"LC_ALL=C"}, now_ns)
+}
+
+ps_step :: proc(q: ^Ps_Query) -> Ps_Result {
+	e := child_step(&q.child)
 	switch {
-	case r < 0 || q.too_big || !posix.WIFEXITED(status):
+	case !e.done:
+		return .Running
+	case !e.normal:
 		return .Failed
-	case posix.WEXITSTATUS(status) == 0:
+	case e.code == 0:
 		return .Ok
-	case posix.WEXITSTATUS(status) == 1 && len(q.out) == 0:
+	case e.code == 1 && len(q.out) == 0:
 		return .Empty
 	}
 	return .Failed
 }
 
-// Kills a running query and reaps it (quick after SIGKILL).
 ps_kill :: proc(q: ^Ps_Query) {
-	if !ps_active(q) {
-		return
-	}
-	posix.kill(q.pid, .SIGKILL)
-	status: c.int
-	for posix.waitpid(q.pid, &status, {}) < 0 && posix.errno() == .EINTR {
-	}
-	q.pid = 0
-	if q.fd >= 0 {
-		posix.close(q.fd)
-		q.fd = -1
-	}
+	child_kill(&q.child)
 }
 
 ps_destroy :: proc(q: ^Ps_Query) {
-	ps_kill(q)
-	delete(q.out)
+	child_destroy(&q.child)
 	delete(q.keys)
 }

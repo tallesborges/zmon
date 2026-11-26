@@ -41,6 +41,7 @@ Processes (live):
 | `left`, `h` | tree: collapse; on a collapsed process or a leaf, go to its parent |
 | `enter`, `space` | tree: expand or collapse |
 | `/` | search |
+| `K` | end the selected process (see End a process) |
 
 Search (`/`): the footer becomes the prompt and the tree area lists the matches. While
 it is open, every printable key is query text, so `q`, `s`, `c`, `j`, and `k` never
@@ -104,6 +105,44 @@ act as commands.
   same colors.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
+
+## End a process
+
+`K` (capital; `k` moves up) in the live list or tree ends the one selected process.
+Each step is its own key press, and only `y` confirms: `n`, `enter`, `esc`, `q`, and any
+other key cancel, and nothing is sent.
+
+| Step | Footer | Keys |
+|------|--------|------|
+| `K` on a macOS app | `Quit app "TextEdit" (pid 123)? It may ask to save. y/N` | `y` asks the app to quit, as its Quit menu does |
+| `K` on any other process | `Send SIGTERM to "sleep" (pid 123)? y/N` | `y` sends SIGTERM |
+| `K` again while it still runs | `… still running (SIGTERM sent 7s ago): f force quit · r ask again · other key cancels` | `f` goes on, `r` asks again |
+| after `f` | `FORCE QUIT "sleep" (pid 123)? Unsaved data will be lost. y/N` | `y` sends SIGKILL |
+
+- Nothing escalates by itself: force quit is offered only after a graceful request, and
+  only when you press `K` again.
+- An app is a process with an `NSRunningApplication` that is not background-only. Its
+  Quit is `terminate`: the app can ask to save or decline. zmon does not load AppKit: it
+  runs its own executable as a short helper (`zmon --app-helper`), off the UI thread,
+  with stderr on `/dev/null`. If that check fails, nothing is sent (zmon never falls
+  back to SIGTERM for a process that may be an app).
+- Refused, with the reason in the footer: PID 0 and 1, zmon itself, zmon's ancestors
+  (its shell, terminal, multiplexer: ending one ends zmon's own session), another user's
+  process (real, effective, or saved UID not ours), a process whose path cannot be read,
+  and macOS system processes (under `/System/`, `/usr/libexec/`, `/usr/sbin/`,
+  `/usr/lib/`, `/sbin/`, `/Library/Apple/`; apps in `/System/Applications/` and the App
+  cryptex, such as TextEdit and Safari, stay allowed). Finder, Dock, and loginwindow are
+  refused. No sudo.
+- One PID only: never a process group, never its children, also on a tree parent with a
+  large `TREE MEM` (the prompt says `only this process, not its 2 children`).
+- The target is its PID plus start time. Right before each signal or quit request, a
+  fresh `sysctl` reading checks the start time, the UIDs, the path, and zmon's ancestors
+  again (the helper checks again right before `terminate`). A target that exits while a
+  prompt is open closes the prompt (`… has exited`); a reused PID is reported as exited,
+  and nothing is sent. The footer reports each result (`SIGTERM sent …`, `quit requested
+  …`, `… has exited`, `… was force quit`, or the error).
+- Not in search (keys there are query text, so a group row cannot be ended) and not in
+  `--demo`. Model: `endproc/` (the checks, no OS calls); UI: `src/endproc.odin`.
 
 ## Processes
 
@@ -260,6 +299,7 @@ Demo fixture (same values as the Bubble Tea playground):
 ```sh
 odin test ptree -vet -strict-style       # tree model, synthetic snapshots
 odin test fallback -vet -strict-style    # ps fallback: parse, CPU delta, staleness
+odin test endproc -vet -strict-style     # end-process checks
 taskpolicy -a uv run tests/pty_zmon.py   # screen; private tmux server, never touches your sessions
 taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under $TMPDIR
 ```
@@ -369,6 +409,25 @@ and an unreadable group as `-`. With the real `/bin/ps`: launchd (root) getting 
 RSS within 2 queries, its RSS within 10% of `/bin/ps`, WindowServer via ps, zmon itself
 staying native, and PID 0 staying `-` and `no access`.
 
+`endproc` tests: each check (gone, zombie, PID reused, PID 0 and 1, zmon, its ancestors,
+each of the three UIDs, unreadable path, system path) and the system path list.
+
+End a process, in `pty_zmon.py`, only on processes the test starts: two copies of a
+tiny C program (one exits on SIGTERM, one ignores it; both log it), a parent with 2
+children, and a disposable app built in the test folder (`ZqxQuit.app`, opened with
+`open -g -n`, unregistered from LaunchServices afterwards; its Dock icon shows while it
+runs). Checks: the SIGTERM prompt with name and PID, `n`, `enter`, and `q` cancelling with
+nothing sent, `y` sending SIGTERM and the exit reported; the stubborn copy still running
+6.5 s after its SIGTERM (no auto force), `K` again offering force quit, `x` cancelling,
+`r` asking again, `f` asking a separate confirmation with the data warning, `n` there
+cancelling, `f` `y` force quitting; a target exiting while the prompt is open; on a tree
+parent the "not its 2 children" note, and the children still running after it ends; the
+app prompt (`Quit app`, not SIGTERM), its quit request reaching the app with no SIGTERM;
+an app that declines staying up, then force quit; refusals (never confirmed) for PID 1,
+PID 0, zmon, zmon's shell, WindowServer (another user), and our own `cfprefsd`
+(`/usr/sbin`); `K` as search text; `K` doing nothing in `--demo`; no helper left
+running.
+
 `pty_scan.py` builds a fixture (1,200+ dirs, a hard link, symlinks to a file and to an
 outside dir, a fifo, an unreadable dir) and compares the totals with an independent
 Python walk. It checks progress, 4 workers, navigation during a scan (on `--demo`),
@@ -394,6 +453,10 @@ to test another build. Test hook: `ZMON_PS_BIN=/abs/path` runs that program inst
 - Homebrew ncurses reads terminfo from `~/.terminfo` and its own share dir, not
   `/usr/share/terminfo`.
 
+- End-process limits: macOS has no handle for a process, so a PID can be reused between
+  the last check and the signal (a window of microseconds after a fresh `sysctl`
+  reading). An app that is busy may take a while to answer its quit request; zmon waits
+  up to 5 s for the helper and then offers force quit on the next `K`.
 - Tree limits: names are 16 bytes for other users' processes (a sysctl limit), and
   search sees only those 16 bytes. Case folding is ASCII only. Names wider than one
   column per rune (for example CJK) can misalign the row. No kill. A process
