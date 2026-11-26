@@ -1,5 +1,6 @@
 package zmon
 
+import "core:c"
 import "core:fmt"
 import "core:strings"
 import "core:time"
@@ -14,6 +15,9 @@ sample_procs :: proc(app: ^App) {
 	if app.procs_ok {
 		now_ns := i64(time.tick_diff(app.t0, time.tick_now())) + 1 // > 0: 0 means "no sample"
 		ptree.update(&app.tree, app.snap[:], now_ns, time.to_unix_nanoseconds(time.now()) / 1000)
+		if app.searching {
+			ptree.search_refresh(&app.tree, &app.search)
+		}
 	}
 }
 
@@ -140,4 +144,136 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		text = fmt.tprintf("%s %s stale: read failed", text, d)
 	}
 	put(app, dy, 0, text, cols, nc.A_BOLD)
+}
+
+// Search prompt on the footer row: "/query_  2/5  enter show  esc cancel".
+draw_prompt :: proc(app: ^App, y, cols: int) {
+	s := &app.search
+	q := ptree.query(s)
+	status: string
+	switch {
+	case q == "":
+		status = "name or PID"
+	case len(s.matches) == 0:
+		status = "no matches"
+	case:
+		status = fmt.tprintf("%d/%d", s.row + 1, len(s.matches))
+	}
+	hint := "  enter show  esc cancel"
+	// Keep the end of the query visible: it is what was just typed.
+	qw := max(1, cols - 2 - 2 - len(status))
+	runes := strings.rune_count(q)
+	if runes > qw {
+		skip := runes - qw
+		for _, i in q {
+			if skip == 0 {
+				q = q[i:]
+				break
+			}
+			skip -= 1
+		}
+	}
+	put(app, y, 0, "/", cols, nc.A_BOLD)
+	put(app, y, 1, q, cols - 1)
+	x := 1 + strings.rune_count(q)
+	put(app, y, x, " ", cols - x, nc.A_REVERSE) // cursor
+	x += 3
+	put(app, y, x, status, cols - x, len(s.matches) == 0 && q != "" ? attr_of(app, .Warn) : nc.A_BOLD)
+	x += len(status)
+	if x + len(hint) <= cols {
+		put(app, y, x, hint, cols - x, nc.A_DIM)
+	}
+}
+
+// Match list shown in place of the tree while searching.
+draw_matches :: proc(app: ^App, y, h, cols: int) {
+	t, s := &app.tree, &app.search
+	if h <= 0 {
+		return
+	}
+	if len(s.matches) == 0 {
+		msg := ptree.query(s) == "" ? "type a name or PID; esc to go back" : "no matches"
+		put(app, y, 0, msg, cols, nc.A_DIM)
+		return
+	}
+	has_detail, has_header := h >= 2, h >= 4
+	visible := h - int(has_detail) - int(has_header)
+	app.tree_h = visible
+
+	pid_w, cpu_w, mem_w, up_w := 7, 0, 0, 0
+	switch {
+	case cols >= TREE_WIDE_MIN:
+		cpu_w, mem_w, up_w = 6, 7, 6
+	case cols >= 30:
+		cpu_w, mem_w = 5, 6
+	}
+	name_w := cols - pid_w - cpu_w - mem_w - up_w
+	row_y := y
+	if has_header {
+		hdr := strings.concatenate({fit("MATCH", name_w), fit("PID", pid_w, true), fit(cpu_w > 0 ? "CPU%" : "", cpu_w, true), fit(mem_w > 0 ? "MEM" : "", mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
+		put(app, row_y, 0, hdr, cols, nc.A_BOLD)
+		row_y += 1
+	}
+	ptree.search_scroll(s, visible)
+	for i in 0 ..< min(visible, len(s.matches) - s.top) {
+		r := s.top + i
+		idx := s.matches[r].idx
+		p := &t.procs[idx]
+		line := strings.concatenate({
+			fit(strings.concatenate({"  ", ptree.name(p)}, context.temp_allocator), name_w),
+			fit(fmt.tprintf("%d", p.key.pid), pid_w, true),
+			fit(cpu_w > 0 ? fmt_cpu(t.cpu_pct[idx]) : "", cpu_w, true),
+			fit(mem_w > 0 ? fmt_mem(p.mem) : "", mem_w, true),
+			fit(up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : "", up_w, true),
+		}, context.temp_allocator)
+		put(app, row_y + i, 0, line, cols, r == s.row ? nc.A_REVERSE | nc.A_BOLD : 0)
+	}
+	if !has_detail {
+		return
+	}
+	// Ancestors, nearest first, so a narrow pane cuts the farthest ones.
+	i, ok := ptree.search_current(t, s)
+	if !ok {
+		return
+	}
+	p := &t.procs[i]
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, "pid %d %s up %s", p.key.pid, app.g.dot, fmt_age(t.now_us - p.key.start_us, long = true))
+	sep := fmt.tprintf(" %s ", app.g.dot)
+	for a, n := t.parent[i], 0; a >= 0 && n < 3; a, n = t.parent[a], n + 1 {
+		strings.write_string(&b, sep)
+		if n == 0 {
+			strings.write_string(&b, "in ")
+		}
+		strings.write_string(&b, ptree.name(&t.procs[a]))
+		sep = fmt.tprintf(" %s ", app.g.up)
+	}
+	put(app, y + h - 1, 0, strings.to_string(b), cols, nc.A_BOLD)
+}
+
+// Keys while the search prompt is open. Printable keys are query text, never commands.
+handle_search_key :: proc(app: ^App, ch: c.int) {
+	t, s := &app.tree, &app.search
+	switch ch {
+	case 27: // esc: back to the tree, unchanged
+		app.searching = false
+	case nc.KEY_ENTER, '\n', '\r':
+		if ptree.search_accept(t, s) {
+			app.searching = false
+		}
+	case nc.KEY_BACKSPACE, 127, 8:
+		ptree.search_backspace(t, s)
+	case 21: // ctrl-u
+		ptree.search_set(t, s, "")
+	case nc.KEY_UP, 16: // ctrl-p
+		ptree.search_move(t, s, -1)
+	case nc.KEY_DOWN, 14: // ctrl-n
+		ptree.search_move(t, s, 1)
+	case nc.KEY_PPAGE:
+		ptree.search_move(t, s, -max(1, app.tree_h))
+	case nc.KEY_NPAGE:
+		ptree.search_move(t, s, max(1, app.tree_h))
+	case 0x20 ..= 0xff:
+		ptree.search_type(t, s, u8(ch))
+	}
 }

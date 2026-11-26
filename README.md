@@ -3,9 +3,11 @@
 A one-screen system monitor for a terminal pane (made for a zmux split). Odin + Homebrew
 ncurses (wide-character `libncursesw`). macOS only.
 
-By default it shows live macOS system CPU and memory charts and a live, read-only
-process tree. `--demo` shows a fixed, labeled fixture with a flat process table, used by
-the screen tests. Both modes have a read-only, cancellable folder-size scan.
+By default it shows live macOS CPU and memory charts and a live, read-only, searchable
+process tree, with no title line. `--demo` shows a fixed fixture with a flat process
+table and a `DEMO DATA` label, used by the screen tests. A read-only, cancellable
+folder-size scan is kept for later; it is hidden unless `--scan` or `--scan-root` is
+given.
 
 ## Build and run
 
@@ -13,14 +15,16 @@ Needs Odin (tested with dev-2026-09) and Homebrew `ncurses` (6.6, keg-only).
 
 ```sh
 ./build.sh                          # -> build/zmon, linked to $(brew --prefix ncurses)/lib/libncursesw
-./build/zmon                       # live; scan root = current directory
-./build/zmon --scan-root ~/Downloads   # also --scan-root=PATH
+./build/zmon                       # live CPU, memory, and process tree
 ./build/zmon --demo                # deterministic fixture, labeled DEMO DATA
+./build/zmon --scan                # also show the folder scan, root = current directory
+./build/zmon --scan-root ~/Downloads   # scan another root (also --scan-root=PATH)
 ./build/zmon -version              # "zmon 0.1.0 (ncurses 6.6.20251230)"
 ```
 
-Keys, both modes: `s` start or restart the scan (ignored while one runs), `c` cancel
-it, `q` quit (also mid-scan). `NO_COLOR` disables colors.
+Keys, both modes: `q` quit. With `--scan`/`--scan-root` only: `s` start or restart
+the scan (ignored while one runs), `c` cancel it. Without them, `s` and `c` do nothing.
+`NO_COLOR` disables colors.
 
 Process tree (live):
 
@@ -32,6 +36,19 @@ Process tree (live):
 | `right`, `l` | expand; on an expanded process, go to its first child |
 | `left`, `h` | collapse; on a collapsed process or a leaf, go to its parent |
 | `enter`, `space` | expand or collapse |
+| `/` | search |
+
+Search (`/`): the footer becomes the prompt and the tree area lists the matches. While
+it is open, every printable key is query text, so `q`, `s`, `c`, `j`, and `k` never
+act as commands.
+
+| Key | Action |
+|-----|--------|
+| text | name (case-insensitive) or PID |
+| `up`/`down`, `ctrl-p`/`ctrl-n`, `pgup`/`pgdn` | choose a match |
+| `enter` | select it in the tree and expand its ancestors; with no match, nothing |
+| `esc` | back to the tree, unchanged |
+| `backspace`, `ctrl-u` | delete a character, clear |
 
 `--demo` table: `up`/`down` (or `k`/`j`) select, `home`/`end` (or `g`/`G`) first/last.
 
@@ -40,15 +57,21 @@ Process tree (live):
 | Part | Live mode (default) | `--demo` |
 |------|---------------------|----------|
 | CPU chart and readout | live: whole-system busy share, 1 s samples, 60 s window | fixture |
-| MEM chart and readout | live: "Memory Used", total from `hw.memsize` | fixture |
+| MEM chart and readout | live: "Memory Used" as % of `hw.memsize`, GiB, swap | fixture (GiB only) |
 | Process tree | live, refreshed every 1 s | not shown (flat fixture table instead) |
-| Folder scan | live, read-only | live, read-only |
+| Folder scan | hidden; `--scan` shows it | hidden; `--scan` shows it |
 
 - CPU: `host_statistics(HOST_CPU_LOAD_INFO)`. The share of non-idle ticks between two
   readings, so the first value appears after 1 s.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
   compressor pages) x page size, from `host_statistics64(HOST_VM_INFO64)`. File cache
-  does not count.
+  does not count. The readout is `MEM 71%  22.6 of 32 GiB  swap 1.0 GiB  +0.1 GiB in
+  window`; the chart plots the percent on a fixed 0-100% scale, like CPU.
+- Swap: system-wide swap in use from `sysctl vm.swapusage`, read once per sample in
+  process (no child command). `swap 0` means none in use, `swap -` that it could not be
+  read. It is not part of the RAM percent.
+- Narrow panes: the MEM readout parts come in this order, each one whole or not at
+  all: percent, GiB used of total, swap, change in the window.
 - Colors: CPU bars and readout are green, yellow at 50% or more, red at 75% or more.
   MEM is blue. Tree CPU cells use the same colors.
 
@@ -77,6 +100,13 @@ Process tree (live):
   32-byte name, and `proc_pid_rusage` the CPU time and footprint, only when its start
   time matches. Zombies are left out. Model: `ptree/` (no OS calls); collector:
   `src/procs.odin`.
+- Search covers every process in the current snapshot, collapsed branches included.
+  Order: exact PID, name prefix, name substring, PID prefix; PID order inside each.
+  Each match row shows the PID (and CPU, MEM, UP when wide enough); the detail line
+  shows the highlighted match's ancestors, nearest first (`in login ‹ zmux ‹ launchd`),
+  so duplicate names can be told apart. The list refreshes every second: the highlight
+  follows its process, and when that process exits it moves to the match now at the
+  same position. Searching never changes the tree until `enter`.
 - Cost: about 0.6% of one core and 3.5 MB RSS on a Mac with about 840 processes.
 
 Demo fixture (same values as the Bubble Tea playground):
@@ -100,6 +130,7 @@ Demo fixture (same values as the Bubble Tea playground):
   a worker walks the subdirectory itself, so memory stays bounded.
 - Workers check the cancel flag before every entry. `q` and signals cancel, then join
   the workers before the terminal is restored.
+- Shown only with `--scan` or `--scan-root`; otherwise the root is not even resolved.
 - The UI redraws on each live sample, every 100 ms while a scan runs, and at once when
   the scan ends.
 - Test hook: `ZMON_SCAN_DELAY_MS=N` sleeps N ms per entry, so a scan can be interrupted.
@@ -128,19 +159,31 @@ taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under 
 are inserted above it, exit of the selection and of its parent, PID reuse (of any
 process and of the selected one), reparenting, navigation, state bounded over 1,000
 refreshes with churning PIDs, broken parent links (cycles, self-parent, missing
-parent), and name cleanup.
+parent), and name cleanup. Search: a match under a collapsed branch and `accept`
+revealing it, case, duplicate names and rank order, PID versus digits in a name, no
+match and empty query, accept with no match, refresh when a match appears, exits, has
+its PID reused, or all matches exit, and query limits.
 
 `pty_zmon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
-and that the curses symbols bind to Homebrew `libncursesw` 6.6. On the live screen: the
-LIVE label and no demo data, CPU in 0..100, MEM total equal to `hw.memsize`, MEM used
-within 1 GiB of an independent `vm_stat` reading, one new sample per second, and the
-stacked layout. On the live tree, with a known pair (the test's shell and a
+and that the curses symbols bind to Homebrew `libncursesw` 6.6. On the live screen: CPU
+on row 0 (no title line), no demo data, no scan row, `s` starts no hidden scan thread,
+CPU in 0..100, MEM total equal to `hw.memsize`, MEM used within 1 GiB of an independent
+`vm_stat` reading, MEM % equal to used / total and within 3 points of `vm_stat`, the
+MEM chart's fixed 100%/0% scale and its bar height for that percent, swap equal to
+`sysctl vm.swapusage`, one new sample per second, the stacked layout, and the narrow
+MEM readout (swap kept at 40 columns, dropped whole at 30, percent only at 22). On the live tree, with a known pair (the test's shell and a
 `/bin/sleep` child it starts): zmon starts selected with the right PPID, `h`/`l`/`j`
 reach the parent and the child, the idle child shows `0.0` CPU and a known size, the
 child's uptime, selection kept over two refreshes, the selection moving to the parent
 when the child is killed, collapse and expand, `-` and `metrics: no access` on
-`kernel_task`, and the 34-column layout.
+`kernel_task`, and the 34-column layout. Search, with test processes built from a tiny C
+program (`zqx-parent` with a `zqx-leaf` child, and two `zqx-dup`): the leaf hidden
+under its collapsed parent, found by `ZQX-LEAF` (the `Q` does not quit), `enter`
+selecting it and expanding the parent, both duplicates in PID order, the highlight kept
+over two refreshes and moving to the other duplicate when it is killed, `esc` leaving
+the selection unchanged, no matches (`q`/`s`/`c` typed as text, `enter` keeping the
+prompt), exact PID first, the last match exiting, and the 30x12 layout.
 
 `pty_scan.py` builds a fixture (1,200+ dirs, a hard link, symlinks to a file and to an
 outside dir, a fifo, an unreadable dir) and compares the totals with an independent
@@ -165,11 +208,12 @@ to test another build.
 - Homebrew ncurses reads terminfo from `~/.terminfo` and its own share dir, not
   `/usr/share/terminfo`.
 
-- Tree limits: names are 16 bytes for other users' processes (a sysctl limit). Names
-  wider than one column per rune (for example CJK) can misalign the row. No sorting,
-  search, or kill. A process that starts and exits between two refreshes is never
-  shown.
+- Tree limits: names are 16 bytes for other users' processes (a sysctl limit), and
+  search sees only those 16 bytes. Case folding is ASCII only. Names wider than one
+  column per rune (for example CJK) can misalign the row. No sorting or kill. A process
+  that starts and exits between two refreshes is never shown. `ctrl-c` quits zmon, also
+  in the search prompt.
 
 ## Later ideas
 
-Sort and search in the tree, Git integration, cleanup actions. Not started.
+Tabs (the scan can move to one), sorting, Git integration, cleanup actions. Not started.

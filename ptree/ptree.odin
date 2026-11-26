@@ -203,10 +203,15 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 // Selects the process with this PID and expands its ancestors. False if it is not listed.
 select_pid :: proc(t: ^Tree, pid: i32) -> bool {
 	i, ok := t.by_pid[pid]
-	if !ok {
+	return ok && select_key(t, t.procs[i].key)
+}
+
+// Selects this exact process and expands its ancestors. False if it is gone.
+select_key :: proc(t: ^Tree, k: Key) -> bool {
+	if _, ok := find(t, k); !ok {
 		return false
 	}
-	t.sel, t.has_sel = t.procs[i].key, true
+	t.sel, t.has_sel = k, true
 	expand_ancestors(t)
 	build_rows(t)
 	locate(t)

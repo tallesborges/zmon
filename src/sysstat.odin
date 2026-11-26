@@ -107,3 +107,22 @@ sample_mem_used :: proc(s: ^Sampler) -> (bytes: u64, ok: bool) {
 	pages := app + u64(vm.wire_count) + u64(vm.compressor_page_count)
 	return min(pages * s.page_size, s.mem_total), true
 }
+
+// struct xsw_usage (<sys/sysctl.h>)
+Swap_Usage :: struct {
+	total:    u64,
+	avail:    u64,
+	used:     u64,
+	pagesize: u32,
+	encrypt:  i32,
+}
+#assert(size_of(Swap_Usage) == 32)
+
+// System-wide swap in use, in bytes. False when vm.swapusage cannot be read.
+sample_swap_used :: proc() -> (bytes: u64, ok: bool) {
+	u: Swap_Usage
+	if !unix.sysctlbyname("vm.swapusage", &u) {
+		return 0, false
+	}
+	return u.used, true
+}

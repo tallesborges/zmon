@@ -70,7 +70,7 @@ def setup():
         f.write('set -g default-terminal "tmux-256color"\nset -g status off\n')
 
 
-def start(w, h, name, env="LANG=en_US.UTF-8", args=(), cwd=None, kid=False):
+def start(w, h, name, env="LANG=en_US.UTF-8", args=(), cwd=None, kid=False, pre=""):
     tmux("kill-session", "-t", "s", check=False)
     pfx = os.path.join(OUT, name)
     for ext in (".before", ".after", ".exit", ".err", ".pid", ".ppid", ".kid"):
@@ -83,6 +83,7 @@ def start(w, h, name, env="LANG=en_US.UTF-8", args=(), cwd=None, kid=False):
             + (f"cd '{cwd}'\n" if cwd else "")
             + f"echo $$ > '{pfx}.ppid'\n"
             + (f"/bin/sleep 600 & echo $! > '{pfx}.kid'\n" if kid else "")
+            + pre
             + f"stty -g > '{pfx}.before'\n"
             f"env {env} sh -c 'echo $$ > \"{pfx}.pid\"; exec \"$@\"' sh '{BIN}' {' '.join(shlex.quote(a) for a in args)} 2> '{pfx}.err'\n"
             "code=$?\n"
@@ -103,6 +104,10 @@ def keys(*k):
     tmux("send-keys", "-t", "s", *k)
 
 
+def type_text(text):
+    tmux("send-keys", "-t", "s", "-l", text)
+
+
 def exited(pfx, timeout=3.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -121,7 +126,8 @@ def selected(screen):
 
 
 CPU_LINE = re.compile(r"CPU (\d+)%  peak (\d+)%")
-MEM_LINE = re.compile(r"MEM (\d+\.\d) of (\d+) GiB")
+SWAP = re.compile(r"MEM [^\n]*?  swap (-|0|\d+ MiB|\d+\.\d GiB)")
+MEM_LINE = re.compile(r"MEM (\d+)%  (\d+\.\d) of (\d+) GiB")
 
 
 def vm_used_gib():
@@ -131,6 +137,23 @@ def vm_used_gib():
     n = {k.strip(): int(v.strip().rstrip(".")) for k, v in (l.split(":", 1) for l in out.splitlines()[1:] if ":" in l)}
     pages = n["Anonymous pages"] - n["Pages purgeable"] + n["Pages wired down"] + n["Pages occupied by compressor"]
     return pages * page / (1 << 30)
+
+
+EIGHTHS = {c: i for i, c in enumerate(" ▁▂▃▄▅▆▇█")}
+
+
+def mem_scale(screen):
+    """MEM chart, side-by-side layout: (rows, eighths filled in the newest column)."""
+    lines = (screen or "").splitlines()
+    top = next((i for i, l in enumerate(lines) if l.count("100%") == 2), None)
+    bottom = next((i for i, l in enumerate(lines) if i > (top or 0) and re.search(r"0%.*  0%", l)), None)
+    if top is None or bottom is None:
+        return None
+    width = max(len(l) for l in lines[top:bottom + 1])
+    col = [l.ljust(width)[width - 1] for l in lines[top:bottom + 1]]
+    if any(ch not in EIGHTHS for ch in col):
+        return None
+    return bottom - top + 1, sum(EIGHTHS[ch] for ch in col)
 
 
 def bar_cells(screen):
@@ -148,15 +171,36 @@ def live_checks():
     save("live-100x30", s if s is not None else cap())
     record("live: first CPU reading within 4s", s is not None, "" if s else repr(cap()))
     s = s or ""
-    record("live: LIVE label, no demo label", "LIVE" in s and "DEMO" not in s and "not live" not in s)
+    lines = s.splitlines()
+    record("live: row 0 is the CPU readout, no title line", bool(lines) and lines[0].startswith("CPU "), lines[0] if lines else "")
+    record("live: no demo label", "DEMO" not in s and "not live" not in s and "LIVE" not in s)
+    record("live: no scan row or scan keys", "SCAN" not in s and "s scan" not in s and "/ search" in s)
     record("live: no demo rows", "DEMO" not in s and all(row(s, n) is None for n in ("worker", "editor", "helper")))
     m = CPU_LINE.search(s)
     record("live: CPU now and peak in 0..100", m is not None and 0 <= int(m.group(1)) <= int(m.group(2)) <= 100, m and m.group(0))
     m = MEM_LINE.search(s)
     total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / (1 << 30)
     want = vm_used_gib()
-    record("live: MEM total matches hw.memsize", m is not None and int(m.group(2)) == round(total), f"{m and m.group(0)} want {total:.0f}")
-    record("live: MEM used within 1 GiB of vm_stat", m is not None and abs(float(m.group(1)) - want) < 1.0, f"{m and m.group(1)} want {want:.1f}")
+    record("live: MEM total matches hw.memsize", m is not None and int(m.group(3)) == round(total), f"{m and m.group(0)} want {total:.0f}")
+    record("live: MEM used within 1 GiB of vm_stat", m is not None and abs(float(m.group(2)) - want) < 1.0, f"{m and m.group(2)} want {want:.1f}")
+    # The shown GiB is rounded to 0.1, so the percent can differ from it by 0.2 points.
+    pct = m and int(m.group(1))
+    record("live: MEM % = used / total", m is not None and abs(pct - float(m.group(2)) / total * 100) <= 0.5 + 0.05 / total * 100, f"{pct}% of {m and m.group(2)}/{total:.0f}")
+    record("live: MEM % within 3 points of vm_stat", m is not None and abs(pct - want / total * 100) <= 3, f"{pct}% want {want / total * 100:.1f}%")
+    scale = mem_scale(s)
+    record("live: MEM chart has a fixed 100%/0% scale, no GiB labels", scale is not None and not re.search(r"\d+G\b", s), str(scale))
+    if scale:
+        h, eighths = scale
+        expect = pct / 100 * h * 8
+        record("live: MEM bar height matches the percent", abs(eighths - expect) <= 0.5 + h * 8 * 0.005 + 1, f"{eighths}/{h * 8} eighths for {pct}%")
+    m = SWAP.search(s)
+    used = int(re.search(r"used = ([\d.]+)M", subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True).stdout).group(1).replace(".", "")) / 100
+    shown = None if m is None else 0.0 if m.group(1) == "0" else float(m.group(1).split()[0]) * (1024 if "GiB" in m.group(1) else 1)
+    record("live: swap matches sysctl vm.swapusage", shown is not None and abs(shown - used) <= max(64, used * 0.06), f"{m and m.group(1)} want {used:.0f} MiB")
+    keys("s")  # scan is hidden: s and c do nothing
+    time.sleep(0.4)
+    s2 = cap()
+    record("live: s starts no hidden scan", "SCAN" not in s2 and threads(pfx) == 1, str(threads(pfx)))
     first = bar_cells(s)
     s = wait_for(lambda s: bar_cells(s) >= first + 2, timeout=5)
     record("live: chart grows by one sample per second", s is not None, f"{first} -> {bar_cells(cap())}")
@@ -164,6 +208,15 @@ def live_checks():
     s = wait_for(lambda s: any(l.startswith("CPU ") for l in s.splitlines()) and any(l.startswith("MEM ") for l in s.splitlines()))
     save("live-40x12", s if s is not None else cap())
     record("live: stacked at 40x12", s is not None, "" if s else repr(cap()))
+    record("live: 40 cols still has swap", s is not None and SWAP.search(s) is not None)
+    resize(30, 12)
+    s = wait_for(lambda s: re.search(r"^MEM \d+%  \d+\.\d of \d+ GiB\s*$", s, re.M) is not None)
+    save("live-30x12", s if s is not None else cap())
+    record("live: 30 cols keeps % and GiB, drops swap whole", s is not None, "" if s else repr(cap()))
+    resize(22, 12)
+    s = wait_for(lambda s: re.search(r"^MEM \d+%\s*$", s, re.M) is not None)
+    save("live-22x12", s if s is not None else cap())
+    record("live: 22 cols keeps the percent first", s is not None, "" if s else repr(cap()))
     keys("q")
     code, same = exited(pfx)
     record("live: q exits 0, termios restored", code == "0" and same, f"exit={code}")
@@ -267,6 +320,175 @@ def tree_checks():
                 pass
 
 
+def threads(pfx):
+    pid = read(pfx + ".pid")
+    out = subprocess.run(["ps", "-M", "-p", str(pid)], capture_output=True, text=True).stdout
+    return len(out.strip().splitlines()) - 1
+
+
+KID_C = r"""
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc > 1 && fork() == 0) {
+        char *args[] = {argv[1], 0};
+        execv(argv[1], args);
+        _exit(1);
+    }
+    for (;;) pause();
+}
+"""
+
+
+def build_kids():
+    d = os.path.join(OUT, "kids")
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "kid.c")
+    with open(src, "w") as f:
+        f.write(KID_C)
+    subprocess.run(["cc", "-o", os.path.join(d, "zqx-dup"), src], check=True)
+    for n in ("zqx-parent", "zqx-leaf"):
+        subprocess.run(["cp", os.path.join(d, "zqx-dup"), os.path.join(d, n)], check=True)
+    return d
+
+
+def prompt(screen):
+    """The search prompt: (query, status) from the footer, or None."""
+    lines = (screen or "").splitlines()
+    if not lines:
+        return None
+    m = re.match(r"^/(\S*) +(name or PID|no matches|\d+/\d+)", lines[-1])
+    return (m.group(1), m.group(2)) if m else None
+
+
+def matches(screen):
+    """(name, pid) of each match row, in order."""
+    out = []
+    for line in (screen or "").splitlines():
+        m = re.match(r"^  (\S+) +(\d+)(?: +\S+){0,3}\s*$", line)
+        if m:
+            out.append((m.group(1), int(m.group(2))))
+    return out
+
+
+def tree_line(screen, name):
+    for line in (screen or "").splitlines():
+        if re.match(rf"^ *[▾▸ ] {re.escape(name)} ", line):
+            return line
+    return None
+
+
+def child_of(pid, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+        kids = [int(a) for a, b in (l.split() for l in out.splitlines()) if int(b) == pid]
+        if kids:
+            return kids[0]
+        time.sleep(0.05)
+    raise RuntimeError(f"no child of {pid}: {subprocess.run(['ps', '-axo', 'pid,ppid,comm'], capture_output=True, text=True).stdout[-2000:]}")
+
+
+def search_checks():
+    kids = build_kids()
+    pre = (f"'{kids}/zqx-parent' '{kids}/zqx-leaf' & echo $! > '{OUT}/search.parent'\n"
+           f"'{kids}/zqx-dup' & echo $! > '{OUT}/search.dup1'\n"
+           f"'{kids}/zqx-dup' & echo $! > '{OUT}/search.dup2'\n")
+    pfx = start(100, 30, "search", pre=pre)
+    pids = []
+    try:
+        # The first snapshot can come before zqx-parent forks its leaf; wait for the marker.
+        s = wait_for(lambda s: detail(s) is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or ""), timeout=4)
+        parent = read(OUT + "/search.parent")
+        dups = sorted([read(OUT + "/search.dup1"), read(OUT + "/search.dup2")])
+        leaf = child_of(parent)
+        pids = [parent, leaf, *dups]
+        start_sel = detail(s)[0]
+        save("search-start", s)
+        record("search: leaf hidden under collapsed parent", s is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or "") and tree_line(s, "zqx-leaf") is None)
+
+        keys("/")
+        s = wait_for(lambda s: prompt(s) == ("", "name or PID"))
+        record("search: / opens the prompt", s is not None and "type a name or PID" in s)
+        type_text("ZQX-LEAF")  # Q would quit outside the prompt
+        s = wait_for(lambda s: prompt(s) == ("ZQX-LEAF", "1/1"))
+        save("search-leaf", s)
+        record("search: case-insensitive, finds the hidden leaf", s is not None and matches(s) == [("zqx-leaf", leaf)], str(matches(s)))
+        record("search: detail names the ancestors", s is not None and f"pid {leaf} " in s and "in zqx-parent" in s)
+        keys("Enter")
+        s = wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == leaf)
+        save("search-accepted", s)
+        record("search: enter selects it in the tree", s is not None, str(detail(cap())))
+        record("search: enter expands its parent", s is not None and "▾ zqx-parent" in (tree_line(s, "zqx-parent") or "") and tree_line(s, "zqx-leaf") is not None)
+
+        keys("/")
+        type_text("zqx-dup")
+        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "1/2"))
+        save("search-dups", s)
+        record("search: duplicate names, both listed in PID order", s is not None and matches(s) == [("zqx-dup", dups[0]), ("zqx-dup", dups[1])], str(matches(s)))
+        keys("Down")
+        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "2/2") and f"pid {dups[1]} " in s)
+        record("search: down highlights the second", s is not None)
+        time.sleep(2.2)
+        s = cap()
+        record("search: highlight kept across refreshes", prompt(s) == ("zqx-dup", "2/2") and f"pid {dups[1]} " in s, str(prompt(s)))
+        os.kill(dups[1], 15)
+        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "1/1"), timeout=4)
+        save("search-match-exited", s)
+        record("search: highlighted match exits, highlight moves to the other", s is not None and matches(s) == [("zqx-dup", dups[0])] and f"pid {dups[0]} " in s)
+        keys("Escape")
+        s = wait_for(lambda s: prompt(s) is None and detail(s) is not None)
+        record("search: esc cancels, selection unchanged", s is not None and detail(s)[0] == leaf, str(detail(s)))
+
+        keys("/")
+        type_text("zqx-scq-none")
+        s = wait_for(lambda s: prompt(s) == ("zqx-scq-none", "no matches"))
+        save("search-none", s)
+        record("search: no matches", s is not None and "no matches" in s)
+        keys("Enter")
+        time.sleep(0.3)
+        s = cap()
+        record("search: q/s/c are text, not commands", not os.path.exists(pfx + ".exit") and "SCAN" not in s and threads(pfx) == 1)
+        record("search: enter with no match keeps the prompt", prompt(s) == ("zqx-scq-none", "no matches"))
+        keys("C-u")
+        type_text(str(parent))
+        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == str(parent) and p[1] != "no matches")
+        record("search: exact PID ranks first", s is not None and matches(s)[:1] == [("zqx-parent", parent)], str(matches(s)[:3]))
+        keys("Enter")
+        s = wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == parent)
+        record("search: enter on a PID match selects it", s is not None)
+
+        keys("/")
+        type_text("zqx-dup")
+        wait_for(lambda s: prompt(s) == ("zqx-dup", "1/1"))
+        os.kill(dups[0], 15)
+        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "no matches"), timeout=4)
+        record("search: last match exits, list shows no matches", s is not None)
+        keys("Enter")
+        time.sleep(0.2)
+        record("search: enter after the match exited does nothing", prompt(cap()) == ("zqx-dup", "no matches"))
+        keys("Escape")
+        s = wait_for(lambda s: prompt(s) is None)
+        record("search: selection still the PID match", s is not None and detail(s)[0] == parent)
+
+        resize(30, 12)
+        keys("/")
+        type_text("zqx-leaf")
+        s = wait_for(lambda s: prompt(s) == ("zqx-leaf", "1/1") and matches(s) == [("zqx-leaf", leaf)])
+        save("search-30x12", s if s is not None else cap())
+        record("search: usable at 30x12", s is not None, "" if s else repr(cap()))
+        keys("Escape")
+        wait_for(lambda s: prompt(s) is None)
+        keys("q")
+        code, same = exited(pfx)
+        record("search: q after esc exits 0, termios restored", code == "0" and same, f"exit={code}")
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
+
+
 def main():
     setup()
 
@@ -342,6 +564,7 @@ def main():
 
     live_checks()
     tree_checks()
+    search_checks()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

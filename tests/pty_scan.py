@@ -129,8 +129,8 @@ def main():
     rec("q after complete exits 0, termios restored", code == "0" and same, f"exit={code}")
 
     # 2. Slow scan on the demo screen (the table makes navigation checkable): progress,
-    # navigation, cancel, restart, quit mid-scan. Default root = cwd.
-    pfx = t.start(120, 30, "scan-slow", env="LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=2", args=t.DEMO, cwd=root)
+    # navigation, cancel, restart, quit mid-scan. --scan with the default root = cwd.
+    pfx = t.start(120, 30, "scan-slow", env="LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=2", args=[*t.DEMO, "--scan"], cwd=root)
     t.wait_for("press s to scan")
     t.keys("s")
     s = t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] >= 20, timeout=10)

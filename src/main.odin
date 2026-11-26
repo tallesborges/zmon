@@ -62,6 +62,7 @@ Glyphs :: struct {
 	delta:  string,
 	open:   string, // expanded tree node
 	closed: string,
+	up:     string, // "in parent < grandparent" in the search detail line
 }
 
 UNICODE_GLYPHS :: Glyphs {
@@ -73,6 +74,7 @@ UNICODE_GLYPHS :: Glyphs {
 	delta  = "Δ",
 	open   = "▾",
 	closed = "▸",
+	up     = "‹",
 }
 
 ASCII_GLYPHS :: Glyphs {
@@ -84,6 +86,7 @@ ASCII_GLYPHS :: Glyphs {
 	delta  = "chg",
 	open   = "-",
 	closed = "+",
+	up     = "<",
 }
 
 // Sample history, oldest first. The newest sample is always buf[SAMPLES-1]; the valid
@@ -109,6 +112,7 @@ App :: struct {
 	sampler:     Sampler,
 	next_sample: time.Tick,
 	mem_total:   f64, // MiB; live only
+	swap_used:   i64, // bytes; -1 = unavailable; live only
 	cpu:         History,
 	ram:         History, // MiB
 	procs:       []Proc, // demo only; empty when live
@@ -123,6 +127,9 @@ App :: struct {
 	colors:      bool,
 	g:           Glyphs,
 	scan:        ^Scan,
+	scan_on:     bool, // --scan or --scan-root: show the scan line and s/c keys
+	searching:   bool, // live only: the footer is the search prompt, keys are text
+	search:      ptree.Search,
 	home:        string,
 }
 
@@ -319,22 +326,68 @@ draw_chart_block :: proc(app: ^App, which: Chart, y, x, w, h: int) {
 			return
 		}
 		now := data[len(data) - 1]
+		put(app, y, x, "MEM", w, nc.A_BOLD | attr_of(app, .Mem))
+		// Parts in priority order. Each is added whole; the first that does not fit ends the line.
+		parts: [4]string
+		if app.live {
+			parts = {fmt.tprintf("%.0f%%", mem_pct(now, app.mem_total)), fmt.tprintf("  %.1f of %.0f GiB", now / 1024, app.mem_total / 1024), fmt.tprintf("  swap %s", fmt_swap(app.swap_used)), ""}
+		} else {
+			parts = {fmt.tprintf("%.1f GiB", now / 1024), "", "", ""}
+		}
+		parts[3] = fmt.tprintf("  %+.1f GiB in window", (now - data[0]) / 1024)
+		text := parts[0]
+		for part in parts[1:] {
+			if part == "" {
+				continue
+			}
+			if strings.rune_count(text) + strings.rune_count(part) > w - 4 {
+				break
+			}
+			text = strings.concatenate({text, part}, context.temp_allocator)
+		}
+		put(app, y, x + 4, text, w - 4)
+		if h <= 0 {
+			return
+		}
+		if app.live {
+			// Live: share of physical RAM on a fixed 0-100% scale, like CPU.
+			pct := make([]f64, len(data), context.temp_allocator)
+			for v, i in data {
+				pct[i] = mem_pct(v, app.mem_total)
+			}
+			draw_chart(app, y + 1, x, w, h, pct, 0, 100, "100%", "0%", .Mem)
+			return
+		}
+		// Demo: no total RAM, so the scale fits the window in whole GiB.
 		lo, hi := now, now
 		for v in data {
 			lo, hi = min(lo, v), max(hi, v)
 		}
-		put(app, y, x, "MEM", w, nc.A_BOLD | attr_of(app, .Mem))
-		total := app.live ? fmt.tprintf(" of %.0f", app.mem_total / 1024) : ""
-		put(app, y, x + 4, fmt.tprintf("%.1f%s GiB  %+.1f GiB in window", now / 1024, total, (now - data[0]) / 1024), w - 4)
-		if h > 0 {
-			lo = math.floor(lo / 1024) * 1024
-			hi = math.ceil(hi / 1024) * 1024
-			if hi <= lo {
-				hi = lo + 1024
-			}
-			draw_chart(app, y + 1, x, w, h, data, lo, hi, fmt.tprintf("%.0fG", hi / 1024), fmt.tprintf("%.0fG", lo / 1024), .Mem)
+		lo = math.floor(lo / 1024) * 1024
+		hi = math.ceil(hi / 1024) * 1024
+		if hi <= lo {
+			hi = lo + 1024
 		}
+		draw_chart(app, y + 1, x, w, h, data, lo, hi, fmt.tprintf("%.0fG", hi / 1024), fmt.tprintf("%.0fG", lo / 1024), .Mem)
 	}
+}
+
+// Used share of physical RAM, 0..100.
+mem_pct :: proc(used, total: f64) -> f64 {
+	return total > 0 ? clamp(100 * used / total, 0, 100) : 0
+}
+
+// Swap in use: "-" when unavailable, "0" when none is used.
+fmt_swap :: proc(b: i64) -> string {
+	switch {
+	case b < 0:
+		return "-"
+	case b == 0:
+		return "0"
+	case b < 1000 << 20:
+		return fmt.tprintf("%.0f MiB", f64(b) / (1 << 20))
+	}
+	return fmt.tprintf("%.1f GiB", f64(b) / (1 << 30))
 }
 
 draw_table :: proc(app: ^App, y, h, cols: int) {
@@ -474,19 +527,24 @@ draw :: proc(app: ^App) {
 		return
 	}
 
-	put(app, 0, 0, "zmon", cols, nc.A_BOLD)
+	// Live starts with the charts on row 0. Demo keeps one label line, so fixture data
+	// is never mistaken for live data.
+	scan_keys := app.scan_on ? "s scan  c cancel  " : ""
+	body_y, body_h := 0, rows - 1
 	if app.live {
-		put(app, 0, 5, "LIVE", cols - 5, nc.A_BOLD | attr_of(app, .Ok))
-		put(app, 0, 10, fmt.tprintf("macOS %s 1s samples %s %ds window", app.g.dot, app.g.dot, SAMPLES), cols - 10, nc.A_DIM)
-		put(app, rows - 1, 0, fmt.tprintf("%s select  %s fold  s scan  c cancel  q quit", app.g.keys, app.g.fold), cols, nc.A_DIM)
+		if app.searching {
+			draw_prompt(app, rows - 1, cols)
+		} else {
+			put(app, rows - 1, 0, fmt.tprintf("%s select  %s fold  / search  %sq quit", app.g.keys, app.g.fold, scan_keys), cols, nc.A_DIM)
+		}
 	} else {
-		put(app, 0, 5, fmt.tprintf("DEMO DATA %s fixture, not live %s %d samples", app.g.dot, app.g.dot, SAMPLES), cols - 5, attr_of(app, .Warn))
-		footer := fmt.tprintf("%s select  s scan  c cancel  q quit  %s %d/%d %s", app.g.keys, app.g.dot, app.sel + 1, len(app.procs), app.procs[app.sel].name)
+		put(app, 0, 0, fmt.tprintf("DEMO DATA %s fixture, not live", app.g.dot), cols, attr_of(app, .Warn))
+		body_y, body_h = 1, rows - 2
+		footer := fmt.tprintf("%s select  %sq quit  %s %d/%d %s", app.g.keys, scan_keys, app.g.dot, app.sel + 1, len(app.procs), app.procs[app.sel].name)
 		put(app, rows - 1, 0, footer, cols, nc.A_DIM)
 	}
 
-	body_y, body_h := 1, rows - 2
-	if body_h >= 2 {
+	if app.scan_on && body_h >= 2 {
 		draw_scan_line(app, body_y, cols)
 		body_y += 1
 		body_h -= 1
@@ -510,28 +568,41 @@ draw :: proc(app: ^App) {
 		}
 		used = blocks * (1 + h)
 	}
-	if app.live {
+	if app.live && app.searching {
+		draw_matches(app, body_y + used, body_h - used, cols)
+	} else if app.live {
 		draw_tree(app, body_y + used, body_h - used, cols)
 	} else {
 		draw_table(app, body_y + used, body_h - used, cols)
 	}
 }
 
-USAGE :: "usage: zmon [--demo] [--scan-root PATH] [-version]"
+USAGE :: "usage: zmon [--demo] [--scan | --scan-root PATH] [-version]"
 
 // Handle one key. Returns false to quit.
 handle_key :: proc(app: ^App, ch: c.int) -> bool {
+	if app.searching {
+		handle_search_key(app, ch)
+		return true
+	}
 	switch ch {
 	case 'q', 'Q':
 		return false
 	case 's', 'S':
-		scan_start(app.scan)
+		if app.scan_on {
+			scan_start(app.scan)
+		}
 	case 'c', 'C':
-		scan_cancel(app.scan)
+		if app.scan_on {
+			scan_cancel(app.scan)
+		}
 	}
 	if app.live {
 		t := &app.tree
 		switch ch {
+		case '/':
+			app.searching = true
+			ptree.search_set(t, &app.search, "")
 		case nc.KEY_UP, 'k':
 			ptree.move(t, -1)
 		case nc.KEY_DOWN, 'j':
@@ -566,6 +637,11 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 	return true
 }
 
+read_swap :: proc() -> i64 {
+	used, ok := sample_swap_used()
+	return ok ? i64(used) : -1
+}
+
 take_sample :: proc(app: ^App) {
 	if pct, ok := sample_cpu(&app.sampler); ok {
 		push(&app.cpu, pct)
@@ -573,6 +649,7 @@ take_sample :: proc(app: ^App) {
 	if used, ok := sample_mem_used(&app.sampler); ok {
 		push(&app.ram, f64(used) / (1 << 20))
 	}
+	app.swap_used = read_swap()
 	sample_procs(app)
 }
 
@@ -630,7 +707,7 @@ run :: proc(app: ^App, wake_rd: posix.FD) {
 
 main :: proc() {
 	root_arg := "."
-	demo := false
+	demo, scan_on := false, false
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
@@ -640,24 +717,30 @@ main :: proc() {
 			return
 		case a == "--demo" || a == "-demo":
 			demo = true
+		case a == "--scan" || a == "-scan":
+			scan_on = true
 		case a == "--scan-root" || a == "-scan-root":
 			if i + 1 >= len(args) {
 				fmt.eprintln(USAGE)
 				os.exit(2)
 			}
 			i += 1
-			root_arg = args[i]
+			root_arg, scan_on = args[i], true
 		case strings.has_prefix(a, "--scan-root="):
-			root_arg = a[len("--scan-root="):]
+			root_arg, scan_on = a[len("--scan-root="):], true
 		case:
 			fmt.eprintln(USAGE)
 			os.exit(2)
 		}
 	}
-	root, root_err := resolve_root(root_arg)
-	if root_err != "" {
-		fmt.eprintfln("zmon: --scan-root %q %s", root_arg, root_err)
-		os.exit(2)
+	root: string
+	if scan_on {
+		root_err: string
+		root, root_err = resolve_root(root_arg)
+		if root_err != "" {
+			fmt.eprintfln("zmon: --scan-root %q %s", root_arg, root_err)
+			os.exit(2)
+		}
 	}
 
 	pipe_fds: [2]posix.FD
@@ -680,6 +763,7 @@ main :: proc() {
 	app := App {
 		live = !demo,
 		scan = &scan,
+		scan_on = scan_on,
 		home = os.get_env("HOME", context.allocator),
 	}
 	if app.live {
@@ -688,6 +772,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		app.mem_total = f64(app.sampler.mem_total) / (1 << 20)
+		app.swap_used = read_swap()
 		if used, ok := sample_mem_used(&app.sampler); ok {
 			push(&app.ram, f64(used) / (1 << 20)) // CPU needs two readings; memory is instant
 		}
