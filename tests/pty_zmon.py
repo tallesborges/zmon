@@ -70,10 +70,10 @@ def setup():
         f.write('set -g default-terminal "tmux-256color"\nset -g status off\n')
 
 
-def start(w, h, name, env="LANG=en_US.UTF-8", args=(), cwd=None):
+def start(w, h, name, env="LANG=en_US.UTF-8", args=(), cwd=None, kid=False):
     tmux("kill-session", "-t", "s", check=False)
     pfx = os.path.join(OUT, name)
-    for ext in (".before", ".after", ".exit", ".err", ".pid"):
+    for ext in (".before", ".after", ".exit", ".err", ".pid", ".ppid", ".kid"):
         if os.path.exists(pfx + ext):
             os.remove(pfx + ext)
     runner = pfx + ".sh"
@@ -81,6 +81,8 @@ def start(w, h, name, env="LANG=en_US.UTF-8", args=(), cwd=None):
         f.write(
             "#!/bin/sh\n"
             + (f"cd '{cwd}'\n" if cwd else "")
+            + f"echo $$ > '{pfx}.ppid'\n"
+            + (f"/bin/sleep 600 & echo $! > '{pfx}.kid'\n" if kid else "")
             + f"stty -g > '{pfx}.before'\n"
             f"env {env} sh -c 'echo $$ > \"{pfx}.pid\"; exec \"$@\"' sh '{BIN}' {' '.join(shlex.quote(a) for a in args)} 2> '{pfx}.err'\n"
             "code=$?\n"
@@ -147,7 +149,7 @@ def live_checks():
     record("live: first CPU reading within 4s", s is not None, "" if s else repr(cap()))
     s = s or ""
     record("live: LIVE label, no demo label", "LIVE" in s and "DEMO" not in s and "not live" not in s)
-    record("live: no process table", "PROCESS" not in s and "worker" not in s)
+    record("live: no demo rows", "DEMO" not in s and all(row(s, n) is None for n in ("worker", "editor", "helper")))
     m = CPU_LINE.search(s)
     record("live: CPU now and peak in 0..100", m is not None and 0 <= int(m.group(1)) <= int(m.group(2)) <= 100, m and m.group(0))
     m = MEM_LINE.search(s)
@@ -159,13 +161,110 @@ def live_checks():
     s = wait_for(lambda s: bar_cells(s) >= first + 2, timeout=5)
     record("live: chart grows by one sample per second", s is not None, f"{first} -> {bar_cells(cap())}")
     resize(40, 12)
-    s = wait_for(lambda s: CPU_LINE.search(s) is not None and "MEM" in s and not any("CPU" in l and "MEM" in l for l in s.splitlines()))
+    s = wait_for(lambda s: any(l.startswith("CPU ") for l in s.splitlines()) and any(l.startswith("MEM ") for l in s.splitlines()))
     save("live-40x12", s if s is not None else cap())
     record("live: stacked at 40x12", s is not None, "" if s else repr(cap()))
-    keys("j", "Down", "G")  # no table: navigation keys are ignored
     keys("q")
     code, same = exited(pfx)
     record("live: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+
+
+def read(path):
+    with open(path) as f:
+        return int(f.read().strip())
+
+
+def detail(screen):
+    """The selected process's detail line: (pid, ppid, children, uptime, rest), or with
+    a narrow pane cutting the line, (pid, None, None, uptime-or-None, "")."""
+    for line in (screen or "").splitlines():
+        m = re.match(r"pid (\d+) · up (\S+) · (\d+) child(?:ren)? · ppid (\d+)(.*)", line)
+        if m:
+            return int(m.group(1)), int(m.group(4)), int(m.group(3)), m.group(2), m.group(5)
+        m = re.match(r"pid (\d+)(?: · up (\S+))?", line)
+        if m:
+            return int(m.group(1)), None, None, m.group(2), ""
+    return None
+
+
+def row(screen, name):
+    """Cells of the first tree row named `name`: (indent, cpu, mem, up)."""
+    for line in (screen or "").splitlines()[2:]:
+        m = re.match(r"^( *)[▾▸ ] (\S+) +(\S+) +(\S+)(?: +(\S+))?\s*$", line)
+        if m and m.group(2) == name:
+            return len(m.group(1)), m.group(3), m.group(4), m.group(5)
+    return None
+
+
+def tree_checks():
+    """Live tree against a known pair: the runner shell and its /bin/sleep child."""
+    pfx = start(100, 30, "tree", kid=True)
+    try:
+        s = wait_for(lambda s: detail(s) is not None, timeout=4)
+        zmon, runner, kid = read(pfx + ".pid"), read(pfx + ".ppid"), read(pfx + ".kid")
+        save("tree-start", s)
+        d = detail(s)
+        record("tree: starts on zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
+        record("tree: header", s is not None and re.search(r"PROCESS +CPU% +MEM +UP", s) is not None)
+
+        keys("h")  # zmon is a leaf: h goes to the parent
+        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner)
+        d = detail(s)
+        record("tree: h selects the parent with 2 children", d is not None and d[2] == 2, str(d))
+        keys("l")  # expanded: l goes to the first child
+        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] in (kid, zmon))
+        if detail(s) and detail(s)[0] != kid:
+            keys("j")
+        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == kid)
+        record("tree: l then j reaches the child", s is not None, str(detail(cap())))
+
+        s = wait_for(lambda s: (r := row(s, "sleep")) is not None and r[1] != "-", timeout=4)
+        save("tree-kid", s)
+        r = row(s, "sleep")
+        record("tree: idle child shows CPU 0.0 (measured zero), memory known", r is not None and r[1] == "0.0" and r[2] != "-", str(r))
+        z = row(s, "zmon")
+        record("tree: child indented under the parent", r is not None and z is not None and r[0] == z[0] > 0, f"{r} {z}")
+        m = re.fullmatch(r"(\d+)s", detail(s)[3] if detail(s) else "")
+        age = time.time() - os.stat(pfx + ".kid").st_mtime
+        record("tree: child uptime matches", m is not None and abs(int(m.group(1)) - age) <= 2, f"{m and m.group(0)} want ~{age:.0f}s")
+        time.sleep(2.2)  # two refreshes
+        d = detail(cap())
+        record("tree: selection kept across refreshes", d is not None and d[0] == kid, str(d))
+
+        os.kill(kid, 15)
+        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner and d[2] == 1, timeout=4)
+        save("tree-kid-exited", s)
+        record("tree: child exit moves selection to the parent", s is not None and row(s, "sleep") is None, str(detail(cap())))
+
+        keys("h")  # expanded parent: h collapses it
+        s = wait_for(lambda s: row(s, "zmon") is None and "▸" in s)
+        record("tree: h collapses, zmon row hidden", s is not None and detail(s)[0] == runner)
+        keys("Enter")
+        s = wait_for(lambda s: row(s, "zmon") is not None)
+        record("tree: enter expands again", s is not None)
+
+        keys("g")
+        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == 0)
+        save("tree-kernel", s)
+        r = row(s, "kernel_task")
+        record("tree: no access shows '-', not 0", s is not None and "metrics: no access" in s and r is not None and r[1:3] == ("-", "-"), str(r))
+
+        resize(34, 14)
+        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +MEM\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
+        save("tree-34x14", s if s is not None else cap())
+        record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
+        keys("G")
+        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] != 0)
+        record("tree: G jumps to the last row", s is not None)
+        keys("q")
+        code, same = exited(pfx)
+        record("tree: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+    finally:
+        if os.path.exists(pfx + ".kid"):
+            try:
+                os.kill(read(pfx + ".kid"), 15)
+            except ProcessLookupError:
+                pass
 
 
 def main():
@@ -242,6 +341,7 @@ def main():
     record("curses symbols bind to libncursesw", len(curses_syms) == 5 and all("(from libncursesw)" in l for l in curses_syms), str(len(curses_syms)))
 
     live_checks()
+    tree_checks()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

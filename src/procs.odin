@@ -1,0 +1,145 @@
+package zmon
+
+import "base:intrinsics"
+import "core:c"
+import "core:sys/posix"
+
+import "../ptree"
+
+// Live process list. sysctl(KERN_PROC_ALL) lists every process with its PPID and start
+// time. CPU time, memory, and the long name come from libproc, which only answers for
+// the user's own processes; for the rest they stay ptree.UNKNOWN. Read-only.
+foreign import libsystem "system:System"
+
+@(default_calling_convention = "c")
+foreign libsystem {
+	@(link_name = "sysctl")
+	sysctl_raw :: proc(name: [^]c.int, namelen: c.uint, oldp: rawptr, oldlenp: ^c.size_t, newp: rawptr, newlen: c.size_t) -> c.int ---
+	proc_pidinfo :: proc(pid: c.int, flavor: c.int, arg: u64, buffer: rawptr, size: c.int) -> c.int ---
+	proc_pid_rusage :: proc(pid: c.int, flavor: c.int, buffer: rawptr) -> c.int ---
+	mach_timebase_info :: proc(info: ^[2]u32) -> c.int ---
+}
+
+CTL_KERN :: 1
+KERN_PROC :: 14
+KERN_PROC_ALL :: 0
+SZOMB :: 5
+
+// struct kinfo_proc (<sys/sysctl.h>), arm64. Offsets checked with offsetof on macOS 26.
+KINFO_SIZE :: 648
+KI_START_SEC :: 0 // kp_proc.p_starttime.tv_sec, i64
+KI_START_USEC :: 8 // .tv_usec, i32
+KI_STAT :: 36 // kp_proc.p_stat, i8
+KI_PID :: 40 // kp_proc.p_pid, i32
+KI_COMM :: 243 // kp_proc.p_comm, [17]u8
+KI_PPID :: 560 // kp_eproc.e_ppid, i32
+
+// struct proc_bsdinfo (<sys/proc_info.h>)
+PROC_PIDTBSDINFO :: 3
+BSDINFO_SIZE :: 136
+BSD_NAME :: 64 // pbi_name, [32]u8
+BSD_START_SEC :: 120 // pbi_start_tvsec, u64
+BSD_START_USEC :: 128 // pbi_start_tvusec, u64
+
+// struct rusage_info_v0 (<sys/resource.h>). Times are in mach absolute time units.
+RUSAGE_INFO_V0 :: 0
+RUSAGE_V0_SIZE :: 96
+RU_USER :: 16
+RU_SYSTEM :: 24
+RU_FOOTPRINT :: 72
+
+Collector :: struct {
+	buf:   [dynamic]u8, // reused sysctl buffer
+	numer: u64,
+	denom: u64,
+}
+
+collector_init :: proc(col: ^Collector) {
+	tb: [2]u32
+	mach_timebase_info(&tb)
+	col.numer, col.denom = u64(max(tb[0], 1)), u64(max(tb[1], 1))
+}
+
+collector_destroy :: proc(col: ^Collector) {
+	delete(col.buf)
+}
+
+@(private = "file")
+load :: #force_inline proc($T: typeid, b: []u8, off: int) -> T {
+	return intrinsics.unaligned_load((^T)(&b[off]))
+}
+
+@(private = "file")
+cstr :: proc(b: []u8) -> string {
+	for ch, i in b {
+		if ch == 0 {
+			return string(b[:i])
+		}
+	}
+	return string(b)
+}
+
+// Fills out with the live processes, zombies left out. False if sysctl fails.
+collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
+	clear(out)
+	mib := [3]c.int{CTL_KERN, KERN_PROC, KERN_PROC_ALL}
+	size: c.size_t
+	got := false
+	for _ in 0 ..< 4 { // the list can grow between the size query and the read
+		if sysctl_raw(&mib[0], 3, nil, &size, nil, 0) != 0 {
+			return false
+		}
+		size += size / 8 + 32 * KINFO_SIZE
+		resize(&col.buf, int(size))
+		if sysctl_raw(&mib[0], 3, raw_data(col.buf), &size, nil, 0) == 0 {
+			got = true
+			break
+		}
+		if posix.errno() != .ENOMEM {
+			return false
+		}
+	}
+	if !got || size % KINFO_SIZE != 0 {
+		return false
+	}
+	for off := 0; off < int(size); off += KINFO_SIZE {
+		k := col.buf[off:off + KINFO_SIZE]
+		if load(i8, k, KI_STAT) == SZOMB {
+			continue
+		}
+		sec, usec := load(i64, k, KI_START_SEC), i64(load(i32, k, KI_START_USEC))
+		p := ptree.Proc {
+			key    = {load(i32, k, KI_PID), sec * 1_000_000 + usec},
+			ppid   = load(i32, k, KI_PPID),
+			cpu_ns = ptree.UNKNOWN,
+			mem    = ptree.UNKNOWN,
+		}
+		ptree.set_name(&p, cstr(k[KI_COMM:KI_COMM + 17]))
+		add_details(col, &p, sec, usec)
+		append(out, p)
+	}
+	return true
+}
+
+// Long name, CPU time, and memory, only when libproc answers for the same process (same
+// start time, so not a new process that reused the PID).
+@(private = "file")
+add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
+	bsd: [BSDINFO_SIZE]u8
+	if proc_pidinfo(c.int(p.key.pid), PROC_PIDTBSDINFO, 0, &bsd, BSDINFO_SIZE) != BSDINFO_SIZE {
+		return
+	}
+	if i64(load(u64, bsd[:], BSD_START_SEC)) != sec || i64(load(u64, bsd[:], BSD_START_USEC)) != usec {
+		return
+	}
+	if long := cstr(bsd[BSD_NAME:BSD_NAME + 32]); long != "" {
+		ptree.set_name(p, long)
+	}
+	ru: [RUSAGE_V0_SIZE]u8
+	if proc_pid_rusage(c.int(p.key.pid), RUSAGE_INFO_V0, &ru) != 0 {
+		return
+	}
+	ticks := load(u64, ru[:], RU_USER) + load(u64, ru[:], RU_SYSTEM)
+	p.cpu_ns = i64(ticks / col.denom * col.numer + ticks % col.denom * col.numer / col.denom)
+	p.mem = i64(load(u64, ru[:], RU_FOOTPRINT))
+}

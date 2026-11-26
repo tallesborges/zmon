@@ -13,6 +13,7 @@ import "core:sys/posix"
 import "core:time"
 
 import nc "../curses"
+import "../ptree"
 
 foreign import system "system:System"
 
@@ -57,7 +58,10 @@ Glyphs :: struct {
 	marker: string,
 	dot:    string,
 	keys:   string,
+	fold:   string,
 	delta:  string,
+	open:   string, // expanded tree node
+	closed: string,
 }
 
 UNICODE_GLYPHS :: Glyphs {
@@ -65,7 +69,10 @@ UNICODE_GLYPHS :: Glyphs {
 	marker = "›",
 	dot    = "·",
 	keys   = "↑/↓",
+	fold   = "←/→",
 	delta  = "Δ",
+	open   = "▾",
+	closed = "▸",
 }
 
 ASCII_GLYPHS :: Glyphs {
@@ -73,7 +80,10 @@ ASCII_GLYPHS :: Glyphs {
 	marker = ">",
 	dot    = "-",
 	keys   = "up/down",
+	fold   = "left/right",
 	delta  = "chg",
+	open   = "-",
+	closed = "+",
 }
 
 // Sample history, oldest first. The newest sample is always buf[SAMPLES-1]; the valid
@@ -102,6 +112,12 @@ App :: struct {
 	cpu:         History,
 	ram:         History, // MiB
 	procs:       []Proc, // demo only; empty when live
+	t0:          time.Tick,
+	col:         Collector, // live only, with snap and tree
+	snap:        [dynamic]ptree.Proc,
+	tree:        ptree.Tree,
+	procs_ok:    bool, // the last process read succeeded
+	tree_h:      int, // tree rows shown at the last draw, for page keys
 	sel:         int,
 	top:         int,
 	colors:      bool,
@@ -460,11 +476,11 @@ draw :: proc(app: ^App) {
 
 	put(app, 0, 0, "zmon", cols, nc.A_BOLD)
 	if app.live {
-		put(app, 0, 6, "LIVE", cols - 6, nc.A_BOLD | attr_of(app, .Ok))
-		put(app, 0, 11, fmt.tprintf("macOS system %s 1s samples %s %ds window", app.g.dot, app.g.dot, SAMPLES), cols - 11, nc.A_DIM)
-		put(app, rows - 1, 0, "s scan  c cancel  q quit", cols, nc.A_DIM)
+		put(app, 0, 5, "LIVE", cols - 5, nc.A_BOLD | attr_of(app, .Ok))
+		put(app, 0, 10, fmt.tprintf("macOS %s 1s samples %s %ds window", app.g.dot, app.g.dot, SAMPLES), cols - 10, nc.A_DIM)
+		put(app, rows - 1, 0, fmt.tprintf("%s select  %s fold  s scan  c cancel  q quit", app.g.keys, app.g.fold), cols, nc.A_DIM)
 	} else {
-		put(app, 0, 6, fmt.tprintf("DEMO DATA %s fixture, not live %s %d samples", app.g.dot, app.g.dot, SAMPLES), cols - 6, attr_of(app, .Warn))
+		put(app, 0, 5, fmt.tprintf("DEMO DATA %s fixture, not live %s %d samples", app.g.dot, app.g.dot, SAMPLES), cols - 5, attr_of(app, .Warn))
 		footer := fmt.tprintf("%s select  s scan  c cancel  q quit  %s %d/%d %s", app.g.keys, app.g.dot, app.sel + 1, len(app.procs), app.procs[app.sel].name)
 		put(app, rows - 1, 0, footer, cols, nc.A_DIM)
 	}
@@ -477,17 +493,13 @@ draw :: proc(app: ^App) {
 	}
 	side := cols >= SIDE_BY_SIDE_MIN
 	blocks := side ? 1 : 2
-	// The full process table (demo only) comes first; the charts get what is left. With
-	// room for titles only, the charts collapse to their one-line readouts.
-	room := body_h
-	max_h := max(int) // live: no table, the charts fill the pane
-	if !app.live {
-		room -= 1 + len(app.procs)
-		max_h = CHART_MAX_H
-	}
+	// Demo: the full process table comes first; the charts get what is left. Live: the
+	// charts get at most a third of the body and the process tree the rest. With room for
+	// titles only, the charts collapse to their one-line readouts.
+	room := app.live ? body_h / 3 : body_h - (1 + len(app.procs))
 	used := 0
 	if room >= blocks {
-		h := min(room / blocks - 1, max_h)
+		h := min(room / blocks - 1, CHART_MAX_H)
 		if side {
 			lw := (cols - 2) / 2
 			draw_chart_block(app, .Cpu, body_y, 0, lw, h)
@@ -498,7 +510,9 @@ draw :: proc(app: ^App) {
 		}
 		used = blocks * (1 + h)
 	}
-	if !app.live {
+	if app.live {
+		draw_tree(app, body_y + used, body_h - used, cols)
+	} else {
 		draw_table(app, body_y + used, body_h - used, cols)
 	}
 }
@@ -515,7 +529,28 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 	case 'c', 'C':
 		scan_cancel(app.scan)
 	}
-	if len(app.procs) == 0 {
+	if app.live {
+		t := &app.tree
+		switch ch {
+		case nc.KEY_UP, 'k':
+			ptree.move(t, -1)
+		case nc.KEY_DOWN, 'j':
+			ptree.move(t, 1)
+		case nc.KEY_PPAGE:
+			ptree.move(t, -max(1, app.tree_h))
+		case nc.KEY_NPAGE:
+			ptree.move(t, max(1, app.tree_h))
+		case nc.KEY_HOME, 'g':
+			ptree.select_row(t, 0)
+		case nc.KEY_END, 'G':
+			ptree.select_row(t, len(t.rows) - 1)
+		case nc.KEY_RIGHT, 'l':
+			ptree.right(t)
+		case nc.KEY_LEFT, 'h':
+			ptree.left(t)
+		case nc.KEY_ENTER, '\n', '\r', ' ':
+			ptree.toggle(t)
+		}
 		return true
 	}
 	switch ch {
@@ -538,6 +573,7 @@ take_sample :: proc(app: ^App) {
 	if used, ok := sample_mem_used(&app.sampler); ok {
 		push(&app.ram, f64(used) / (1 << 20))
 	}
+	sample_procs(app)
 }
 
 // Poll timeout in ms: until the next live sample, and at most 100 ms while a scan runs.
@@ -655,6 +691,10 @@ main :: proc() {
 		if used, ok := sample_mem_used(&app.sampler); ok {
 			push(&app.ram, f64(used) / (1 << 20)) // CPU needs two readings; memory is instant
 		}
+		app.t0 = time.tick_now()
+		collector_init(&app.col)
+		sample_procs(&app)
+		ptree.select_pid(&app.tree, i32(posix.getpid())) // start on zmon, its ancestors open
 		app.next_sample = time.tick_add(time.tick_now(), SAMPLE_INTERVAL)
 	} else {
 		app.procs = DEMO_PROCS[:]
