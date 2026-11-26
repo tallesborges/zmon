@@ -1,4 +1,4 @@
-package zimon
+package zmon
 
 import "core:strings"
 import "core:sync"
@@ -24,7 +24,7 @@ Scan_State :: enum i32 {
 
 Scan :: struct {
 	root:      string,
-	delay:     time.Duration, // test hook: sleep per entry (ZIMON_SCAN_DELAY_MS)
+	delay:     time.Duration, // test hook: sleep per entry (ZMON_SCAN_DELAY_MS)
 
 	mu:        sync.Mutex,
 	cond:      sync.Cond,

@@ -1,4 +1,4 @@
-# zimon
+# zmon
 
 A one-screen system monitor for a terminal pane (made for a zmux split). Odin + Homebrew
 ncurses (wide-character `libncursesw`). macOS only.
@@ -12,11 +12,11 @@ read-only, cancellable folder-size scan.
 Needs Odin (tested with dev-2026-09) and Homebrew `ncurses` (6.6, keg-only).
 
 ```sh
-./build.sh                          # -> build/zimon, linked to $(brew --prefix ncurses)/lib/libncursesw
-./build/zimon                       # live; scan root = current directory
-./build/zimon --scan-root ~/Downloads   # also --scan-root=PATH
-./build/zimon --demo                # deterministic fixture, labeled DEMO DATA
-./build/zimon -version              # "zimon 0.1.0 (ncurses 6.6.20251230)"
+./build.sh                          # -> build/zmon, linked to $(brew --prefix ncurses)/lib/libncursesw
+./build/zmon                       # live; scan root = current directory
+./build/zmon --scan-root ~/Downloads   # also --scan-root=PATH
+./build/zmon --demo                # deterministic fixture, labeled DEMO DATA
+./build/zmon -version              # "zmon 0.1.0 (ncurses 6.6.20251230)"
 ```
 
 Keys: `s` start or restart the scan (ignored while one runs), `c` cancel it, `q` quit
@@ -63,7 +63,7 @@ Demo fixture (same values as the Bubble Tea playground):
   the workers before the terminal is restored.
 - The UI redraws on each live sample, every 100 ms while a scan runs, and at once when
   the scan ends.
-- Test hook: `ZIMON_SCAN_DELAY_MS=N` sleeps N ms per entry, so a scan can be interrupted.
+- Test hook: `ZMON_SCAN_DELAY_MS=N` sleeps N ms per entry, so a scan can be interrupted.
 
 ## Layout
 
@@ -79,11 +79,11 @@ Demo fixture (same values as the Bubble Tea playground):
 ## Test
 
 ```sh
-taskpolicy -a uv run tests/pty_zimon.py   # screen; private tmux server, never touches your sessions
+taskpolicy -a uv run tests/pty_zmon.py   # screen; private tmux server, never touches your sessions
 taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under $TMPDIR
 ```
 
-`pty_zimon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
+`pty_zmon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
 and that the curses symbols bind to Homebrew `libncursesw` 6.6. On the live screen: the
 LIVE label and no demo data, CPU in 0..100, MEM total equal to `hw.memsize`, MEM used
@@ -94,7 +94,7 @@ stacked layout.
 outside dir, a fifo, an unreadable dir) and compares the totals with an independent
 Python walk. It checks progress, 4 workers, navigation during a scan (on `--demo`),
 cancel with frozen partial counts, restart, and `q`/`ctrl-c` mid-scan. `taskpolicy -a`
-matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZIMON_BIN`
+matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZMON_BIN`
 to test another build.
 
 ## Notes
@@ -105,9 +105,9 @@ to test another build.
 - The macOS SDK has no `libncursesw`, so a build without the `-L` flag in `build.sh`
   fails to link. It cannot silently use the system ncurses 5.7.
 - `DYLD_PRINT_LIBRARIES` also lists `/usr/lib/libncurses.5.4.dylib`. dyld lists it for an
-  empty C program too ("move loaded to delayed"); zimon's curses symbols bind to
-  `libncursesw` (`nm -m build/zimon`).
-- On Darwin, `endwin` leaves `PENDIN` set in the termios. zimon clears it with `FIONREAD`.
+  empty C program too ("move loaded to delayed"); zmon's curses symbols bind to
+  `libncursesw` (`nm -m build/zmon`).
+- On Darwin, `endwin` leaves `PENDIN` set in the termios. zmon clears it with `FIONREAD`.
 - SIGINT/SIGTERM/SIGHUP set a flag; the blocked `poll` returns, and the normal exit path
   restores the terminal. Exit code is `128 + signal`.
 - Homebrew ncurses reads terminfo from `~/.terminfo` and its own share dir, not

@@ -1,4 +1,4 @@
-package zimon
+package zmon
 
 import "base:runtime"
 import "core:c"
@@ -195,7 +195,7 @@ attr_of :: proc(app: ^App, p: Pair) -> c.int {
 	return app.colors && p != .None ? nc.color_pair(c.short(p)) : 0
 }
 
-// Pad or cut s to exactly w display columns. All zimon text is one column per rune.
+// Pad or cut s to exactly w display columns. All zmon text is one column per rune.
 fit :: proc(s: string, w: int, right := false) -> string {
 	if w <= 0 {
 		return ""
@@ -458,7 +458,7 @@ draw :: proc(app: ^App) {
 		return
 	}
 
-	put(app, 0, 0, "zimon", cols, nc.A_BOLD)
+	put(app, 0, 0, "zmon", cols, nc.A_BOLD)
 	if app.live {
 		put(app, 0, 6, "LIVE", cols - 6, nc.A_BOLD | attr_of(app, .Ok))
 		put(app, 0, 11, fmt.tprintf("macOS system %s 1s samples %s %ds window", app.g.dot, app.g.dot, SAMPLES), cols - 11, nc.A_DIM)
@@ -503,7 +503,7 @@ draw :: proc(app: ^App) {
 	}
 }
 
-USAGE :: "usage: zimon [--demo] [--scan-root PATH] [-version]"
+USAGE :: "usage: zmon [--demo] [--scan-root PATH] [-version]"
 
 // Handle one key. Returns false to quit.
 handle_key :: proc(app: ^App, ch: c.int) -> bool {
@@ -600,7 +600,7 @@ main :: proc() {
 		a := args[i]
 		switch {
 		case a == "-version" || a == "--version":
-			fmt.printfln("zimon %s (%s)", VERSION, nc.curses_version())
+			fmt.printfln("zmon %s (%s)", VERSION, nc.curses_version())
 			return
 		case a == "--demo" || a == "-demo":
 			demo = true
@@ -620,13 +620,13 @@ main :: proc() {
 	}
 	root, root_err := resolve_root(root_arg)
 	if root_err != "" {
-		fmt.eprintfln("zimon: --scan-root %q %s", root_arg, root_err)
+		fmt.eprintfln("zmon: --scan-root %q %s", root_arg, root_err)
 		os.exit(2)
 	}
 
 	pipe_fds: [2]posix.FD
 	if posix.pipe(&pipe_fds) != .OK {
-		fmt.eprintln("zimon: pipe failed")
+		fmt.eprintln("zmon: pipe failed")
 		os.exit(1)
 	}
 	for fd in pipe_fds {
@@ -637,7 +637,7 @@ main :: proc() {
 	scan := Scan {
 		root = root,
 	}
-	if ms, ms_ok := strconv.parse_int(os.get_env("ZIMON_SCAN_DELAY_MS", context.temp_allocator)); ms_ok && ms > 0 {
+	if ms, ms_ok := strconv.parse_int(os.get_env("ZMON_SCAN_DELAY_MS", context.temp_allocator)); ms_ok && ms > 0 {
 		scan.delay = time.Duration(ms) * time.Millisecond
 	}
 
@@ -648,7 +648,7 @@ main :: proc() {
 	}
 	if app.live {
 		if !sampler_init(&app.sampler) {
-			fmt.eprintln("zimon: cannot read macOS host statistics")
+			fmt.eprintln("zmon: cannot read macOS host statistics")
 			os.exit(1)
 		}
 		app.mem_total = f64(app.sampler.mem_total) / (1 << 20)

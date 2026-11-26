@@ -2,14 +2,14 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""PTY tests for the zimon folder-size scan, driven through a private tmux server.
+"""PTY tests for the zmon folder-size scan, driven through a private tmux server.
 
     ./build.sh
     taskpolicy -a uv run tests/pty_scan.py
 
 The scan runs only on a disposable fixture under $TMPDIR, built here. Python computes
 the expected totals independently (os.scandir, no symlinks followed). Cancel and
-navigation checks use ZIMON_SCAN_DELAY_MS so the scan is slow enough to interrupt; run
+navigation checks use ZMON_SCAN_DELAY_MS so the scan is slow enough to interrupt; run
 under `taskpolicy -a`, or a background QoS class stretches every sleep about 50x.
 """
 
@@ -21,14 +21,14 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import pty_zimon as t  # noqa: E402
+import pty_zmon as t  # noqa: E402
 
 WIDE_DIRS = 1200  # more than QUEUE_MAX (1024), so workers also walk subtrees inline
 LINE = re.compile(r"SCAN (complete|running|cancelling|cancelled \(partial\)) +([\d,]+) files .*?\(([\d,]+) B\)")
 
 
 def build_fixture():
-    base = tempfile.mkdtemp(prefix="zimon-scan-fixture.")
+    base = tempfile.mkdtemp(prefix="zmon-scan-fixture.")
     root = os.path.join(base, "root")
     outside = os.path.join(base, "outside")
     os.makedirs(os.path.join(root, "sub", "deep", "d", "e"))
@@ -130,7 +130,7 @@ def main():
 
     # 2. Slow scan on the demo screen (the table makes navigation checkable): progress,
     # navigation, cancel, restart, quit mid-scan. Default root = cwd.
-    pfx = t.start(120, 30, "scan-slow", env="LANG=en_US.UTF-8 ZIMON_SCAN_DELAY_MS=2", args=t.DEMO, cwd=root)
+    pfx = t.start(120, 30, "scan-slow", env="LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=2", args=t.DEMO, cwd=root)
     t.wait_for("press s to scan")
     t.keys("s")
     s = t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] >= 20, timeout=10)
@@ -170,7 +170,7 @@ def main():
     rec("q mid-scan exits 0, termios restored", code == "0" and same, f"exit={code} in {dt:.2f}s")
 
     # 3. ctrl-c mid-scan, --scan-root=PATH form.
-    pfx = t.start(100, 24, "scan-ctrlc", env="LANG=en_US.UTF-8 ZIMON_SCAN_DELAY_MS=2", args=[f"--scan-root={root}"])
+    pfx = t.start(100, 24, "scan-ctrlc", env="LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=2", args=[f"--scan-root={root}"])
     t.wait_for("press s to scan")
     t.keys("s")
     t.wait_for(state_is("running"), timeout=5)
@@ -178,7 +178,7 @@ def main():
     rec("ctrl-c mid-scan exits 130, termios restored", code == "130" and same, f"exit={code} in {dt:.2f}s")
 
     # 4. Narrow pane while scanning.
-    pfx = t.start(30, 10, "scan-narrow", env="LANG=en_US.UTF-8 ZIMON_SCAN_DELAY_MS=2", args=[*t.DEMO, "--scan-root", root])
+    pfx = t.start(30, 10, "scan-narrow", env="LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=2", args=[*t.DEMO, "--scan-root", root])
     t.wait_for("SCAN")
     t.keys("s")
     s = t.wait_for(lambda s: re.search(r"SCAN run [\d,]+f", s or ""), timeout=5)
@@ -186,7 +186,7 @@ def main():
     rec("30x10 shows short scan line and table", s is not None and "terminal" in s)
     finish(pfx, "scan-narrow")
 
-    # 5. Root checks, without a TTY: zimon exits before initscr when the root is refused.
+    # 5. Root checks, without a TTY: zmon exits before initscr when the root is refused.
     r = subprocess.run([t.BIN, "--scan-root", os.path.join(base, "missing")], capture_output=True, text=True)
     rec("missing root: exit 2 with message", r.returncode == 2 and "not a readable directory" in r.stderr, r.stderr.strip())
     link_root = os.path.join(base, "root_link")

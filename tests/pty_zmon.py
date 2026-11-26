@@ -2,15 +2,15 @@
 # requires-python = ">=3.9"
 # dependencies = []
 # ///
-"""PTY screen tests for zimon, driven through a private tmux server.
+"""PTY screen tests for zmon, driven through a private tmux server.
 
     ./build.sh
-    taskpolicy -a uv run tests/pty_zimon.py
+    taskpolicy -a uv run tests/pty_zmon.py
 
 Layout, keys, and exit checks run on the deterministic --demo fixture. The live checks
 compare the default screen with an independent reading of `vm_stat` and `sysctl`.
 tmux is the terminal emulator (TERM=tmux-256color). The private server (tmux -L <socket>)
-never touches the user's sessions. Screens are saved under ZIMON_SCREENS (default: a temp dir).
+never touches the user's sessions. Screens are saved under ZMON_SCREENS (default: a temp dir).
 """
 
 import os
@@ -22,9 +22,9 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN = os.environ.get("ZIMON_BIN", os.path.join(ROOT, "build", "zimon"))
-SOCK = f"zimon-pty-{os.getpid()}"
-OUT = os.environ.get("ZIMON_SCREENS") or tempfile.mkdtemp(prefix="zimon-pty.")
+BIN = os.environ.get("ZMON_BIN", os.path.join(ROOT, "build", "zmon"))
+SOCK = f"zmon-pty-{os.getpid()}"
+OUT = os.environ.get("ZMON_SCREENS") or tempfile.mkdtemp(prefix="zmon-pty.")
 DEMO = ["--demo"]
 os.makedirs(OUT, exist_ok=True)
 CONF = os.path.join(OUT, "tmux.conf")
@@ -235,7 +235,7 @@ def main():
     lib = subprocess.run([BIN, "-version"], env={**os.environ, "DYLD_PRINT_LIBRARIES": "1"},
                          capture_output=True, text=True)
     loaded = [l.split("> ", 1)[-1] for l in lib.stderr.splitlines() if "curses" in l and "> " in l]
-    record("-version names zimon and ncurses 6.6", lib.stdout.startswith("zimon ") and "(ncurses 6.6" in lib.stdout, lib.stdout.strip())
+    record("-version names zmon and ncurses 6.6", lib.stdout.startswith("zmon ") and "(ncurses 6.6" in lib.stdout, lib.stdout.strip())
     record("Homebrew libncursesw.6 loaded", any("/opt/homebrew/" in l and l.endswith("libncursesw.6.dylib") for l in loaded), str(loaded))
     nm = subprocess.run(["nm", "-m", BIN], capture_output=True, text=True).stdout
     curses_syms = [l for l in nm.splitlines() if "(undefined)" in l and any(k in l for k in ("initscr", "wgetch", "mvwaddstr", "endwin", "keypad"))]

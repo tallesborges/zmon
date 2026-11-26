@@ -1,4 +1,4 @@
-package zimon
+package zmon
 
 // Deterministic demo data for --demo and the screen tests. Not live. Same values as
 // the Bubble Tea playground, so screens can be compared.

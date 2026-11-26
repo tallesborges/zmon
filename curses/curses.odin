@@ -1,5 +1,5 @@
 // Minimal bindings to Homebrew ncurses 6.6, wide-character build (libncursesw).
-// Only the calls zimon uses. Constants match /opt/homebrew/opt/ncurses/include/ncursesw/curses.h.
+// Only the calls zmon uses. Constants match /opt/homebrew/opt/ncurses/include/ncursesw/curses.h.
 package curses
 
 import "core:c"

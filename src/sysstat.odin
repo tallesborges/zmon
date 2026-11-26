@@ -1,4 +1,4 @@
-package zimon
+package zmon
 
 import "core:c"
 import "core:sys/unix"
