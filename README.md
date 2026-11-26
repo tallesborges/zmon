@@ -131,11 +131,33 @@ act as commands.
 - Columns: CPU% (percent of one core, like `top`; can pass 100), MEM (physical
   footprint, as Activity Monitor's Memory column), UP (time since start). Below 40
   columns UP is dropped; the detail line still has it.
-- The bottom line shows the selection: `pid · up · children · ppid`, plus
-  `metrics: no access` when CPU and memory cannot be read.
+- The bottom line shows the selection: `pid · up · children · ppid`, plus `via ps: MEM
+  is RSS, CPU over 5 s` for a process read by the ps fallback, or `metrics: no access`
+  when CPU and memory cannot be read (`no access (ps failed)` when the last ps query
+  failed).
 - `-` means unknown, never zero. CPU is `-` until a process has two readings (about
-  1 s), and stays `-` (with MEM) for processes of other users, such as root daemons.
-  A measured idle process shows `0.0`.
+  1 s natively, 5 s via ps). A measured idle process shows `0.0`.
+- ps fallback: processes of other users (root daemons and the like, about 320 of 840 on
+  this Mac) refuse the native read with `EPERM`. For them, zmon runs
+  `/bin/ps -o pid=,rss=,time= -p <their PIDs>` every 5 s (no sudo, no permission
+  change; `/bin/ps` is setuid root on macOS). Only numeric fields; no names or
+  arguments.
+  - CPU % = change in `time` (cumulative CPU, 10 ms steps) between two queries over the
+    real time between them, held until the next query. `pcpu` is not used (a decaying
+    average).
+  - MEM is RSS, not footprint: the cell reads `R 232M`, and the detail line says so. RSS
+    counts shared pages and no compressed memory, so it can differ a lot from footprint
+    (WindowServer: RSS 230M, footprint near 3G). In MEM sort, `R` rows rank by RSS.
+  - A process is matched by PID plus start time; a reused PID gets no value or CPU delta
+    from the old one. A process that exits leaves at once; ps not listing it drops its
+    value. PID 0 (`kernel_task`) is never asked for (ps does not list it): `-`.
+  - A failed query (spawn error, timeout after 4 s, exit status other than 0, or output
+    that does not parse) keeps the last values only until they are 12 s old; then `-`
+    and `no access (ps failed)`. Exit 1 with no output means every asked PID exited.
+  - One query at a time, never blocking the UI: its output is read from a non-blocking
+    pipe in the main `poll()`, and `q` or a signal kills and reaps it. The child gets
+    its own process group, default signals, `LC_ALL=C`, stdin and stderr on `/dev/null`,
+    and no other fds. Model: `fallback/` (no OS calls); runner: `src/psquery.odin`.
 - A process is its PID plus its start time. A reused PID is a new process: no CPU delta
   against the old one, and its expanded state does not carry over.
 - Across refreshes the selection follows its process and keeps its screen row. If the
@@ -157,9 +179,11 @@ act as commands.
 - Order: exact PID, name prefix, name substring, PID prefix; then lowest PID. Typing a
   PID gives that process first. If other processes of the same name also match (by
   digits in the name), its group opens on that PID, so `/PID enter` always reveals it.
-- Group totals: `-` when no process in the group has a reading (other users'
-  processes), `≥` before the sum when only some do (a new process has no CPU until its
-  second reading). The detail line says how many were read, for example
+- Group totals: `-` when no process in the group has a reading, `≥` before the sum
+  when only some do (a new process has no CPU until its second reading). MEM is the
+  footprint sum; RSS from ps is never added to it. With no footprint in the group, MEM
+  is the RSS sum, `R 40M`; with both, the detail line adds `RSS 40M of 2 via ps`. The
+  detail line says how many were read, for example
   `3 zsh · CPU ≥1.2 · MEM 15M · read CPU 2/3 MEM 3/3`, or `no access`.
 - A process row shows the PID, CPU, MEM, and UP (as wide as the pane allows); its
   detail line shows the ancestors, nearest first (`in login ‹ zmux ‹ launchd`), so
@@ -169,7 +193,9 @@ act as commands.
   name has no matches left, to the row now at the same position. A group keeps its
   expanded state while its name has matches. Searching never changes the tree until
   `enter` on a process.
-- Cost: about 0.6% of one core and 3.5 MB RSS on a Mac with about 840 processes.
+- Cost, 60 s at 100x30 on a Mac with about 840 processes: zmon itself about 1.0% of one
+  core and 4.4 MB max RSS (same as without the fallback); the ps queries add about
+  1.0% (about 50 ms per query for 320 PIDs, every 5 s).
 
 Demo fixture (same values as the Bubble Tea playground):
 
@@ -215,9 +241,17 @@ Demo fixture (same values as the Bubble Tea playground):
 
 ```sh
 odin test ptree -vet -strict-style       # tree model, synthetic snapshots
+odin test fallback -vet -strict-style    # ps fallback: parse, CPU delta, staleness
 taskpolicy -a uv run tests/pty_zmon.py   # screen; private tmux server, never touches your sessions
 taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under $TMPDIR
 ```
+
+`fallback` tests: `time` parsing (minutes past 59, hours, days, a comma decimal
+rejected), whole-output parsing (a header or a bad line fails it), which PIDs are asked
+for (denied only, not PID 0), CPU from two samples over the real interval (a measured 0,
+over 100%, a lower counter as unknown), PID reuse and exits, and fill only while fresh
+(a failed query keeping values until 12 s, then unknown; another process on the PID
+never getting them).
 
 `ptree` tests: tree shape, unknown versus measured-zero CPU, selection kept when rows
 are inserted above it, exit of the selection and of its parent, PID reuse (of any
@@ -288,7 +322,18 @@ when its member is killed, `left` and `enter` on the group, `esc` leaving the se
 unchanged, a group of another user's processes showing `-` and `no access` (skipped
 when the machine has none), no matches (`q`/`s`/`c` typed as text, `enter` keeping the
 prompt), exact PID first and a duplicate's PID as one row, every match exiting, and the
-30x12 layout with the group count kept.
+30x12 layout with the group count kept. The other users' group gets CPU and an `R` MEM
+total via ps.
+
+ps fallback, with a fake ps (`ZMON_PS_BIN`, a shell script that logs each call): the
+query arguments and `LC_ALL=C`, denied PIDs only (1 in; 0 and zmon out), RSS at the
+first query and CPU `-` until the second, the second query about 5 s later, CPU equal
+to the CPU time change over the real interval, bad output keeping values and then `-`
+with `ps failed` after 12 s, a slow ps killed after 4 s while the UI answers keys, no
+two queries at once, `q` during a query exiting and killing it, exit 2 as a failure,
+and an unreadable group as `-`. With the real `/bin/ps`: launchd (root) getting CPU and
+RSS within 2 queries, its RSS within 10% of `/bin/ps`, WindowServer via ps, zmon itself
+staying native, and PID 0 staying `-` and `no access`.
 
 `pty_scan.py` builds a fixture (1,200+ dirs, a hard link, symlinks to a file and to an
 outside dir, a fifo, an unreadable dir) and compares the totals with an independent
@@ -296,7 +341,8 @@ Python walk. It checks progress, 4 workers, navigation during a scan (on `--demo
 the `x cancel` hint, `c` not cancelling, `x` cancelling with frozen partial counts,
 restart, and `q`/`ctrl-c` mid-scan. `taskpolicy -a`
 matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZMON_BIN`
-to test another build.
+to test another build. Test hook: `ZMON_PS_BIN=/abs/path` runs that program instead of
+`/bin/ps`.
 
 ## Notes
 

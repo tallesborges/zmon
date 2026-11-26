@@ -43,8 +43,10 @@ Group :: struct {
 	pid:       i32, // lowest member PID; orders groups of the same rank
 	cpu:       f64, // sum over the members with a CPU reading
 	cpu_known: int,
-	mem:       i64, // sum over the members with a memory reading
+	mem:       i64, // sum of footprint over the members with a native reading
 	mem_known: int,
+	rss:       i64, // sum of RSS over the members read by the ps fallback; never added to mem
+	rss_known: int,
 }
 
 // A visible row: a group header (member < 0) or a process (member indexes matches).
@@ -198,8 +200,11 @@ search_refresh :: proc(t: ^Tree, s: ^Search) {
 			g.cpu += c
 			g.cpu_known += 1
 		}
-		if mem := t.procs[h.m.idx].mem; mem >= 0 {
-			g.mem += mem
+		if p := &t.procs[h.m.idx]; p.mem >= 0 && p.ps {
+			g.rss += p.mem
+			g.rss_known += 1
+		} else if p.mem >= 0 {
+			g.mem += p.mem
 			g.mem_known += 1
 		}
 	}

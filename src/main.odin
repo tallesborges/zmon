@@ -13,6 +13,7 @@ import "core:sys/posix"
 import "core:time"
 
 import nc "../curses"
+import "../fallback"
 import "../ptree"
 
 foreign import system "system:System"
@@ -137,6 +138,10 @@ App :: struct {
 	t0:          time.Tick,
 	col:         Collector, // live only, with snap and tree
 	snap:        [dynamic]ptree.Proc,
+	psq:         Ps_Query, // live only: the ps fallback query
+	psc:         fallback.Cache,
+	ps_keys:     [dynamic]ptree.Key,
+	ps_next_ns:  i64, // when the next ps query may start
 	tree:        ptree.Tree,
 	procs_ok:    bool, // the last process read succeeded
 	tree_h:      int, // tree rows shown at the last draw, for page keys
@@ -814,8 +819,8 @@ poll_timeout :: proc(app: ^App) -> c.int {
 		left := time.tick_diff(time.tick_now(), app.next_sample)
 		ms = max(0, int(math.ceil(time.duration_milliseconds(left))))
 	}
-	if scan_active(app.scan) {
-		ms = ms < 0 ? 100 : min(ms, 100)
+	if scan_active(app.scan) || ps_active(&app.psq) {
+		ms = ms < 0 ? 100 : min(ms, 100) // also catches the ps timeout and its reaping
 	}
 	return c.int(ms)
 }
@@ -825,8 +830,10 @@ poll_timeout :: proc(app: ^App) -> c.int {
 run :: proc(app: ^App, wake_rd: posix.FD) {
 	for quit_signal == .NONE {
 		draw(app)
-		fds := [2]posix.pollfd{{fd = posix.STDIN_FILENO, events = {.IN}}, {fd = wake_rd, events = {.IN}}}
-		posix.poll(&fds[0], 2, poll_timeout(app)) // EINTR: fall through
+		// fds[2] is the running ps query's output; -1 (ignored by poll) when none runs.
+		fds := [3]posix.pollfd{{fd = posix.STDIN_FILENO, events = {.IN}}, {fd = wake_rd, events = {.IN}}, {fd = app.psq.fd, events = {.IN}}}
+		posix.poll(&fds[0], 3, poll_timeout(app)) // EINTR: fall through
+		service_ps(app) // before sampling, so a finished query feeds this sample
 		if app.live && time.tick_diff(app.next_sample, time.tick_now()) >= 0 {
 			take_sample(app)
 			app.next_sample = time.tick_add(app.next_sample, SAMPLE_INTERVAL)
@@ -920,6 +927,11 @@ main :: proc() {
 		scan_on = scan_on,
 		home = os.get_env("HOME", context.allocator),
 	}
+	app.psq.fd = -1
+	app.psq.bin = PS_BIN
+	if bin := os.get_env("ZMON_PS_BIN", context.allocator); strings.has_prefix(bin, "/") {
+		app.psq.bin = bin // test hook: a fake ps
+	}
 	if app.live {
 		if !sampler_init(&app.sampler) {
 			fmt.eprintln("zmon: cannot read macOS host statistics")
@@ -970,6 +982,7 @@ main :: proc() {
 	run(&app, pipe_fds[0])
 
 	scan_stop(&scan) // q or a signal mid-scan: cancel, then join the workers
+	ps_destroy(&app.psq) // a running ps query is killed and reaped
 	restore_terminal()
 	if quit_signal != .NONE {
 		os.exit(128 + int(quit_signal))

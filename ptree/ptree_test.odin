@@ -458,3 +458,32 @@ test_tree_siblings_hold :: proc(tt: ^testing.T) {
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "ld", "cc", "editor"})
 	testing.expect_value(tt, sel_name(&t), "cc")
 }
+
+@(test)
+test_ps_values :: proc(tt: ^testing.T) {
+	t: Tree
+	s: Search
+	defer destroy(&t)
+	defer search_destroy(&s)
+	snap := make([dynamic]Proc, context.temp_allocator)
+	a := mk(60, 1, 500, "svc", UNKNOWN, 0)
+	a.denied, a.ps, a.mem, a.ps_cpu = true, true, 30 << 20, 12.5
+	b := mk(61, 1, 501, "svc", UNKNOWN, 0)
+	b.denied, b.ps, b.mem, b.ps_cpu = true, true, 10 << 20, 0
+	c := mk(62, 1, 502, "svc", 0, 5 << 20) // native
+	d := mk(63, 1, 503, "svc") // denied, no ps sample yet
+	d.denied, d.ps_cpu = true, 99 // ps_cpu is ignored without ps
+	append(&snap, mk(1, 0, 100, "root"), a, b, c, d)
+	update(&t, snap[:], SEC, 0)
+	testing.expect_value(tt, t.cpu_pct[t.by_pid[60]], 12.5) // ps CPU on the first update
+	testing.expect_value(tt, t.cpu_pct[t.by_pid[61]], 0) // measured 0
+	testing.expect(tt, t.cpu_pct[t.by_pid[63]] < 0)
+	search_set(&t, &s, "svc")
+	g := &s.groups[0]
+	testing.expect_value(tt, g.count, 4)
+	testing.expect_value(tt, g.mem, 5 << 20) // footprint only
+	testing.expect_value(tt, g.mem_known, 1)
+	testing.expect_value(tt, g.rss, 40 << 20) // RSS kept apart
+	testing.expect_value(tt, g.rss_known, 2)
+	testing.expect_value(tt, g.cpu_known, 2) // 60 and 61; 62 needs a second native reading
+}

@@ -122,11 +122,14 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 }
 
 // Long name, CPU time, and memory, only when libproc answers for the same process (same
-// start time, so not a new process that reused the PID).
+// start time, so not a new process that reused the PID). A refusal (EPERM) marks the
+// process denied, for the ps fallback; an exit race (ESRCH) or a start time mismatch
+// does not.
 @(private = "file")
 add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	bsd: [BSDINFO_SIZE]u8
 	if proc_pidinfo(c.int(p.key.pid), PROC_PIDTBSDINFO, 0, &bsd, BSDINFO_SIZE) != BSDINFO_SIZE {
+		p.denied = posix.errno() == .EPERM
 		return
 	}
 	if i64(load(u64, bsd[:], BSD_START_SEC)) != sec || i64(load(u64, bsd[:], BSD_START_USEC)) != usec {
@@ -137,6 +140,7 @@ add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	}
 	ru: [RUSAGE_V0_SIZE]u8
 	if proc_pid_rusage(c.int(p.key.pid), RUSAGE_INFO_V0, &ru) != 0 {
+		p.denied = posix.errno() == .EPERM
 		return
 	}
 	ticks := load(u64, ru[:], RU_USER) + load(u64, ru[:], RU_SYSTEM)

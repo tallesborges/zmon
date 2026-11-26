@@ -367,7 +367,7 @@ def cap_marked():
 
 
 def to_bytes(v):
-    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMG])", v)
+    m = re.fullmatch(r"(?:R )?(\d+(?:\.\d+)?)([KMG])", v)
     return None if m is None else float(m.group(1)) * {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}[m.group(2)]
 
 
@@ -382,6 +382,8 @@ def list_rows(lines):
         if l.startswith("pid "):
             break
         parts = l.split()
+        if len(parts) >= 5 and parts[-3] == "R":  # RSS from the ps fallback: "R 232M"
+            parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
         if len(parts) >= 4:
             out.append((" ".join(parts[:-3]), parts[-3], parts[-2]))
     return h, out
@@ -629,7 +631,7 @@ def members(screen):
 def group_row(screen, name):
     """A group row: (open, count, cpu, mem), or None."""
     for line in (screen or "").splitlines():
-        m = re.match(rf"^([▸▾]) {re.escape(name)} ×(\d+) +(\S+) +(\S+)\s*$", line)
+        m = re.match(rf"^([▸▾]) {re.escape(name)} ×(\d+) +(\S+) +((?:R )?\S+)\s*$", line)
         if m:
             return m.group(1) == "▾", int(m.group(2)), m.group(3), m.group(4)
     return None
@@ -763,10 +765,11 @@ def search_checks():
         else:
             keys("/")
             type_text(nm)
-            s = wait_for(lambda s: group_row(s, nm) is not None)
-            save("search-no-access", s if s is not None else cap())
-            g = group_row(s, nm)
-            record(f"search: unreadable group ({nm}) shows '-', not 0", g is not None and g[2:] == ("-", "-") and "no access" in s, str(g))
+            # Other users' processes: the ps fallback fills CPU and RSS within 2 queries.
+            s = wait_for(lambda s: (g := group_row(s, nm)) is not None and g[3].startswith("R ") and g[2] != "-", timeout=12)
+            save("search-other-users", s if s is not None else cap())
+            g = group_row(cap(), nm)
+            record(f"search: other users' group ({nm}) totals via ps, MEM labeled R", s is not None and "via ps: MEM is RSS" in s, str(g))
             keys("Escape")
             wait_for(lambda s: prompt(s) is None)
 
@@ -915,6 +918,177 @@ def chart_checks():
     exited(pfx)
 
 
+FAKE_PS = r"""#!/bin/sh
+d='@DIR@'
+n=$(/bin/cat "$d/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$d/n"
+t=$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')
+echo "start $n $t $$ $LC_ALL $*" >> "$d/log"
+case $(/bin/cat "$d/mode") in
+count)
+    cs=$((n * 250))
+    for p in $(echo "$4" | /usr/bin/tr , ' '); do
+        printf '%5d %6d %d:%02d.%02d\n' "$p" $((2048 * n)) $((cs / 6000)) $((cs % 6000 / 100)) $((cs % 100))
+    done ;;
+garbage) echo "PID RSS TIME" ;;
+fail) exit 2 ;;
+slow) echo $$ > "$d/slow.pid"; exec /bin/sleep 30 ;;
+esac
+echo "end $n" >> "$d/log"
+"""
+
+
+def fake_ps(mode):
+    d = tempfile.mkdtemp(prefix="zmon-fakeps.", dir=OUT)
+    path = os.path.join(d, "ps")
+    with open(path, "w") as f:
+        f.write(FAKE_PS.replace("@DIR@", d))
+    os.chmod(path, 0o755)
+    set_mode(d, mode)
+    return d, path
+
+
+def set_mode(d, mode):
+    with open(os.path.join(d, "mode"), "w") as f:
+        f.write(mode)
+
+
+def ps_log(d):
+    """The fake's "start" lines: [start, n, time, pid, LC_ALL, args...]."""
+    try:
+        with open(os.path.join(d, "log")) as f:
+            return [l.split() for l in f if l.startswith("start ")]
+    except FileNotFoundError:
+        return []
+
+
+def sel_cells():
+    """(name, cpu, mem, up) of the selected list row, from its reverse video."""
+    lines, sel = cap_marked()
+    if sel is None:
+        return None
+    parts = lines[sel].split()
+    if len(parts) >= 5 and parts[-3] == "R":
+        parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
+    return (" ".join(parts[:-3]), parts[-3], parts[-2], parts[-1]) if len(parts) >= 4 else None
+
+
+def ps_fake_checks():
+    """The ps fallback with a fake ps (ZMON_PS_BIN): cadence, values, failures, timeout."""
+    d, path = fake_ps("count")
+    t0 = time.time()
+    pfx = start(100, 30, "psfake", env=f"LANG=en_US.UTF-8 ZMON_PS_BIN={path}")
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        goto_pid(1)  # launchd: root, so the native read is refused
+        s = wait_for(lambda s: (c := sel_cells()) is not None and c[2] == "R 2M", timeout=4)
+        c = sel_cells()
+        record("psfake: first query at start fills RSS, CPU unknown ('-')", s is not None and c is not None and c[1] == "-", str(c))
+        log = ps_log(d)
+        args = log[0][5:] if log else []
+        req = args[3].split(",") if len(args) == 4 else []
+        record("psfake: one query: -o pid=,rss=,time= -p <pids>, LC_ALL=C", log and log[0][4] == "C" and args[:3] == ["-o", "pid=,rss=,time=", "-p"], str(args[:3]))
+        me = read(pfx + ".pid")
+        record("psfake: asks for denied PIDs only: 1 in, 0 and zmon out", "1" in req and "0" not in req and str(me) not in req, f"{len(req)} pids")
+        s = wait_for(lambda s: (c := sel_cells()) is not None and c[2] == "R 4M", timeout=7)
+        c = sel_cells()
+        log = ps_log(d)
+        dt = float(log[1][2]) - float(log[0][2]) if len(log) >= 2 else 0
+        want = 2.5 / dt * 100 if dt else 0
+        record("psfake: second query 5 s later", 4.5 <= dt <= 6.2, f"{dt:.2f} s")
+        record("psfake: CPU = CPU time change / real interval", c is not None and c[1] != "-" and abs(float(c[1]) - want) <= 4, f"{c and c[1]} want {want:.1f}")
+        record("psfake: detail says via ps, MEM is RSS", "via ps: MEM is RSS" in cap())
+
+        set_mode(d, "garbage")  # bad output: a failed query; values stay until stale
+        s = wait_for(lambda s: len(ps_log(d)) >= 3, timeout=7)
+        time.sleep(1.2)
+        c = sel_cells()
+        record("psfake: bad output keeps the last values for now", c is not None and c[2] == "R 4M", str(c))
+        s = wait_for(lambda s: (c := sel_cells()) is not None and c[1:3] == ("-", "-"), timeout=10)
+        n_fail = len(ps_log(d))
+        record("psfake: after 12 s without a good query, back to '-' (not 0), 'ps failed'", s is not None and "no access (ps failed)" in cap(), f"{n_fail} queries")
+
+        set_mode(d, "slow")  # timeout: killed after 4 s, UI keeps working
+        s = wait_for(lambda s: os.path.exists(os.path.join(d, "slow.pid")), timeout=7)
+        slow = read(os.path.join(d, "slow.pid"))
+        before = detail(cap())
+        keys("j")
+        s = wait_for(lambda s: (x := detail(s)) is not None and before is not None and x[0] != before[0], timeout=1)
+        record("psfake: UI answers keys while ps runs", s is not None)
+        keys("k")
+        wait_for(lambda s: (x := detail(s)) is not None and x[0] == 1, timeout=1)
+        s = wait_for(lambda s: not alive(slow), timeout=6)
+        record("psfake: slow ps killed after the timeout", s is not None)
+        starts = [float(l[2]) for l in ps_log(d)]
+        gaps = [b - a for a, b in zip(starts, starts[1:])]
+        record("psfake: never two queries at once (starts >= 4.5 s apart)", gaps and min(gaps) >= 4.5, str([round(g, 1) for g in gaps]))
+
+        os.remove(os.path.join(d, "slow.pid"))
+        s = wait_for(lambda s: os.path.exists(os.path.join(d, "slow.pid")), timeout=7)
+        slow = read(os.path.join(d, "slow.pid"))
+        keys("q")  # quit while a query runs
+        code, same = exited(pfx)
+        record("psfake: q during a query exits 0 and kills the query", code == "0" and same and not alive(slow), f"exit={code}")
+    finally:
+        if os.path.exists(os.path.join(d, "slow.pid")):
+            try:
+                os.kill(read(os.path.join(d, "slow.pid")), 9)
+            except ProcessLookupError:
+                pass
+
+    d, path = fake_ps("fail")
+    pfx = start(100, 30, "psfail", env=f"LANG=en_US.UTF-8 ZMON_PS_BIN={path}")
+    nm = other_users_dup()
+    wait_for(lambda s: detail(s) is not None, timeout=4)
+    if nm:
+        keys("/")
+        type_text(nm)
+        s = wait_for(lambda s: group_row(s, nm) is not None and len(ps_log(d)) >= 2, timeout=8)
+        g = group_row(cap(), nm)
+        record(f"psfail: unreadable group ({nm}) shows '-', not 0", g is not None and g[2:] == ("-", "-") and "no access" in cap(), str(g))
+        keys("Escape")
+    goto_pid(1)
+    s = wait_for(lambda s: "no access (ps failed)" in s, timeout=3)
+    record("psfail: ps exit 2 is a failure: '-' and 'ps failed'", s is not None and (c := sel_cells()) is not None and c[1:3] == ("-", "-"))
+    keys("q")
+    exited(pfx)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def ps_real_checks():
+    """The real /bin/ps on system PIDs of this Mac."""
+    pfx = start(100, 30, "psreal")
+    wait_for(lambda s: detail(s) is not None, timeout=4)
+    goto_pid(1)
+    s = wait_for(lambda s: (c := sel_cells()) is not None and c[2].startswith("R ") and c[1] != "-", timeout=13)
+    c = sel_cells()
+    rss = int(subprocess.run(["/bin/ps", "-o", "rss=", "-p", "1"], capture_output=True, text=True).stdout) * 1024
+    shown = to_bytes(c[2]) if c else None
+    record("psreal: launchd (root) gets CPU and RSS via ps within 2 queries", s is not None, str(c))
+    record("psreal: launchd RSS within 10% of /bin/ps", shown is not None and abs(shown - rss) <= rss * 0.1, f"{c and c[2]} vs {rss >> 20}M")
+    ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
+    if ws:
+        goto_pid(int(ws[0]))
+        s = wait_for(lambda s: (c := sel_cells()) is not None and c[2].startswith("R ") and c[1] != "-", timeout=8)
+        record("psreal: WindowServer CPU and RSS via ps", s is not None and "via ps: MEM is RSS" in cap(), str(sel_cells()))
+    goto_pid(read(pfx + ".pid"))
+    c = sel_cells()
+    record("psreal: zmon itself stays native (footprint, no R)", c is not None and not c[2].startswith("R ") and "via ps" not in cap(), str(c))
+    keys("t", "g")
+    s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == 0, timeout=2)
+    record("psreal: PID 0 (kernel_task) stays '-' and 'no access'", s is not None and "metrics: no access" in s and "ps failed" not in s and row(s, "kernel_task") is not None and row(s, "kernel_task")[1:3] == ("-", "-"), str(row(s, "kernel_task")))
+    t_cpu = subprocess.run(["/bin/ps", "-o", "time=", "-p", str(read(pfx + ".pid"))], capture_output=True, text=True).stdout.strip()
+    keys("q")
+    code, same = exited(pfx)
+    record("psreal: q exits 0", code == "0" and same, f"exit={code} zmon cpu {t_cpu}")
+
+
 def main():
     setup()
 
@@ -992,6 +1166,8 @@ def main():
     live_checks()
     sort_checks()
     tree_checks()
+    ps_fake_checks()
+    ps_real_checks()
     search_checks()
 
     tmux("kill-server", check=False)

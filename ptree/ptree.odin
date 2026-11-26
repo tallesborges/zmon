@@ -18,7 +18,10 @@ Proc :: struct {
 	key:      Key,
 	ppid:     i32,
 	cpu_ns:   i64, // cumulative user + system CPU time; UNKNOWN without access
-	mem:      i64, // physical footprint in bytes; UNKNOWN without access
+	mem:      i64, // physical footprint in bytes (RSS when ps); UNKNOWN without access
+	denied:   bool, // the native read was refused (EPERM)
+	ps:       bool, // mem and ps_cpu come from the ps fallback; mem is RSS, not footprint
+	ps_cpu:   f64, // with ps: CPU % over the last ps interval; < 0 = unknown
 	name_len: u8,
 	name:     [NAME_MAX]u8,
 }
@@ -156,6 +159,8 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 		t.cpu_pct[i] = -1
 		if prev, ok := t.prev_cpu[p.key]; ok && t.prev_ns > 0 && dt > 0 && p.cpu_ns >= prev {
 			t.cpu_pct[i] = f64(p.cpu_ns - prev) * 100 / f64(dt)
+		} else if p.cpu_ns < 0 && p.ps && p.ps_cpu >= 0 {
+			t.cpu_pct[i] = p.ps_cpu
 		}
 	}
 	clear(&t.prev_cpu)

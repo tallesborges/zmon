@@ -6,6 +6,7 @@ import "core:strings"
 import "core:time"
 
 import nc "../curses"
+import "../fallback"
 import "../ptree"
 
 TREE_WIDE_MIN :: 40 // narrower panes drop the UP column; the detail line still has it
@@ -15,14 +16,75 @@ mono_ns :: proc(app: ^App) -> i64 {
 	return i64(time.tick_diff(app.t0, time.tick_now())) + 1 // > 0: 0 means "never"
 }
 
+// Native read every second; ps fallback values (RSS, CPU over the last ps interval) are
+// filled into the denied processes before the model sees them. A new ps query starts
+// every fallback.INTERVAL_NS when one is not running and some process is denied.
 sample_procs :: proc(app: ^App) {
 	app.procs_ok = collect(&app.col, &app.snap)
-	if app.procs_ok {
-		ptree.update(&app.tree, app.snap[:], mono_ns(app), time.to_unix_nanoseconds(time.now()) / 1000)
-		if app.searching {
-			ptree.search_refresh(&app.tree, &app.search)
-		}
+	if !app.procs_ok {
+		return
 	}
+	now := mono_ns(app)
+	fallback.fill(&app.psc, app.snap[:], now)
+	ptree.update(&app.tree, app.snap[:], now, time.to_unix_nanoseconds(time.now()) / 1000)
+	if app.searching {
+		ptree.search_refresh(&app.tree, &app.search)
+	}
+	if ps_active(&app.psq) || now < app.ps_next_ns {
+		return
+	}
+	app.ps_next_ns = now + fallback.INTERVAL_NS
+	fallback.wanted(app.snap[:], &app.ps_keys)
+	if len(app.ps_keys) > 0 && !ps_start(&app.psq, app.ps_keys[:], now) {
+		fallback.failed(&app.psc)
+	}
+}
+
+// Reads a running ps query; on its end, applies or records the failure. Called after
+// every poll(); never blocks.
+service_ps :: proc(app: ^App) {
+	q := &app.psq
+	if !ps_active(q) {
+		return
+	}
+	switch ps_step(q) {
+	case .Running:
+		if mono_ns(app) - q.start_ns > fallback.TIMEOUT_NS {
+			ps_kill(q)
+			fallback.failed(&app.psc)
+		}
+	case .Ok:
+		rows := make([dynamic]fallback.Row, context.temp_allocator)
+		if fallback.parse(string(q.out[:]), &rows) {
+			fallback.apply(&app.psc, q.keys[:], rows[:], q.start_ns)
+		} else {
+			fallback.failed(&app.psc)
+		}
+	case .Empty:
+		fallback.apply(&app.psc, q.keys[:], {}, q.start_ns)
+	case .Failed:
+		fallback.failed(&app.psc)
+	}
+}
+
+// Memory cell: "R 232M" when it is RSS from ps, so it is not read as footprint.
+fmt_proc_mem :: proc(p: ^ptree.Proc) -> string {
+	if p.ps && p.mem >= 0 {
+		return strings.concatenate({"R ", fmt_mem(p.mem)}, context.temp_allocator)
+	}
+	return fmt_mem(p.mem)
+}
+
+// Group memory: the footprint total when any member has one; RSS only when no member
+// does (labeled R); RSS is never added to footprint.
+fmt_group_mem :: proc(app: ^App, g: ^ptree.Group) -> string {
+	switch {
+	case g.mem_known > 0:
+		return fmt_total(app, g.mem_known, g.count, fmt_mem(g.mem))
+	case g.rss_known > 0:
+		return strings.concatenate({"R ", fmt_total(app, g.rss_known, g.count, fmt_mem(g.rss))}, context.temp_allocator)
+	}
+	return "-"
 }
 
 fmt_cpu :: proc(pct: f64) -> string {
@@ -87,7 +149,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	visible := h - int(has_detail) - int(has_header)
 	app.tree_h = visible
 
-	cpu_w, mem_w, up_w := 5, 6, 0
+	cpu_w, mem_w, up_w := 5, 7, 0 // MEM fits "R 232M" plus a space
 	if cols >= TREE_WIDE_MIN {
 		cpu_w, mem_w, up_w = 6, 7, 6
 	}
@@ -119,7 +181,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 			label = fit(strings.concatenate({indent, marker, " ", ptree.name(p)}, context.temp_allocator), name_w)
 		}
 		cpu := fmt_cpu(t.cpu_pct[r.idx])
-		mem := fmt_mem(p.mem)
+		mem := fmt_proc_mem(p)
 		up := up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : ""
 		yy := row_y + i
 		if ri == t.sel_row {
@@ -148,7 +210,12 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	d := app.g.dot
 	// Most useful first, so a narrow pane cuts the least useful part.
 	text := fmt.tprintf("pid %d %s up %s %s %d %s %s ppid %d", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), d, k, k == 1 ? "child" : "children", d, p.ppid)
-	if p.mem < 0 {
+	switch {
+	case p.ps:
+		text = fmt.tprintf("%s %s via ps: MEM is RSS, CPU over 5 s", text, d)
+	case p.mem < 0 && p.denied && p.key.pid > 0 && app.psc.status == .Failed:
+		text = fmt.tprintf("%s %s metrics: no access (ps failed)", text, d)
+	case p.mem < 0:
 		text = fmt.tprintf("%s %s metrics: no access", text, d)
 	}
 	if !app.procs_ok {
@@ -257,14 +324,14 @@ draw_matches :: proc(app: ^App, y, h, cols: int) {
 			nm := fit(gname, min(strings.rune_count(gname), max(0, name_w - 2 - strings.rune_count(count))))
 			label = strings.concatenate({marker, " ", nm, count}, context.temp_allocator)
 			cpu = fmt_total(app, g.cpu_known, g.count, fmt_cpu(g.cpu))
-			mem = fmt_total(app, g.mem_known, g.count, fmt_mem(g.mem))
+			mem = fmt_group_mem(app, g)
 		} else {
 			idx := s.matches[e.member].idx
 			p := &t.procs[idx]
 			indent := g.count > 1 ? "    " : "  "
 			label = strings.concatenate({indent, ptree.name(p)}, context.temp_allocator)
 			pid = fmt.tprintf("%d", p.key.pid)
-			cpu, mem = fmt_cpu(t.cpu_pct[idx]), fmt_mem(p.mem)
+			cpu, mem = fmt_cpu(t.cpu_pct[idx]), fmt_proc_mem(p)
 			up = fmt_age(t.now_us - p.key.start_us)
 		}
 		line := strings.concatenate({
@@ -295,15 +362,21 @@ draw_match_detail :: proc(app: ^App, y, cols: int) {
 	if e.member < 0 {
 		g := &s.groups[e.group]
 		cpu := fmt_total(app, g.cpu_known, g.count, fmt_cpu(g.cpu))
-		mem := fmt_total(app, g.mem_known, g.count, fmt_mem(g.mem))
-		fmt.sbprintf(&b, "%d %s %s CPU %s %s MEM %s", g.count, ptree.name_str(&g.name), d, cpu, d, mem)
+		fmt.sbprintf(&b, "%d %s %s CPU %s %s MEM %s", g.count, ptree.name_str(&g.name), d, cpu, d, fmt_group_mem(app, g))
 		switch {
-		case g.cpu_known == 0 && g.mem_known == 0:
+		case g.rss_known > 0 && g.mem_known > 0:
+			fmt.sbprintf(&b, " %s RSS %s of %d via ps", d, fmt_mem(g.rss), g.rss_known)
+		case g.rss_known > 0:
+			fmt.sbprintf(&b, " %s via ps: MEM is RSS", d)
+		}
+		mem_known := g.mem_known + g.rss_known
+		switch {
+		case g.cpu_known == 0 && mem_known == 0:
 			fmt.sbprintf(&b, " %s no access", d)
-		case g.cpu_known == g.mem_known && g.cpu_known < g.count:
+		case g.cpu_known == mem_known && g.cpu_known < g.count:
 			fmt.sbprintf(&b, " %s %d of %d read", d, g.cpu_known, g.count)
-		case g.cpu_known < g.count || g.mem_known < g.count:
-			fmt.sbprintf(&b, " %s read CPU %d/%d MEM %d/%d", d, g.cpu_known, g.count, g.mem_known, g.count)
+		case g.cpu_known < g.count || mem_known < g.count:
+			fmt.sbprintf(&b, " %s read CPU %d/%d MEM %d/%d", d, g.cpu_known, g.count, mem_known, g.count)
 		}
 		put(app, y, 0, strings.to_string(b), cols, nc.A_BOLD)
 		return
