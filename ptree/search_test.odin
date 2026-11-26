@@ -89,10 +89,10 @@ test_search_finds_hidden_and_enter_reveals :: proc(tt: ^testing.T) {
 	defer search_destroy(&s)
 	update(&t, search_snap()[:], SEC, 0)
 	select_pid(&t, 10)
-	expect_rows(tt, &t, {"root", "xcc", "daemon", "shell", "Worker-30"})
+	expect_rows(tt, &t, {"root", "daemon", "shell", "xcc", "Worker-30"})
 	search_set(&t, &s, "LD") // case-insensitive; ld is under collapsed build
 	expect_srows(tt, &t, &s, {"31", "20"}) // "ld" (prefix), then "build" (substring)
-	expect_rows(tt, &t, {"root", "xcc", "daemon", "shell", "Worker-30"}) // search does not change the tree
+	expect_rows(tt, &t, {"root", "daemon", "shell", "xcc", "Worker-30"}) // search does not change the tree
 	testing.expect_value(tt, sel_name(&t), "shell")
 	testing.expect(tt, search_enter(&t, &s))
 	testing.expect_value(tt, sel_name(&t), "ld")

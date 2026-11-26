@@ -226,7 +226,8 @@ def live_checks():
     record("live: MEM % = used / total", m is not None and abs(pct - float(m.group(2)) / total * 100) <= 0.5 + 0.05 / total * 100, f"{pct}% of {m and m.group(2)}/{total:.0f}")
     record("live: MEM % within 3 points of vm_stat", m is not None and abs(pct - want / total * 100) <= 3, f"{pct}% want {want / total * 100:.1f}%")
     scale = mem_scale(s)
-    record("live: MEM chart has a fixed 100%/0% scale, no GiB labels", scale is not None and not re.search(r"\d+G\b", s), str(scale))
+    charts = s.split("\nPROCESS ")[0]  # the list below has sizes like 2.9G
+    record("live: MEM chart has a fixed 100%/0% scale, no GiB labels", scale is not None and not re.search(r"\d+G\b", charts), str(scale))
     cpu, mem = chart(panel(s, 0, 49), "CPU "), chart(panel(s, 51, 49), "MEM ")
     record("live: 100% border over both plots, full width with few samples", border_ok(cpu, 49) and border_ok(mem, 49) and bar_cells(s) <= 3)
     strip = mem and mem["strip"]
@@ -296,16 +297,120 @@ def row(screen, name):
     return None
 
 
+def goto_pid(pid):
+    """Select a process through search: / PID enter. Returns the screen after."""
+    keys("/")
+    type_text(str(pid))
+    wait_for(lambda s: (p := prompt(s)) is not None and p[0] == str(pid) and f"pid {pid} " in s)
+    keys("Enter")
+    return wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == pid)
+
+
+SGR_REVERSE = re.compile(r"\x1b\[(?:[0-9;]*;)?7m")
+SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def cap_marked():
+    """(plain lines, index of the reverse-video line or None), from one capture."""
+    raw = tmux("capture-pane", "-e", "-p", "-t", "s").splitlines()
+    sel = next((i for i, l in enumerate(raw) if SGR_REVERSE.search(l)), None)
+    return [SGR.sub("", l) for l in raw], sel
+
+
+def to_bytes(v):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([KMG])", v)
+    return None if m is None else float(m.group(1)) * {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}[m.group(2)]
+
+
+def list_rows(lines):
+    """(name, cpu, mem) of each flat-list row (100 cols: name, CPU, MEM, UP), from the
+    line after the header to the detail line."""
+    h = next((i for i, l in enumerate(lines) if l.startswith("PROCESS ")), None)
+    if h is None:
+        return None, []
+    out = []
+    for l in lines[h + 1:]:
+        if l.startswith("pid "):
+            break
+        parts = l.split()
+        if len(parts) >= 4:
+            out.append((" ".join(parts[:-3]), parts[-3], parts[-2]))
+    return h, out
+
+
+def ordered(vals, key):
+    """Known values non-increasing, then only unknowns ('-')."""
+    known = [key(v) for v in vals if v != "-"]
+    first_unknown = next((i for i, v in enumerate(vals) if v == "-"), len(vals))
+    return all(a >= b for a, b in zip(known, known[1:])) and all(v == "-" for v in vals[first_unknown:])
+
+
+def sort_checks():
+    """Flat list, sort keys, and the list/tree toggle, with the runner's /bin/sleep child."""
+    pfx = start(100, 30, "sort", kid=True)
+    try:
+        s = wait_for(lambda s: detail(s) is not None and re.search(r"^ *\d+\.\d|^.* \d+ +\S+ +\S+$", s, re.M) is not None, timeout=4)
+        kid = read(pfx + ".kid")
+        lines, sel = cap_marked()
+        save("sort-start", "\n".join(lines))
+        h, rows = list_rows(lines)
+        record("sort: starts as a flat list, MEM ↓ in the header", h is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", lines[h]) is not None
+               and not any(re.match(r"^ *[▸▾] ", l) for l in lines[h + 1:]) and "t tree" in lines[-1], lines[h] if h is not None else "")
+        record("sort: rows by MEM, highest first, unknown last", len(rows) > 10 and ordered([r[2] for r in rows], to_bytes), str([r[2] for r in rows][:12]))
+        record("sort: selection starts on the top row", sel is not None and h is not None and sel == h + 1, f"{sel} vs {h}")
+
+        keys("c")
+        s = wait_for(lambda s: re.search(r"PROCESS +CPU ↓ +MEM +UP", s) is not None)
+        lines, _ = cap_marked()
+        save("sort-cpu", "\n".join(lines))
+        _, rows = list_rows(lines)
+        record("sort: c sorts by CPU, unknown last", s is not None and len(rows) > 10 and ordered([r[1] for r in rows], float), str([r[1] for r in rows][:12]))
+        record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
+
+        s = goto_pid(kid)
+        record("sort: / PID enter selects it in the list, view stays a list", s is not None and "t tree" in s and tree_line(s, "sleep") is None, str(detail(cap())))
+        time.sleep(2.2)  # two refreshes; CPU ranks move
+        d = detail(cap())
+        record("sort: selection kept across refreshes as ranks move", d is not None and d[0] == kid, str(d))
+
+        keys("t")
+        s = wait_for(lambda s: "t list" in s and tree_line(s, "sleep") is not None)
+        save("sort-tree", s if s is not None else cap())
+        d = detail(s)
+        line = tree_line(s, "sleep") or ""
+        record("sort: t shows the tree, same process, ancestors expanded", s is not None and d is not None and d[0] == kid and len(line) - len(line.lstrip()) > 0, str(d))
+        keys("m")
+        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
+        lines = (s or "").splitlines()
+        zi = next((i for i, l in enumerate(lines) if l == tree_line(s, "zmon")), -1)
+        ki = next((i for i, l in enumerate(lines) if l == tree_line(s, "sleep")), -1)
+        record("sort: tree siblings by MEM (zmon before its smaller sibling sleep)", s is not None and 0 <= zi < ki and detail(s)[0] == kid, f"zmon row {zi}, sleep row {ki}")
+        keys("t")
+        s = wait_for(lambda s: "t tree" in s and (d := detail(s)) is not None)
+        record("sort: t back to the list keeps the process", s is not None and detail(s)[0] == kid and tree_line(s, "sleep") is None, str(detail(s)))
+        keys("x")  # scan cancel is x, and only with --scan
+        keys("q")
+        code, same = exited(pfx)
+        record("sort: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+    finally:
+        try:
+            os.kill(read(pfx + ".kid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
+
+
 def tree_checks():
     """Live tree against a known pair: the runner shell and its /bin/sleep child."""
     pfx = start(100, 30, "tree", kid=True)
     try:
-        s = wait_for(lambda s: detail(s) is not None, timeout=4)
+        wait_for(lambda s: detail(s) is not None, timeout=4)
         zmon, runner, kid = read(pfx + ".pid"), read(pfx + ".ppid"), read(pfx + ".kid")
+        keys("t")
+        s = goto_pid(zmon)
         save("tree-start", s)
         d = detail(s)
-        record("tree: starts on zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
-        record("tree: header", s is not None and re.search(r"PROCESS +CPU% +MEM +UP", s) is not None)
+        record("tree: t, then / PID enter selects zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
+        record("tree: header", s is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", s) is not None and "t list" in s)
 
         keys("h")  # zmon is a leaf: h goes to the parent
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner)
@@ -336,11 +441,13 @@ def tree_checks():
         save("tree-kid-exited", s)
         record("tree: child exit moves selection to the parent", s is not None and row(s, "sleep") is None, str(detail(cap())))
 
+        # The runner can be the last row on screen, with its children below it, so check
+        # its marker rather than the zmon row.
         keys("h")  # expanded parent: h collapses it
-        s = wait_for(lambda s: row(s, "zmon") is None and "▸" in s)
+        s = wait_for(lambda s: re.search(r"▸ bash ", s) is not None and row(s, "zmon") is None)
         record("tree: h collapses, zmon row hidden", s is not None and detail(s)[0] == runner)
         keys("Enter")
-        s = wait_for(lambda s: row(s, "zmon") is not None)
+        s = wait_for(lambda s: re.search(r"▾ bash ", s) is not None)
         record("tree: enter expands again", s is not None)
 
         keys("g")
@@ -350,7 +457,7 @@ def tree_checks():
         record("tree: no access shows '-', not 0", s is not None and "metrics: no access" in s and r is not None and r[1:3] == ("-", "-"), str(r))
 
         resize(34, 14)
-        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +MEM\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +MEM ↓\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
         save("tree-34x14", s if s is not None else cap())
         record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
         keys("G")
@@ -476,7 +583,14 @@ def search_checks():
     pfx = start(100, 30, "search", pre=pre)
     pids = []
     try:
-        # The first snapshot can come before zqx-parent forks its leaf; wait for the marker.
+        # Tree view on zmon, so the runner's children show. The first snapshot can come
+        # before zqx-parent forks its leaf; wait for the marker.
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        # In MEM order zmon can be first of the runner's 5 children and the last row on
+        # screen; h then 5 x j walks all of them into view.
+        keys("t")
+        goto_pid(read(pfx + ".pid"))
+        keys("h", *["j"] * 5)
         s = wait_for(lambda s: detail(s) is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or ""), timeout=4)
         parent = read(OUT + "/search.parent")
         dups = sorted([read(OUT + "/search.dup1"), read(OUT + "/search.dup2")])
@@ -767,6 +881,7 @@ def main():
 
     chart_checks()
     live_checks()
+    sort_checks()
     tree_checks()
     search_checks()
 

@@ -67,6 +67,7 @@ Glyphs :: struct {
 	up:     string, // "in parent < grandparent" in the search detail line
 	hline:  string, // 100% border
 	times:   string, // group count, "zsh ×7"
+	down:    string, // active sort, "MEM ↓"
 	atleast: string, // partial group total
 }
 
@@ -82,6 +83,7 @@ UNICODE_GLYPHS :: Glyphs {
 	up     = "‹",
 	hline  = "─",
 	times   = "×",
+	down    = "↓",
 	atleast = "≥",
 }
 
@@ -97,6 +99,7 @@ ASCII_GLYPHS :: Glyphs {
 	up     = "<",
 	hline  = "-",
 	times   = "x",
+	down    = "v",
 	atleast = ">",
 }
 
@@ -628,13 +631,14 @@ draw :: proc(app: ^App) {
 
 	// Live starts with the charts on row 0. Demo keeps one label line, so fixture data
 	// is never mistaken for live data.
-	scan_keys := app.scan_on ? "s scan  c cancel  " : ""
+	scan_keys := app.scan_on ? "s scan  x cancel  " : ""
 	body_y, body_h := 0, rows - 1
 	if app.live {
 		if app.searching {
 			draw_prompt(app, rows - 1, cols)
 		} else {
-			put(app, rows - 1, 0, fmt.tprintf("%s select  %s fold  / search  %sq quit", app.g.keys, app.g.fold, scan_keys), cols, nc.A_DIM)
+			view := app.tree.flat ? "" : fmt.tprintf("%s fold  ", app.g.fold)
+			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  / search  %sq quit", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
 		}
 	} else {
 		put(app, 0, 0, fmt.tprintf("DEMO DATA %s fixture, not live", app.g.dot), cols, attr_of(app, .Warn))
@@ -691,7 +695,7 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		if app.scan_on {
 			scan_start(app.scan)
 		}
-	case 'c', 'C':
+	case 'x', 'X':
 		if app.scan_on {
 			scan_cancel(app.scan)
 		}
@@ -702,6 +706,12 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		case '/':
 			app.searching = true
 			ptree.search_set(t, &app.search, "")
+		case 'm':
+			ptree.set_sort(t, .Mem)
+		case 'c':
+			ptree.set_sort(t, .Cpu)
+		case 't':
+			ptree.set_flat(t, !t.flat)
 		case nc.KEY_UP, 'k':
 			ptree.move(t, -1)
 		case nc.KEY_DOWN, 'j':
@@ -874,8 +884,8 @@ main :: proc() {
 		push_memory(&app) // CPU needs two readings; memory is instant
 		app.t0 = time.tick_now()
 		collector_init(&app.col)
+		app.tree.flat = true // memory-first list; the first update selects its top row
 		sample_procs(&app)
-		ptree.select_pid(&app.tree, i32(posix.getpid())) // start on zmon, its ancestors open
 		app.next_sample = time.tick_add(time.tick_now(), SAMPLE_INTERVAL)
 	} else {
 		app.procs = DEMO_PROCS[:]

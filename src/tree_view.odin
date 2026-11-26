@@ -90,7 +90,9 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	name_w := cols - cpu_w - mem_w - up_w
 	row_y := y
 	if has_header {
-		hdr := strings.concatenate({fit("PROCESS", name_w), fit("CPU%", cpu_w, true), fit("MEM", mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
+		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
+		mem_h := t.sort == .Mem ? fmt.tprintf("MEM %s", app.g.down) : "MEM"
+		hdr := strings.concatenate({fit("PROCESS", name_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
 		put(app, row_y, 0, hdr, cols, nc.A_BOLD)
 		row_y += 1
 	}
@@ -101,12 +103,17 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		ri := t.top + i
 		r := t.rows[ri]
 		p := &t.procs[r.idx]
-		marker := " "
-		if ptree.kid_count(t, r.idx) > 0 {
-			marker = ptree.is_expanded(t, r.idx) ? app.g.open : app.g.closed
+		label: string
+		if t.flat {
+			label = fit(ptree.name(p), name_w)
+		} else {
+			marker := " "
+			if ptree.kid_count(t, r.idx) > 0 {
+				marker = ptree.is_expanded(t, r.idx) ? app.g.open : app.g.closed
+			}
+			indent := strings.repeat(" ", min(r.depth * step, name_w / 2), context.temp_allocator)
+			label = fit(strings.concatenate({indent, marker, " ", ptree.name(p)}, context.temp_allocator), name_w)
 		}
-		indent := strings.repeat(" ", min(r.depth * step, name_w / 2), context.temp_allocator)
-		label := fit(strings.concatenate({indent, marker, " ", ptree.name(p)}, context.temp_allocator), name_w)
 		cpu := fmt_cpu(t.cpu_pct[r.idx])
 		mem := fmt_mem(p.mem)
 		up := up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : ""

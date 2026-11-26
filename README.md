@@ -4,7 +4,8 @@ A one-screen system monitor for a terminal pane (made for a zmux split). Odin + 
 ncurses (wide-character `libncursesw`). macOS only.
 
 By default it shows live macOS CPU and memory charts and a live, read-only, searchable
-process tree, with no title line. `--demo` shows a fixed fixture with a flat process
+process list (sorted by memory, highest first) that `t` turns into a process tree, with
+no title line. `--demo` shows a fixed fixture with a flat process
 table and a `DEMO DATA` label, used by the screen tests. A read-only, cancellable
 folder-size scan is kept for later; it is hidden unless `--scan` or `--scan-root` is
 given.
@@ -15,7 +16,7 @@ Needs Odin (tested with dev-2026-09) and Homebrew `ncurses` (6.6, keg-only).
 
 ```sh
 ./build.sh                          # -> build/zmon, linked to $(brew --prefix ncurses)/lib/libncursesw
-./build/zmon                       # live CPU, memory, and process tree
+./build/zmon                       # live CPU, memory, and process list
 ./build/zmon --demo                # deterministic fixture, labeled DEMO DATA
 ./build/zmon --scan                # also show the folder scan, root = current directory
 ./build/zmon --scan-root ~/Downloads   # scan another root (also --scan-root=PATH)
@@ -23,19 +24,22 @@ Needs Odin (tested with dev-2026-09) and Homebrew `ncurses` (6.6, keg-only).
 ```
 
 Keys, both modes: `q` quit. With `--scan`/`--scan-root` only: `s` start or restart
-the scan (ignored while one runs), `c` cancel it. Without them, `s` and `c` do nothing.
+the scan (ignored while one runs), `x` cancel it. Without them, `s` and `x` do nothing.
 `NO_COLOR` disables colors.
 
-Process tree (live):
+Processes (live):
 
 | Key | Action |
 |-----|--------|
 | `up`/`down`, `k`/`j` | select |
 | `pgup`/`pgdn` | one page |
 | `home`/`end`, `g`/`G` | first/last row |
-| `right`, `l` | expand; on an expanded process, go to its first child |
-| `left`, `h` | collapse; on a collapsed process or a leaf, go to its parent |
-| `enter`, `space` | expand or collapse |
+| `m` | sort by memory, highest first (the default) |
+| `c` | sort by CPU, highest first |
+| `t` | switch between the list (the default) and the tree |
+| `right`, `l` | tree: expand; on an expanded process, go to its first child |
+| `left`, `h` | tree: collapse; on a collapsed process or a leaf, go to its parent |
+| `enter`, `space` | tree: expand or collapse |
 | `/` | search |
 
 Search (`/`): the footer becomes the prompt and the tree area lists the matches. While
@@ -87,11 +91,19 @@ act as commands.
 - Colors: CPU bars and readout are green, yellow at 50% or more, red at 75% or more.
   MEM is blue. Tree CPU cells use the same colors.
 
-## Process tree
+## Processes
 
-- zmon starts with itself selected and its ancestors expanded (in tmux, for example:
-  `kernel_task` > `launchd` > `tmux` > shell > `zmon`). Everything else starts collapsed. Siblings are
-  in PID order. `▸` marks a collapsed process with children, `▾` an expanded one.
+- zmon starts with a flat list of every process, sorted by memory, highest first, with
+  the top row selected. The header marks the sort column: `MEM ↓` or `CPU ↓`. Unknown
+  values (`-`) sort last; equal values are in PID order, so rows do not swap at random.
+- `t` switches to the tree and back. The selection stays on the same process: in the
+  tree, its ancestors expand so it is visible. Everything else in the tree starts
+  collapsed. `▸` marks a collapsed process with children, `▾` an expanded one.
+- In the tree, the sort orders siblings only: a child always stays under its parent.
+- The sort applies at each refresh, so rows move as the values change. The selection
+  stays on its process, and keeps its screen row where it can.
+- Search `enter` selects the process in the current view: in the list it moves to its
+  row; in the tree its ancestors expand.
 - Columns: CPU% (percent of one core, like `top`; can pass 100), MEM (physical
   footprint, as Activity Monitor's Memory column), UP (time since start). Below 40
   columns UP is dropped; the detail line still has it.
@@ -103,8 +115,9 @@ act as commands.
 - A process is its PID plus its start time. A reused PID is a new process: no CPU delta
   against the old one, and its expanded state does not carry over.
 - Across refreshes the selection follows its process and keeps its screen row. If the
-  process exits (or its PID is reused), the selection moves to the nearest ancestor
-  that is still alive. If it was reparented, its new ancestors expand.
+  process exits (or its PID is reused), in the tree the selection moves to the nearest
+  ancestor that is still alive; in the list, to the process now on the same row. If it
+  was reparented, its new ancestors expand.
 - State is rebuilt from each snapshot: the previous CPU times and the expanded set only
   hold live processes. There is no per-process history.
 - Sources: `sysctl(KERN_PROC_ALL)` for every process (PID, PPID, start time, 16-byte
@@ -170,7 +183,7 @@ Demo fixture (same values as the Bubble Tea playground):
 - With room for one line each, the charts collapse to the readout line only
   (`CPU 22%  peak 81%`).
 - A plot narrower than 60 columns shows the max of each bucket, so a spike stays visible.
-- Below 40 columns the tree drops UP. Below 60 it indents 1 column per level, not 2.
+- Below 40 columns the list and the tree drop UP. Below 60 it indents 1 column per level, not 2.
 - Below 34 columns the demo table uses short headers (`MiB`, `1h Δ`) and drops units.
 - Below 20x3 the screen shows `WxH: too small`.
 
@@ -192,7 +205,12 @@ measured 0 counted as known), group navigation (`right`, `left`, `enter` on a gr
 on a member), rank order, PID versus digits in a name, an exact PID opening its group
 on that PID, no match and empty query, refresh when a member appears, exits, has its
 PID reused, the group shrinking to one process and growing back, the name disappearing,
-and all matches exiting, and query limits.
+and all matches exiting, and query limits. Sort and view: the flat list by MEM and by
+CPU (unknowns last, ties by PID, every process listed), the first row selected at
+start, the selection following its process when its rank changes, a gone selection in
+the list taking the same row number, the tree keys doing nothing in the list, `t`
+keeping the process and expanding its ancestors, and the tree sorting siblings only
+(also when CPU readings arrive).
 
 `pty_zmon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
@@ -209,8 +227,15 @@ cells, on `--demo` at 79 columns (one column per sample): every CPU and MEM colu
 height, 100% filling the top bar row under the border, 0% as an empty column, every
 swap strip cell (zero, missing, rising, peak, falling), the readout with peak and
 change, and resize to 60x22 (bucketed, strip and RAM bars both 55 columns), 26x40
-(`100%───`, no strip), 40x12 (no border or strip), and 100x30. On the live tree, with a known pair (the test's shell and a
-`/bin/sleep` child it starts): zmon starts selected with the right PPID, `h`/`l`/`j`
+(`100%───`, no strip), 40x12 (no border or strip), and 100x30. Sort and view, with
+the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
+MEM column non-increasing with `-` last, the top row selected (checked by its reverse
+video), `c` giving `CPU ↓` with a non-increasing CPU column and no scan, `/PID enter`
+selecting the child in the list, the selection kept over two refreshes as CPU ranks
+move, `t` showing the same child in the tree with its ancestors expanded, `m` ordering
+the tree siblings by memory (`zmon` before `sleep`), and `t` back to the list. On the
+live tree, with a known pair (the test's shell and a `/bin/sleep` child it starts):
+`t` and `/PID enter` select zmon with the right PPID, `h`/`l`/`j`
 reach the parent and the child, the idle child shows `0.0` CPU and a known size, the
 child's uptime, selection kept over two refreshes, the selection moving to the parent
 when the child is killed, collapse and expand, `-` and `metrics: no access` on
@@ -230,7 +255,8 @@ prompt), exact PID first and a duplicate's PID as one row, every match exiting, 
 `pty_scan.py` builds a fixture (1,200+ dirs, a hard link, symlinks to a file and to an
 outside dir, a fifo, an unreadable dir) and compares the totals with an independent
 Python walk. It checks progress, 4 workers, navigation during a scan (on `--demo`),
-cancel with frozen partial counts, restart, and `q`/`ctrl-c` mid-scan. `taskpolicy -a`
+the `x cancel` hint, `c` not cancelling, `x` cancelling with frozen partial counts,
+restart, and `q`/`ctrl-c` mid-scan. `taskpolicy -a`
 matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZMON_BIN`
 to test another build.
 
@@ -252,10 +278,10 @@ to test another build.
 
 - Tree limits: names are 16 bytes for other users' processes (a sysctl limit), and
   search sees only those 16 bytes. Case folding is ASCII only. Names wider than one
-  column per rune (for example CJK) can misalign the row. No sorting or kill. A process
+  column per rune (for example CJK) can misalign the row. No kill. A process
   that starts and exits between two refreshes is never shown. `ctrl-c` quits zmon, also
   in the search prompt.
 
 ## Later ideas
 
-Tabs (the scan can move to one), sorting, Git integration, cleanup actions. Not started.
+Tabs (the scan can move to one), Git integration, cleanup actions. Not started.

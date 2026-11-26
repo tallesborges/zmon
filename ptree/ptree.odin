@@ -28,12 +28,23 @@ Row :: struct {
 	depth: int,
 }
 
+// Row order: highest first, unknown values last, ties by PID. In the tree it orders
+// siblings only; in the flat list, every process.
+Sort :: enum {
+	Mem,
+	Cpu,
+}
+
 Tree :: struct {
 	procs:     [dynamic]Proc, // current snapshot, sorted by PID
 	cpu_pct:   [dynamic]f64, // per proc, percent of one core; < 0 = unknown
 	parent:    [dynamic]int, // per proc, index of the parent or -1 for a root
-	kid_start: [dynamic]int, // children of i are kids[kid_start[i]:kid_start[i+1]], PID order
+	kid_start: [dynamic]int, // children of i are kids[kid_start[i]:kid_start[i+1]], in sort order
 	kids:      [dynamic]int,
+	order:     [dynamic]int, // every proc, in sort order
+	roots:     [dynamic]int, // procs without a parent, in sort order
+	sort:      Sort,
+	flat:      bool, // a flat list of every process instead of the tree
 	by_pid:    map[i32]int,
 	prev_cpu:  map[Key]i64, // cpu_ns at the previous update, live keys only
 	prev_ns:   i64, // monotonic time of the previous update; 0 = none
@@ -70,6 +81,8 @@ destroy :: proc(t: ^Tree) {
 	delete(t.parent)
 	delete(t.kid_start)
 	delete(t.kids)
+	delete(t.order)
+	delete(t.roots)
 	delete(t.by_pid)
 	delete(t.prev_cpu)
 	delete(t.expanded)
@@ -101,9 +114,10 @@ selected :: proc(t: ^Tree) -> (int, bool) {
 }
 
 // Replaces the snapshot. now_ns is a monotonic clock for CPU %, now_us the wall clock.
-// The selection follows its process; if that process is gone (exited, or its PID was
-// reused), it moves to the nearest ancestor that is still alive, else stays on the same
-// row number. The selected row keeps its screen offset.
+// The selection follows its process, also when the new values move it to another row.
+// If that process is gone (exited, or its PID was reused), the tree moves it to the
+// nearest ancestor that is still alive; otherwise, and in the flat list, it takes the
+// same row number. The selected row keeps its screen offset.
 update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	offset := t.sel_row - t.top
 	old_row := t.sel_row
@@ -159,14 +173,7 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	for i in 0 ..< n {
 		t.kid_start[i + 1] += t.kid_start[i]
 	}
-	resize(&t.kids, t.kid_start[n])
-	fill := make([]int, n, context.temp_allocator)
-	for i in 0 ..< n {
-		if j := t.parent[i]; j >= 0 {
-			t.kids[t.kid_start[j] + fill[j]] = i
-			fill[j] += 1
-		}
-	}
+	arrange(t)
 
 	dead := make([dynamic]Key, context.temp_allocator)
 	for k in t.expanded {
@@ -178,9 +185,11 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 		delete_key(&t.expanded, k)
 	}
 
+	// The flat list has no tree position to fall back to: a gone selection takes the
+	// row with the same number.
 	if t.has_sel {
 		t.has_sel = false
-		for k in t.chain {
+		for k in t.chain[:t.flat ? min(1, len(t.chain)) : len(t.chain)] {
 			if _, ok := find(t, k); ok {
 				t.sel, t.has_sel = k, true
 				break
@@ -197,6 +206,24 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	}
 	locate(t)
 	t.top = t.sel_row - offset
+	set_chain(t)
+}
+
+// Changes the row order. The selection stays on its process.
+set_sort :: proc(t: ^Tree, s: Sort) {
+	t.sort = s
+	arrange(t)
+	build_rows(t)
+}
+
+// Switches between the flat list and the tree. The selection stays on its process; in
+// the tree its ancestors expand, so it is visible.
+set_flat :: proc(t: ^Tree, flat: bool) {
+	t.flat = flat
+	if t.has_sel {
+		expand_ancestors(t)
+	}
+	build_rows(t)
 	set_chain(t)
 }
 
@@ -232,10 +259,10 @@ select_row :: proc(t: ^Tree, r: int) {
 	set_chain(t)
 }
 
-// Right: expand, or go to the first child when already expanded.
+// Right: expand, or go to the first child when already expanded. Tree only.
 right :: proc(t: ^Tree) {
 	i, ok := selected(t)
-	if !ok || kid_count(t, i) == 0 {
+	if !ok || t.flat || kid_count(t, i) == 0 {
 		return
 	}
 	if !is_expanded(t, i) {
@@ -246,10 +273,10 @@ right :: proc(t: ^Tree) {
 	}
 }
 
-// Left: collapse, or go to the parent when collapsed or a leaf.
+// Left: collapse, or go to the parent when collapsed or a leaf. Tree only.
 left :: proc(t: ^Tree) {
 	i, ok := selected(t)
-	if !ok {
+	if !ok || t.flat {
 		return
 	}
 	if kid_count(t, i) > 0 && is_expanded(t, i) {
@@ -266,7 +293,7 @@ left :: proc(t: ^Tree) {
 
 toggle :: proc(t: ^Tree) {
 	i, ok := selected(t)
-	if !ok || kid_count(t, i) == 0 {
+	if !ok || t.flat || kid_count(t, i) == 0 {
 		return
 	}
 	if is_expanded(t, i) {
@@ -302,9 +329,66 @@ expand_ancestors :: proc(t: ^Tree) {
 	}
 }
 
+// Sort value of a proc; negative when unknown.
+sort_value :: proc(t: ^Tree, i: int) -> f64 {
+	switch t.sort {
+	case .Cpu:
+		return t.cpu_pct[i]
+	case .Mem:
+		return f64(t.procs[i].mem)
+	}
+	return -1
+}
+
+// Fills order, roots, and each kids range in sort order. Parents and kid_start must be
+// set. Walking the global order once keeps every sibling range sorted too.
+@(private)
+arrange :: proc(t: ^Tree) {
+	n := len(t.procs)
+	Item :: struct {
+		v:   f64,
+		pid: i32,
+		idx: int,
+	}
+	items := make([]Item, n, context.temp_allocator)
+	for i in 0 ..< n {
+		items[i] = Item{sort_value(t, i), t.procs[i].key.pid, i}
+	}
+	slice.sort_by(items, proc(a, b: Item) -> bool {
+		if (a.v >= 0) != (b.v >= 0) {
+			return a.v >= 0
+		}
+		if a.v != b.v {
+			return a.v > b.v
+		}
+		return a.pid < b.pid
+	})
+	resize(&t.order, n)
+	clear(&t.roots)
+	resize(&t.kids, t.kid_start[n])
+	fill := make([]int, n, context.temp_allocator)
+	for it, r in items {
+		i := it.idx
+		t.order[r] = i
+		if j := t.parent[i]; j >= 0 {
+			t.kids[t.kid_start[j] + fill[j]] = i
+			fill[j] += 1
+		} else {
+			append(&t.roots, i)
+		}
+	}
+}
+
 @(private)
 build_rows :: proc(t: ^Tree) {
 	clear(&t.rows)
+	if t.flat {
+		for i in t.order {
+			append(&t.rows, Row{i, 0})
+		}
+		locate(t)
+		return
+	}
 	add :: proc(t: ^Tree, i, depth: int) {
 		append(&t.rows, Row{i, depth})
 		if is_expanded(t, i) {
@@ -313,10 +397,8 @@ build_rows :: proc(t: ^Tree) {
 			}
 		}
 	}
-	for i in 0 ..< len(t.procs) {
-		if t.parent[i] < 0 {
-			add(t, i, 0)
-		}
+	for i in t.roots {
+		add(t, i, 0)
 	}
 	locate(t)
 }

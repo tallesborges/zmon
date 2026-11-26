@@ -16,11 +16,12 @@ mk :: proc(pid, ppid: i32, start: i64, nm: string, cpu_ns: i64 = UNKNOWN, mem: i
 }
 
 // root(1) -> shell(10) -> {build(20) -> {cc(30), ld(31)}, editor(21)}; daemon(5) under root.
+// Memory falls with the PID among siblings, so the default MEM order is also PID order.
 base :: proc() -> [dynamic]Proc {
 	s := make([dynamic]Proc, context.temp_allocator)
-	append(&s, mk(1, 0, 100, "root"), mk(5, 1, 110, "daemon"), mk(10, 1, 200, "shell", 0, 1 << 20))
-	append(&s, mk(20, 10, 300, "build", 0, 2 << 20), mk(21, 10, 310, "editor", 0, 3 << 20))
-	append(&s, mk(30, 20, 400, "cc", 0, 4 << 20), mk(31, 20, 410, "ld", 0, 5 << 20))
+	append(&s, mk(1, 0, 100, "root"), mk(5, 1, 110, "daemon", UNKNOWN, 9 << 20), mk(10, 1, 200, "shell", 0, 8 << 20))
+	append(&s, mk(20, 10, 300, "build", 0, 7 << 20), mk(21, 10, 310, "editor", 0, 6 << 20))
+	append(&s, mk(30, 20, 400, "cc", 0, 5 << 20), mk(31, 20, 410, "ld", 0, 4 << 20))
 	return s
 }
 
@@ -215,4 +216,120 @@ test_set_name :: proc(tt: ^testing.T) {
 	testing.expect_value(tt, name(&p), "tab?here")
 	set_name(&p, "0123456789012345678901234567890é") // é would cross byte 32
 	testing.expect_value(tt, name(&p), "0123456789012345678901234567890")
+}
+
+list_names :: proc(t: ^Tree) -> []string {
+	return visible(t)
+}
+
+@(test)
+test_flat_list_sort :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	s := base()
+	append(&s, mk(40, 21, 500, "big", 0, 20 << 20), mk(41, 21, 501, "tie", 0, 6 << 20)) // tie: same MEM as editor
+	update(&t, s[:], SEC, 0)
+	// MEM: highest first, ties by PID (editor 21 before tie 41), unknown (root) last.
+	expect_rows(tt, &t, {"big", "daemon", "shell", "build", "editor", "tie", "cc", "ld", "root"})
+	testing.expect_value(tt, sel_name(&t), "big") // starts on the first row
+	for r in t.rows {
+		testing.expect_value(tt, r.depth, 0)
+	}
+	testing.expect_value(tt, len(t.rows), len(t.procs)) // collapsed branches are listed too
+
+	s2 := base()
+	append(&s2, mk(40, 21, 500, "big", SEC / 10, 20 << 20), mk(41, 21, 501, "tie", 0, 6 << 20))
+	for &p in s2 {
+		switch p.key.pid {
+		case 30:
+			p.cpu_ns = SEC / 2 // cc 50%
+		case 31:
+			p.cpu_ns = SEC / 2 // ld 50%: ties with cc, PID order
+		case 10:
+			p.cpu_ns = SEC / 4 // shell 25%
+		}
+	}
+	update(&t, s2[:], 2 * SEC, 0)
+	testing.expect_value(tt, sel_name(&t), "big") // MEM order unchanged
+	set_sort(&t, .Cpu)
+	// CPU: cc, ld (tie), shell, big (10%), then the measured zeros by PID, then unknowns
+	// (root and daemon have no CPU reading) by PID.
+	expect_rows(tt, &t, {"cc", "ld", "shell", "big", "build", "editor", "tie", "root", "daemon"})
+	testing.expect_value(tt, sel_name(&t), "big") // the selection stays on its process
+	testing.expect_value(tt, t.sel_row, 3)
+	right(&t) // tree keys do nothing in the list
+	left(&t)
+	toggle(&t)
+	expect_rows(tt, &t, {"cc", "ld", "shell", "big", "build", "editor", "tie", "root", "daemon"})
+}
+
+@(test)
+test_flat_selection_follows_rank :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	update(&t, base()[:], SEC, 0)
+	select_pid(&t, 31) // ld, last known row
+	t.top = 4
+	testing.expect_value(tt, t.sel_row, 5)
+	s := base()
+	s[6].mem = 30 << 20 // ld grows to the top
+	update(&t, s[:], 2 * SEC, 0)
+	expect_rows(tt, &t, {"ld", "daemon", "shell", "build", "editor", "cc", "root"})
+	testing.expect_value(tt, sel_name(&t), "ld")
+	testing.expect_value(tt, t.sel_row, 0)
+
+	// ld exits: in the list, the selection takes the same row number, not ld's parent.
+	select_pid(&t, 20) // build, row 3
+	rest := make([dynamic]Proc, context.temp_allocator)
+	for p in s {
+		if p.key.pid != 20 && p.key.pid != 30 && p.key.pid != 31 {
+			append(&rest, p)
+		}
+	}
+	update(&t, rest[:], 3 * SEC, 0)
+	expect_rows(tt, &t, {"daemon", "shell", "editor", "root"})
+	testing.expect_value(tt, sel_name(&t), "root") // row 3
+}
+
+@(test)
+test_toggle_keeps_identity :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	update(&t, base()[:], SEC, 0)
+	select_pid(&t, 30) // cc, hidden in the tree under build
+	set_flat(&t, false)
+	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
+	testing.expect_value(tt, sel_name(&t), "cc")
+	testing.expect_value(tt, t.rows[t.sel_row].depth, 3)
+	move(&t, 2) // editor
+	set_flat(&t, true)
+	testing.expect_value(tt, sel_name(&t), "editor")
+	testing.expect_value(tt, len(t.rows), 7)
+	set_flat(&t, false)
+	testing.expect_value(tt, sel_name(&t), "editor")
+}
+
+@(test)
+test_tree_sorts_siblings_only :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	s := base()
+	s[6].mem = 50 << 20 // ld: the largest process, but it stays under build
+	update(&t, s[:], SEC, 0)
+	select_pid(&t, 30)
+	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "ld", "cc", "editor"})
+	testing.expect_value(tt, t.rows[4].depth, 3)
+	set_sort(&t, .Cpu) // all CPU unknown on the first sample: PID order
+	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
+	testing.expect_value(tt, sel_name(&t), "cc")
+	s2 := base()
+	s2[4].cpu_ns = SEC // editor busy: before build among shell's children
+	update(&t, s2[:], 2 * SEC, 0)
+	// shell (measured 0) now sorts before daemon (no CPU reading).
+	expect_rows(tt, &t, {"root", "shell", "editor", "build", "cc", "ld", "daemon"})
+	testing.expect_value(tt, sel_name(&t), "cc")
+	testing.expect_value(tt, t.sel_row, 4)
 }

@@ -144,11 +144,15 @@ def main():
     s = t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] > p1[1], timeout=5)
     rec("progress keeps updating without keys", s is not None, f"{p1} -> {parse(s)}")
     t.keys("s")  # ignored while running
-    t.keys("c")
+    rec("footer shows the scan keys", "s scan  x cancel" in t.cap())
+    t.keys("c")  # c is a sort key, not cancel
+    time.sleep(0.3)
+    rec("c does not cancel the scan", state_is("running")(t.cap()))
+    t.keys("x")
     s = t.wait_for(state_is("cancelled (partial)"), timeout=5)
     t.save("scan-cancelled", s)
     p = parse(s)
-    rec("c cancels: partial counts", p is not None and 0 < p[1] < want_files and p[2] < want_bytes, f"{p}")
+    rec("x cancels: partial counts", p is not None and 0 < p[1] < want_files and p[2] < want_bytes, f"{p}")
     time.sleep(0.5)
     p_later = parse(t.cap())
     rec("cancelled counts stay frozen", p_later == p, f"{p} -> {p_later}")
