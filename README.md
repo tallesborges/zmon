@@ -71,25 +71,39 @@ act as commands.
   readings, so the first value appears after 1 s.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
   compressor pages) x page size, from `host_statistics64(HOST_VM_INFO64)`. File cache
-  does not count. The readout is `MEM 71%  22.6 of 32 GiB  swap 1.0 GiB  peak 1.0 GiB
-  +0.1 GiB in window`; the chart plots the percent on a fixed 0-100% scale, like CPU.
+  does not count. The readout is `MEM 71%  22.6 of 32 GiB  +0.1 GiB in window`; the
+  chart plots the percent on a fixed 0-100% scale, like CPU.
 - Swap: system-wide swap in use from `sysctl vm.swapusage`, read in process with each
   RAM sample (no child command). `swap 0` means none in use, `swap -` that it could not
   be read. Swap is disk, so it is not part of the RAM percent and has no percent of its
   own. `peak` is the highest swap in the 60 s window.
-- Swap history: a one-row `swap` strip under the RAM bars, in the same columns as the
-  RAM samples of the same second. A full block is the window peak from the readout;
-  `·` is a measured zero, `?` a sample that could not be read. Shown when the MEM
-  chart has its axis labels (30 columns or more) and at least 4 rows.
-- 100% border: CPU and MEM have a dim `100% ───` line at the top of the plot, over the
-  whole plot width, also before the history fills it. The bars use the rows below the
-  line, so a value at 100% fills the top bar row and the line stays visible. Below 30
-  columns the line reads `100%───`. Shown when a chart has at least 3 rows.
+- Plots are braille dots. A cell is 2 dot columns by 4 dot rows, so a plot w cells
+  wide and h rows tall has 2*w dot columns over the 60 s window and h*4 levels. The
+  window always spans the full width (a sample covers 1 or more dot columns; in a plot
+  narrower than 30 cells a dot column is the max of its samples, so a spike stays
+  visible). The newest sample is at the right edge; before 60 s of history, the left
+  part is empty. Values fill from the bottom; a value above 0 shows at least one dot.
+  A cell with a sample that could not be read shows a dim `?`.
+- 100% rule: CPU and MEM have a dim `──── 100%` line above the plot, over the whole
+  width, also before the history fills it. The dots use the rows below it, so a value at
+  100% fills the top dot row and the rule stays visible. Shown when a chart has at least
+  3 rows. When the plot has an even number of rows (4 or more), a dim `┈┈┈` in the
+  empty cells of the row just above the middle marks 50%.
+- Swap lane: under the RAM dots, a label row `swap 1.0 GiB  peak 1.0 GiB ┈┈┈ 2G` and 1
+  row of swap dots (2 when the chart has 7 rows or more), in the same dot columns as
+  the RAM samples of the same second. The scale is 0 to the right label, in whole GiB:
+  the size of the swap files now (`vm.swapusage` total), or the window peak if higher,
+  at least 1 GiB. It is a scale for the dots, not a percent. No swap in use leaves the
+  lane empty, with `swap 0` in the label. Shown when the MEM chart is at least 30
+  columns wide and 5 rows tall; otherwise swap is in the MEM readout.
 - Narrow panes: the MEM readout parts come in this order, each one whole or not at
-  all: percent, GiB used of total, swap with its peak (else swap alone), change in the
-  window.
-- Colors: CPU bars and readout are green, yellow at 50% or more, red at 75% or more.
-  MEM is blue. Tree CPU cells use the same colors.
+  all: percent, GiB used of total, swap with its peak (else swap alone; only when there
+  is no swap lane), change in the window.
+- Colors: CPU dots and readout are green, yellow at 50% or more, red at 75% or more
+  (each cell by its higher value). RAM is blue, swap magenta. List CPU cells use the
+  same colors.
+- Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
+  prints `.`, `:`, or `#` by how many of its dots are set.
 
 ## Processes
 
@@ -151,6 +165,7 @@ Demo fixture (same values as the Bubble Tea playground):
 
 - 60 samples, `i = 0..59`. CPU % = `12 + (7*i) % 31`, plus 40 at `i = 40..44`; 0 at
   `i = 0` and 100 at `i = 42` (the chart endpoints). RAM MiB = `8192 + 24*i` of 16 GiB.
+  Swap files: 2 GiB.
   Swap MiB: 0 below `i = 20`, `48*(i-19)` up to the 1200 peak at `i = 44`, then down
   by 40 per sample to 600; not read at `i = 30`.
 - Processes, in order: worker 780 MiB +240, editor 620 +12, terminal 140 +0, helper 96 -16.
@@ -182,7 +197,6 @@ Demo fixture (same values as the Bubble Tea playground):
   the rest. Demo: they get the rows left after the full process table.
 - With room for one line each, the charts collapse to the readout line only
   (`CPU 22%  peak 81%`).
-- A plot narrower than 60 columns shows the max of each bucket, so a spike stays visible.
 - Below 40 columns the list and the tree drop UP. Below 60 it indents 1 column per level, not 2.
 - Below 34 columns the demo table uses short headers (`MiB`, `1h Δ`) and drops units.
 - Below 20x3 the screen shows `WxH: too small`.
@@ -218,16 +232,20 @@ and that the curses symbols bind to Homebrew `libncursesw` 6.6. On the live scre
 on row 0 (no title line), no demo data, no scan row, `s` starts no hidden scan thread,
 CPU in 0..100, MEM total equal to `hw.memsize`, MEM used within 1 GiB of an independent
 `vm_stat` reading, MEM % equal to used / total and within 3 points of `vm_stat`, the
-MEM chart's fixed 100%/0% scale and its bar height for that percent, swap equal to
-`sysctl vm.swapusage`, one new sample per second, the stacked layout, and the narrow
-MEM readout (swap kept at 40 columns, dropped whole at 30, percent only at 22), the
-100% border over both plots at full width with only a few samples, and the swap strip
-in the same columns as the RAM bars, its newest cell agreeing with the readout. Chart
-cells, on `--demo` at 79 columns (one column per sample): every CPU and MEM column
-height, 100% filling the top bar row under the border, 0% as an empty column, every
-swap strip cell (zero, missing, rising, peak, falling), the readout with peak and
-change, and resize to 60x22 (bucketed, strip and RAM bars both 55 columns), 26x40
-(`100%───`, no strip), 40x12 (no border or strip), and 100x30. Sort and view, with
+MEM chart's fixed 100% scale and its newest dot column height for that percent, braille
+and no block bars, swap in the lane label equal to `sysctl vm.swapusage` and not in the
+readout, the lane scale equal to the swap file size in whole GiB, the swap dots in the
+same columns as the RAM dots, the plot growing from the right, the stacked layout, and
+the narrow MEM readout (swap kept at 40 columns, dropped whole at 30, percent only at
+22), and the 100% rule over both plots at full width with only a few samples. Chart
+cells, on `--demo` at 79 columns (158 dot columns over 60 samples), against a reference
+renderer in the test: every CPU, RAM, and swap cell (including the 50% guide, a zero
+swap as empty, and the missing swap sample as `?`), 100% filling the top dot row right
+under the rule and only there, 0% as empty dot columns, the swap label (`600 MiB`, peak
+`1.2 GiB`, scale `2G` from the fixture's 2 GiB swap files), the readout without swap, the
+100% cells red and the low cells green in an ANSI capture, and resize to 60x22 (every
+RAM and swap cell), 26x40 (rule, no lane, every RAM cell), 40x12 (one dot row per
+chart, no rule, swap in the readout), and 100x30. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
 MEM column non-increasing with `-` last, the top row selected (checked by its reverse
 video), `c` giving `CPU ↓` with a non-increasing CPU column and no scan, `/PID enter`

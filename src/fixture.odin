@@ -16,6 +16,7 @@ DEMO_PROCS := [?]Proc {
 }
 
 DEMO_MEM_TOTAL_MIB :: 16384
+DEMO_SWAP_TOTAL_MIB :: 2048
 
 // Endpoints for the chart tests: 0% at i = 0, 100% at i = 42.
 demo_cpu :: proc(i: int) -> f64 {

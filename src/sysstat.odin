@@ -118,11 +118,12 @@ Swap_Usage :: struct {
 }
 #assert(size_of(Swap_Usage) == 32)
 
-// System-wide swap in use, in bytes. False when vm.swapusage cannot be read.
-sample_swap_used :: proc() -> (bytes: u64, ok: bool) {
+// System-wide swap in use and the size of the swap files, in bytes. False when
+// vm.swapusage cannot be read.
+sample_swap :: proc() -> (used, total: u64, ok: bool) {
 	u: Swap_Usage
 	if !unix.sysctlbyname("vm.swapusage", &u) {
-		return 0, false
+		return 0, 0, false
 	}
-	return u.used, true
+	return u.used, u.total, true
 }
