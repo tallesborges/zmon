@@ -29,6 +29,7 @@ MIN_ROWS :: 3
 SIDE_BY_SIDE_MIN :: 80
 CHART_MAX_H :: 8
 AXIS_MIN_W :: 30 // charts narrower than this drop the y-axis labels
+AXIS_LABEL_W :: 5 // "100%" plus a space
 NAME_MAX_W :: 32 // keeps the numbers near the names on wide panes
 SAMPLES :: 60
 SAMPLE_INTERVAL :: time.Second
@@ -41,6 +42,7 @@ Pair :: enum c.short {
 	Hot,
 	Mem,
 	Busy,
+	Swap,
 }
 
 cpu_pair :: proc(v: f64) -> Pair {
@@ -63,6 +65,7 @@ Glyphs :: struct {
 	open:   string, // expanded tree node
 	closed: string,
 	up:     string, // "in parent < grandparent" in the search detail line
+	hline:  string, // 100% border
 }
 
 UNICODE_GLYPHS :: Glyphs {
@@ -75,6 +78,7 @@ UNICODE_GLYPHS :: Glyphs {
 	open   = "▾",
 	closed = "▸",
 	up     = "‹",
+	hline  = "─",
 }
 
 ASCII_GLYPHS :: Glyphs {
@@ -87,6 +91,7 @@ ASCII_GLYPHS :: Glyphs {
 	open   = "-",
 	closed = "+",
 	up     = "<",
+	hline  = "-",
 }
 
 // Sample history, oldest first. The newest sample is always buf[SAMPLES-1]; the valid
@@ -111,10 +116,10 @@ App :: struct {
 	live:        bool, // false: --demo fixture
 	sampler:     Sampler,
 	next_sample: time.Tick,
-	mem_total:   f64, // MiB; live only
-	swap_used:   i64, // bytes; -1 = unavailable; live only
+	mem_total:   f64, // MiB
 	cpu:         History,
-	ram:         History, // MiB
+	ram:         History, // MiB; -1 = not read. Pushed together with swap, so they align.
+	swap:        History, // MiB in use; -1 = not read
 	procs:       []Proc, // demo only; empty when live
 	t0:          time.Tick,
 	col:         Collector, // live only, with snap and tree
@@ -255,31 +260,55 @@ put :: proc(app: ^App, y, x: int, s: string, max_w: int, attr: c.int = 0) {
 	}
 }
 
-// Bar chart, newest sample on the right. When the plot is narrower than the history,
-// each column shows the max of its bucket, so short spikes stay visible. A nil level
-// colors every column with pair; otherwise each column gets level(its value).
-draw_chart :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, top_label, bottom_label: string, pair: Pair, level: proc(v: f64) -> Pair = nil) {
-	label_w := 0
-	if w >= AXIS_MIN_W && h >= 2 {
-		label_w = max(len(top_label), len(bottom_label)) + 1
-		put(app, y, x, fit(top_label, label_w - 1, right = true), label_w - 1, nc.A_DIM)
+// Value of plot column col out of cols. When the plot is narrower than the history, each
+// column is the max of its bucket, so short spikes stay visible. Missing samples are
+// negative, so they only win when the whole bucket is missing.
+bucket :: proc(data: []f64, col, cols: int) -> f64 {
+	n := len(data)
+	if cols >= n {
+		return data[col]
+	}
+	v := -1.0
+	for s in data[col * n / cols:(col + 1) * n / cols] {
+		v = max(v, s)
+	}
+	return v
+}
+
+// Plot columns: the newest sample is at the right edge. Shared by every chart and the
+// swap strip, so a sample sits in the same column in each.
+plot_span :: proc(x, w, label_w, n: int) -> (start, cols: int) {
+	plot_w := w - label_w
+	cols = min(plot_w, n)
+	return x + label_w + plot_w - cols, cols
+}
+
+axis_w :: proc(w, h: int) -> int {
+	return w >= AXIS_MIN_W && h >= 2 ? AXIS_LABEL_W : 0
+}
+
+// Bar chart. With border and h >= 3, the first row is a labeled line at the ceiling, and
+// the bars use the rows below it, so a value at hi fills the top bar row and stays
+// visible. A nil level colors every column with pair; otherwise each column gets
+// level(its value). A missing sample shows a dim "?" on the bottom row.
+draw_chart :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, top_label, bottom_label: string, pair: Pair, level: proc(v: f64) -> Pair = nil, border := false) {
+	y, h := y, h
+	label_w := axis_w(w, h)
+	top := top_label
+	if border && h >= 3 {
+		draw_border(app, y, x, w, label_w, top_label)
+		y, h, top = y + 1, h - 1, ""
+	}
+	if label_w > 0 {
+		put(app, y, x, fit(top, label_w - 1, right = true), label_w - 1, nc.A_DIM)
 		put(app, y + h - 1, x, fit(bottom_label, label_w - 1, right = true), label_w - 1, nc.A_DIM)
 	}
-	plot_w := w - label_w
-	n := len(data)
-	cols := min(plot_w, n)
-	if cols <= 0 {
-		return
-	}
-	start := x + label_w + plot_w - cols
+	start, cols := plot_span(x, w, label_w, len(data))
 	for col in 0 ..< cols {
-		v := data[col]
-		if cols < n {
-			a, b := col * n / cols, (col + 1) * n / cols
-			v = data[a]
-			for s in data[a:b] {
-				v = max(v, s)
-			}
+		v := bucket(data, col, cols)
+		if v < 0 {
+			put(app, y + h - 1, start + col, "?", 1, nc.A_DIM)
+			continue
 		}
 		frac := clamp((v - lo) / (hi - lo), 0, 1)
 		eighths := int(math.round(frac * f64(h * 8)))
@@ -292,6 +321,44 @@ draw_chart :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, top_lab
 			if cell > 0 {
 				put(app, y + h - 1 - r, start + col, app.g.blocks[cell], 1, attr)
 			}
+		}
+	}
+}
+
+// The ceiling line spans the whole plot width, also before the history fills it.
+draw_border :: proc(app: ^App, y, x, w, label_w: int, label: string) {
+	lx := x + label_w
+	if label_w > 0 {
+		put(app, y, x, fit(label, label_w - 1, right = true), label_w - 1, nc.A_DIM)
+	} else {
+		put(app, y, x, label, w, nc.A_DIM)
+		lx = x + len(label)
+	}
+	if lx < x + w {
+		put(app, y, lx, strings.repeat(app.g.hline, x + w - lx, context.temp_allocator), x + w - lx, nc.A_DIM)
+	}
+}
+
+// One-row swap history, in the same columns as the RAM bars above it. A full block is the
+// highest swap in the window; "·" is a measured zero, "?" a sample that could not be read.
+draw_swap_strip :: proc(app: ^App, y, x, w, label_w: int, data: []f64) {
+	put(app, y, x, "swap", label_w - 1, attr_of(app, .Swap))
+	peak := 0.0
+	for v in data {
+		peak = max(peak, v)
+	}
+	start, cols := plot_span(x, w, label_w, len(data))
+	attr := attr_of(app, .Swap)
+	for col in 0 ..< cols {
+		v := bucket(data, col, cols)
+		switch {
+		case v < 0:
+			put(app, y, start + col, "?", 1, nc.A_DIM)
+		case v == 0:
+			put(app, y, start + col, app.g.dot, 1, nc.A_DIM)
+		case:
+			e := clamp(int(math.round(v / peak * 8)), 1, 8)
+			put(app, y, start + col, app.g.blocks[e], 1, attr)
 		}
 	}
 }
@@ -316,7 +383,7 @@ draw_chart_block :: proc(app: ^App, which: Chart, y, x, w, h: int) {
 		put(app, y, x, "CPU", w, nc.A_BOLD | attr_of(app, cpu_pair(now)))
 		put(app, y, x + 4, fmt.tprintf("%.0f%%  peak %.0f%%", now, peak), w - 4)
 		if h > 0 {
-			draw_chart(app, y + 1, x, w, h, data, 0, 100, "100%", "0%", .Ok, cpu_pair)
+			draw_chart(app, y + 1, x, w, h, data, 0, 100, "100%", "0%", .Ok, cpu_pair, border = true)
 		}
 	} else {
 		data := samples(&app.ram)
@@ -325,69 +392,95 @@ draw_chart_block :: proc(app: ^App, which: Chart, y, x, w, h: int) {
 			put(app, y, x + 4, "unavailable", w - 4, nc.A_DIM)
 			return
 		}
-		now := data[len(data) - 1]
-		put(app, y, x, "MEM", w, nc.A_BOLD | attr_of(app, .Mem))
-		// Parts in priority order. Each is added whole; the first that does not fit ends the line.
-		parts: [4]string
-		if app.live {
-			parts = {fmt.tprintf("%.0f%%", mem_pct(now, app.mem_total)), fmt.tprintf("  %.1f of %.0f GiB", now / 1024, app.mem_total / 1024), fmt.tprintf("  swap %s", fmt_swap(app.swap_used)), ""}
-		} else {
-			parts = {fmt.tprintf("%.1f GiB", now / 1024), "", "", ""}
-		}
-		parts[3] = fmt.tprintf("  %+.1f GiB in window", (now - data[0]) / 1024)
-		text := parts[0]
-		for part in parts[1:] {
-			if part == "" {
-				continue
-			}
-			if strings.rune_count(text) + strings.rune_count(part) > w - 4 {
-				break
-			}
-			text = strings.concatenate({text, part}, context.temp_allocator)
-		}
-		put(app, y, x + 4, text, w - 4)
+		swap := samples(&app.swap)
+		draw_mem_readout(app, y, x, w, data, swap)
 		if h <= 0 {
 			return
 		}
-		if app.live {
-			// Live: share of physical RAM on a fixed 0-100% scale, like CPU.
-			pct := make([]f64, len(data), context.temp_allocator)
-			for v, i in data {
-				pct[i] = mem_pct(v, app.mem_total)
-			}
-			draw_chart(app, y + 1, x, w, h, pct, 0, 100, "100%", "0%", .Mem)
-			return
+		// Share of physical RAM on a fixed 0-100% scale, like CPU. Swap is disk, not
+		// part of that share, so it gets its own row and scale under the RAM bars.
+		pct := make([]f64, len(data), context.temp_allocator)
+		for v, i in data {
+			pct[i] = mem_pct(v, app.mem_total)
 		}
-		// Demo: no total RAM, so the scale fits the window in whole GiB.
-		lo, hi := now, now
-		for v in data {
-			lo, hi = min(lo, v), max(hi, v)
+		label_w := axis_w(w, h)
+		if label_w > 0 && h >= 4 && len(swap) == len(data) {
+			draw_chart(app, y + 1, x, w, h - 1, pct, 0, 100, "100%", "0%", .Mem, border = true)
+			draw_swap_strip(app, y + h, x, w, label_w, swap)
+		} else {
+			draw_chart(app, y + 1, x, w, h, pct, 0, 100, "100%", "0%", .Mem, border = true)
 		}
-		lo = math.floor(lo / 1024) * 1024
-		hi = math.ceil(hi / 1024) * 1024
-		if hi <= lo {
-			hi = lo + 1024
-		}
-		draw_chart(app, y + 1, x, w, h, data, lo, hi, fmt.tprintf("%.0fG", hi / 1024), fmt.tprintf("%.0fG", lo / 1024), .Mem)
 	}
 }
 
-// Used share of physical RAM, 0..100.
+// MEM readout in priority order: RAM %, GiB used of total, swap (with its window peak,
+// else alone), RAM change in the window. Each part is drawn whole; the first that does
+// not fit ends the line.
+draw_mem_readout :: proc(app: ^App, y, x, w: int, ram, swap: []f64) {
+	put(app, y, x, "MEM", w, nc.A_BOLD | attr_of(app, .Mem))
+	now := ram[len(ram) - 1]
+	first := -1.0
+	for v in ram {
+		if v >= 0 {
+			first = v
+			break
+		}
+	}
+	swap_now, swap_peak := -1.0, -1.0
+	if len(swap) > 0 {
+		swap_now = swap[len(swap) - 1]
+		for v in swap {
+			swap_peak = max(swap_peak, v)
+		}
+	}
+	Part :: struct {
+		long, short: string,
+		attr:        c.int,
+	}
+	parts := [4]Part {
+		{now < 0 ? "-" : fmt.tprintf("%.0f%%", mem_pct(now, app.mem_total)), "", 0},
+		{now < 0 ? "" : fmt.tprintf("  %.1f of %.0f GiB", now / 1024, app.mem_total / 1024), "", 0},
+		{swap_peak >= 0 ? fmt.tprintf("  swap %s  peak %s", fmt_swap(swap_now), fmt_swap(swap_peak)) : "", fmt.tprintf("  swap %s", fmt_swap(swap_now)), attr_of(app, .Swap)},
+		{now >= 0 && first >= 0 ? fmt.tprintf("  %+.1f GiB in window", (now - first) / 1024) : "", "", 0},
+	}
+	room, used := w - 4, 0
+	for p, i in parts {
+		text := p.long != "" ? p.long : p.short
+		if text == "" {
+			continue
+		}
+		if i > 0 && used + strings.rune_count(text) > room {
+			text = p.short
+			if text == "" || used + strings.rune_count(text) > room {
+				break
+			}
+		}
+		put(app, y, x + 4 + used, text, room - used, p.attr)
+		used += strings.rune_count(text)
+	}
+}
+
+// Used share of physical RAM, 0..100; negative (not read) stays negative.
 mem_pct :: proc(used, total: f64) -> f64 {
+	if used < 0 {
+		return -1
+	}
 	return total > 0 ? clamp(100 * used / total, 0, 100) : 0
 }
 
-// Swap in use: "-" when unavailable, "0" when none is used.
-fmt_swap :: proc(b: i64) -> string {
+// Swap in use, in MiB: "-" when not read, "0" when none is used.
+fmt_swap :: proc(mib: f64) -> string {
 	switch {
-	case b < 0:
+	case mib < 0:
 		return "-"
-	case b == 0:
+	case mib == 0:
 		return "0"
-	case b < 1000 << 20:
-		return fmt.tprintf("%.0f MiB", f64(b) / (1 << 20))
+	case mib < 1:
+		return "<1 MiB"
+	case mib < 999.5:
+		return fmt.tprintf("%.0f MiB", mib)
 	}
-	return fmt.tprintf("%.1f GiB", f64(b) / (1 << 30))
+	return fmt.tprintf("%.1f GiB", mib / 1024)
 }
 
 draw_table :: proc(app: ^App, y, h, cols: int) {
@@ -637,19 +730,19 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 	return true
 }
 
-read_swap :: proc() -> i64 {
-	used, ok := sample_swap_used()
-	return ok ? i64(used) : -1
+// RAM and swap are always pushed together, -1 when not read, so their columns align.
+push_memory :: proc(app: ^App) {
+	ram, ram_ok := sample_mem_used(&app.sampler)
+	push(&app.ram, ram_ok ? f64(ram) / (1 << 20) : -1)
+	swap, swap_ok := sample_swap_used()
+	push(&app.swap, swap_ok ? f64(swap) / (1 << 20) : -1)
 }
 
 take_sample :: proc(app: ^App) {
 	if pct, ok := sample_cpu(&app.sampler); ok {
 		push(&app.cpu, pct)
 	}
-	if used, ok := sample_mem_used(&app.sampler); ok {
-		push(&app.ram, f64(used) / (1 << 20))
-	}
-	app.swap_used = read_swap()
+	push_memory(app)
 	sample_procs(app)
 }
 
@@ -772,10 +865,7 @@ main :: proc() {
 			os.exit(1)
 		}
 		app.mem_total = f64(app.sampler.mem_total) / (1 << 20)
-		app.swap_used = read_swap()
-		if used, ok := sample_mem_used(&app.sampler); ok {
-			push(&app.ram, f64(used) / (1 << 20)) // CPU needs two readings; memory is instant
-		}
+		push_memory(&app) // CPU needs two readings; memory is instant
 		app.t0 = time.tick_now()
 		collector_init(&app.col)
 		sample_procs(&app)
@@ -783,9 +873,11 @@ main :: proc() {
 		app.next_sample = time.tick_add(time.tick_now(), SAMPLE_INTERVAL)
 	} else {
 		app.procs = DEMO_PROCS[:]
+		app.mem_total = DEMO_MEM_TOTAL_MIB
 		for i in 0 ..< SAMPLES {
 			push(&app.cpu, demo_cpu(i))
 			push(&app.ram, demo_ram_mib(i))
+			push(&app.swap, demo_swap_mib(i))
 		}
 	}
 	app.g = setup_locale()
@@ -809,6 +901,7 @@ main :: proc() {
 		nc.init_pair(c.short(Pair.Hot), nc.COLOR_RED, -1)
 		nc.init_pair(c.short(Pair.Mem), nc.COLOR_BLUE, -1)
 		nc.init_pair(c.short(Pair.Busy), nc.COLOR_CYAN, -1)
+		nc.init_pair(c.short(Pair.Swap), nc.COLOR_MAGENTA, -1)
 		app.colors = true
 	}
 

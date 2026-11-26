@@ -15,7 +15,16 @@ DEMO_PROCS := [?]Proc {
 	{"helper", 96, -16},
 }
 
+DEMO_MEM_TOTAL_MIB :: 16384
+
+// Endpoints for the chart tests: 0% at i = 0, 100% at i = 42.
 demo_cpu :: proc(i: int) -> f64 {
+	switch i {
+	case 0:
+		return 0
+	case 42:
+		return 100
+	}
 	v := 12 + (7 * i) % 31
 	if i >= 40 && i <= 44 {
 		v += 40
@@ -25,4 +34,17 @@ demo_cpu :: proc(i: int) -> f64 {
 
 demo_ram_mib :: proc(i: int) -> f64 {
 	return f64(8192 + 24 * i)
+}
+
+// Swap: zero, then up to a 1200 MiB peak at i = 44, then down to 600. Not read at i = 30.
+demo_swap_mib :: proc(i: int) -> f64 {
+	switch {
+	case i < 20:
+		return 0
+	case i == 30:
+		return -1
+	case i <= 44:
+		return f64(48 * (i - 19))
+	}
+	return f64(1200 - 40 * (i - 44))
 }

@@ -57,7 +57,7 @@ act as commands.
 | Part | Live mode (default) | `--demo` |
 |------|---------------------|----------|
 | CPU chart and readout | live: whole-system busy share, 1 s samples, 60 s window | fixture |
-| MEM chart and readout | live: "Memory Used" as % of `hw.memsize`, GiB, swap | fixture (GiB only) |
+| MEM chart and readout | live: "Memory Used" as % of `hw.memsize`, GiB, swap history | fixture, % of a 16 GiB total |
 | Process tree | live, refreshed every 1 s | not shown (flat fixture table instead) |
 | Folder scan | hidden; `--scan` shows it | hidden; `--scan` shows it |
 
@@ -65,13 +65,23 @@ act as commands.
   readings, so the first value appears after 1 s.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
   compressor pages) x page size, from `host_statistics64(HOST_VM_INFO64)`. File cache
-  does not count. The readout is `MEM 71%  22.6 of 32 GiB  swap 1.0 GiB  +0.1 GiB in
-  window`; the chart plots the percent on a fixed 0-100% scale, like CPU.
-- Swap: system-wide swap in use from `sysctl vm.swapusage`, read once per sample in
-  process (no child command). `swap 0` means none in use, `swap -` that it could not be
-  read. It is not part of the RAM percent.
+  does not count. The readout is `MEM 71%  22.6 of 32 GiB  swap 1.0 GiB  peak 1.0 GiB
+  +0.1 GiB in window`; the chart plots the percent on a fixed 0-100% scale, like CPU.
+- Swap: system-wide swap in use from `sysctl vm.swapusage`, read in process with each
+  RAM sample (no child command). `swap 0` means none in use, `swap -` that it could not
+  be read. Swap is disk, so it is not part of the RAM percent and has no percent of its
+  own. `peak` is the highest swap in the 60 s window.
+- Swap history: a one-row `swap` strip under the RAM bars, in the same columns as the
+  RAM samples of the same second. A full block is the window peak from the readout;
+  `·` is a measured zero, `?` a sample that could not be read. Shown when the MEM
+  chart has its axis labels (30 columns or more) and at least 4 rows.
+- 100% border: CPU and MEM have a dim `100% ───` line at the top of the plot, over the
+  whole plot width, also before the history fills it. The bars use the rows below the
+  line, so a value at 100% fills the top bar row and the line stays visible. Below 30
+  columns the line reads `100%───`. Shown when a chart has at least 3 rows.
 - Narrow panes: the MEM readout parts come in this order, each one whole or not at
-  all: percent, GiB used of total, swap, change in the window.
+  all: percent, GiB used of total, swap with its peak (else swap alone), change in the
+  window.
 - Colors: CPU bars and readout are green, yellow at 50% or more, red at 75% or more.
   MEM is blue. Tree CPU cells use the same colors.
 
@@ -111,8 +121,10 @@ act as commands.
 
 Demo fixture (same values as the Bubble Tea playground):
 
-- 60 samples, `i = 0..59`. CPU % = `12 + (7*i) % 31`, plus 40 at `i = 40..44`.
-  RAM MiB = `8192 + 24*i`.
+- 60 samples, `i = 0..59`. CPU % = `12 + (7*i) % 31`, plus 40 at `i = 40..44`; 0 at
+  `i = 0` and 100 at `i = 42` (the chart endpoints). RAM MiB = `8192 + 24*i` of 16 GiB.
+  Swap MiB: 0 below `i = 20`, `48*(i-19)` up to the 1200 peak at `i = 44`, then down
+  by 40 per sample to 600; not read at `i = 30`.
 - Processes, in order: worker 780 MiB +240, editor 620 +12, terminal 140 +0, helper 96 -16.
 
 ## Folder scan
@@ -172,7 +184,14 @@ CPU in 0..100, MEM total equal to `hw.memsize`, MEM used within 1 GiB of an inde
 `vm_stat` reading, MEM % equal to used / total and within 3 points of `vm_stat`, the
 MEM chart's fixed 100%/0% scale and its bar height for that percent, swap equal to
 `sysctl vm.swapusage`, one new sample per second, the stacked layout, and the narrow
-MEM readout (swap kept at 40 columns, dropped whole at 30, percent only at 22). On the live tree, with a known pair (the test's shell and a
+MEM readout (swap kept at 40 columns, dropped whole at 30, percent only at 22), the
+100% border over both plots at full width with only a few samples, and the swap strip
+in the same columns as the RAM bars, its newest cell agreeing with the readout. Chart
+cells, on `--demo` at 79 columns (one column per sample): every CPU and MEM column
+height, 100% filling the top bar row under the border, 0% as an empty column, every
+swap strip cell (zero, missing, rising, peak, falling), the readout with peak and
+change, and resize to 60x22 (bucketed, strip and RAM bars both 55 columns), 26x40
+(`100%───`, no strip), 40x12 (no border or strip), and 100x30. On the live tree, with a known pair (the test's shell and a
 `/bin/sleep` child it starts): zmon starts selected with the right PPID, `h`/`l`/`j`
 reach the parent and the child, the idle child shows `0.0` CPU and a known size, the
 child's uptime, selection kept over two refreshes, the selection moving to the parent
