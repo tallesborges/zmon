@@ -45,8 +45,10 @@ act as commands.
 | Key | Action |
 |-----|--------|
 | text | name (case-insensitive) or PID |
-| `up`/`down`, `ctrl-p`/`ctrl-n`, `pgup`/`pgdn` | choose a match |
-| `enter` | select it in the tree and expand its ancestors; with no match, nothing |
+| `up`/`down`, `ctrl-p`/`ctrl-n`, `pgup`/`pgdn` | choose a row |
+| `right` | expand a group; on an expanded group, go to its first process |
+| `left` | collapse a group; on a process in a group, go to the group |
+| `enter` | on a process: select it in the tree and expand its ancestors; on a group: expand or collapse; with no match, nothing |
 | `esc` | back to the tree, unchanged |
 | `backspace`, `ctrl-u` | delete a character, clear |
 
@@ -111,12 +113,25 @@ act as commands.
   time matches. Zombies are left out. Model: `ptree/` (no OS calls); collector:
   `src/procs.odin`.
 - Search covers every process in the current snapshot, collapsed branches included.
-  Order: exact PID, name prefix, name substring, PID prefix; PID order inside each.
-  Each match row shows the PID (and CPU, MEM, UP when wide enough); the detail line
-  shows the highlighted match's ancestors, nearest first (`in login ‹ zmux ‹ launchd`),
-  so duplicate names can be told apart. The list refreshes every second: the highlight
-  follows its process, and when that process exits it moves to the match now at the
-  same position. Searching never changes the tree until `enter`.
+  Matches are grouped by exact name (`zdx` and `zdx-go` are two groups). A name with
+  one match is a plain process row; a name with more is a group row, `▸ zsh ×6`, with
+  the summed CPU and MEM of its processes. It starts collapsed; its processes are in
+  PID order. Groups only gather search results; they do not change the tree.
+- Order: exact PID, name prefix, name substring, PID prefix; then lowest PID. Typing a
+  PID gives that process first. If other processes of the same name also match (by
+  digits in the name), its group opens on that PID, so `/PID enter` always reveals it.
+- Group totals: `-` when no process in the group has a reading (other users'
+  processes), `≥` before the sum when only some do (a new process has no CPU until its
+  second reading). The detail line says how many were read, for example
+  `3 zsh · CPU ≥1.2 · MEM 15M · read CPU 2/3 MEM 3/3`, or `no access`.
+- A process row shows the PID, CPU, MEM, and UP (as wide as the pane allows); its
+  detail line shows the ancestors, nearest first (`in login ‹ zmux ‹ launchd`), so
+  duplicates can be told apart.
+- The list refreshes every second. The highlight follows its process. If that process
+  exits (or its PID is reused), the highlight moves to its group's row, and when the
+  name has no matches left, to the row now at the same position. A group keeps its
+  expanded state while its name has matches. Searching never changes the tree until
+  `enter` on a process.
 - Cost: about 0.6% of one core and 3.5 MB RSS on a Mac with about 840 processes.
 
 Demo fixture (same values as the Bubble Tea playground):
@@ -171,10 +186,13 @@ taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under 
 are inserted above it, exit of the selection and of its parent, PID reuse (of any
 process and of the selected one), reparenting, navigation, state bounded over 1,000
 refreshes with churning PIDs, broken parent links (cycles, self-parent, missing
-parent), and name cleanup. Search: a match under a collapsed branch and `accept`
-revealing it, case, duplicate names and rank order, PID versus digits in a name, no
-match and empty query, accept with no match, refresh when a match appears, exits, has
-its PID reused, or all matches exit, and query limits.
+parent), and name cleanup. Search: a match under a collapsed branch and `enter`
+revealing it, case, grouping by exact name, group totals (partial and all unknown, a
+measured 0 counted as known), group navigation (`right`, `left`, `enter` on a group and
+on a member), rank order, PID versus digits in a name, an exact PID opening its group
+on that PID, no match and empty query, refresh when a member appears, exits, has its
+PID reused, the group shrinking to one process and growing back, the name disappearing,
+and all matches exiting, and query limits.
 
 `pty_zmon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
@@ -197,12 +215,17 @@ reach the parent and the child, the idle child shows `0.0` CPU and a known size,
 child's uptime, selection kept over two refreshes, the selection moving to the parent
 when the child is killed, collapse and expand, `-` and `metrics: no access` on
 `kernel_task`, and the 34-column layout. Search, with test processes built from a tiny C
-program (`zqx-parent` with a `zqx-leaf` child, and two `zqx-dup`): the leaf hidden
-under its collapsed parent, found by `ZQX-LEAF` (the `Q` does not quit), `enter`
-selecting it and expanding the parent, both duplicates in PID order, the highlight kept
-over two refreshes and moving to the other duplicate when it is killed, `esc` leaving
-the selection unchanged, no matches (`q`/`s`/`c` typed as text, `enter` keeping the
-prompt), exact PID first, the last match exiting, and the 30x12 layout.
+program (`zqx-parent` with a `zqx-leaf` child, two `zqx-dup`, and one `zqx-dup-go`):
+the leaf hidden under its collapsed parent, found by `ZQX-LEAF` (the `Q` does not
+quit), `enter` selecting it and expanding the parent, `zqx-dup ×2` grouped apart from
+`zqx-dup-go`, its totals and detail line, a third `zqx-dup` started mid-search showing
+`≥` CPU and `read CPU 2/3 MEM 3/3` until its second reading, `right`/`down` over the
+members in PID order, the highlight kept over two refreshes and moving to the group
+when its member is killed, `left` and `enter` on the group, `esc` leaving the selection
+unchanged, a group of another user's processes showing `-` and `no access` (skipped
+when the machine has none), no matches (`q`/`s`/`c` typed as text, `enter` keeping the
+prompt), exact PID first and a duplicate's PID as one row, every match exiting, and the
+30x12 layout with the group count kept.
 
 `pty_scan.py` builds a fixture (1,200+ dirs, a hard link, symlinks to a file and to an
 outside dir, a fifo, an unreadable dir) and compares the totals with an independent

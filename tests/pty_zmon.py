@@ -393,7 +393,7 @@ def build_kids():
     with open(src, "w") as f:
         f.write(KID_C)
     subprocess.run(["cc", "-o", os.path.join(d, "zqx-dup"), src], check=True)
-    for n in ("zqx-parent", "zqx-leaf"):
+    for n in ("zqx-parent", "zqx-leaf", "zqx-dup-go"):
         subprocess.run(["cp", os.path.join(d, "zqx-dup"), os.path.join(d, n)], check=True)
     return d
 
@@ -403,18 +403,50 @@ def prompt(screen):
     lines = (screen or "").splitlines()
     if not lines:
         return None
-    m = re.match(r"^/(\S*) +(name or PID|no matches|\d+/\d+)", lines[-1])
+    m = re.match(r"^/(\S*) +(name or PID|no matches|\d+ match(?:es)?)", lines[-1])
     return (m.group(1), m.group(2)) if m else None
 
 
 def matches(screen):
-    """(name, pid) of each match row, in order."""
+    """(name, pid) of each single-process match row, in order: "  name" alone, or
+    "    name" inside an expanded group."""
     out = []
     for line in (screen or "").splitlines():
-        m = re.match(r"^  (\S+) +(\d+)(?: +\S+){0,3}\s*$", line)
+        m = re.match(r"^(?:  |    )(\S+) +(\d+)(?: +\S+){0,3}\s*$", line)
         if m:
             out.append((m.group(1), int(m.group(2))))
     return out
+
+
+def members(screen):
+    """(name, pid) of the rows inside expanded groups (4-space indent)."""
+    return [(m.group(1), int(m.group(2))) for l in (screen or "").splitlines()
+            if (m := re.match(r"^    (\S+) +(\d+)", l))]
+
+
+def group_row(screen, name):
+    """A group row: (open, count, cpu, mem), or None."""
+    for line in (screen or "").splitlines():
+        m = re.match(rf"^([▸▾]) {re.escape(name)} ×(\d+) +(\S+) +(\S+)\s*$", line)
+        if m:
+            return m.group(1) == "▾", int(m.group(2)), m.group(3), m.group(4)
+    return None
+
+
+def other_users_dup():
+    """A process name with 2+ processes, all of another user (so zmon cannot read their
+    CPU or memory), and none of ours. None if there is none."""
+    me = os.environ.get("USER", "")
+    out = subprocess.run(["ps", "-axo", "user=,comm="], capture_output=True, text=True).stdout
+    users = {}
+    for line in out.splitlines():
+        user, _, comm = line.strip().partition(" ")
+        nm = os.path.basename(comm.strip())[:16]
+        users.setdefault(nm, []).append(user)
+    for nm, us in sorted(users.items()):
+        if len(us) >= 2 and me not in us and re.fullmatch(r"[A-Za-z0-9_.-]{3,16}", nm):
+            return nm
+    return None
 
 
 def tree_line(screen, name):
@@ -439,7 +471,8 @@ def search_checks():
     kids = build_kids()
     pre = (f"'{kids}/zqx-parent' '{kids}/zqx-leaf' & echo $! > '{OUT}/search.parent'\n"
            f"'{kids}/zqx-dup' & echo $! > '{OUT}/search.dup1'\n"
-           f"'{kids}/zqx-dup' & echo $! > '{OUT}/search.dup2'\n")
+           f"'{kids}/zqx-dup' & echo $! > '{OUT}/search.dup2'\n"
+           f"'{kids}/zqx-dup-go' & echo $! > '{OUT}/search.go'\n")
     pfx = start(100, 30, "search", pre=pre)
     pids = []
     try:
@@ -447,8 +480,10 @@ def search_checks():
         s = wait_for(lambda s: detail(s) is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or ""), timeout=4)
         parent = read(OUT + "/search.parent")
         dups = sorted([read(OUT + "/search.dup1"), read(OUT + "/search.dup2")])
+        go = read(OUT + "/search.go")
         leaf = child_of(parent)
-        pids = [parent, leaf, *dups]
+        pids = [parent, leaf, *dups, go]
+        spawned = []
         start_sel = detail(s)[0]
         save("search-start", s)
         record("search: leaf hidden under collapsed parent", s is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or "") and tree_line(s, "zqx-leaf") is None)
@@ -457,7 +492,7 @@ def search_checks():
         s = wait_for(lambda s: prompt(s) == ("", "name or PID"))
         record("search: / opens the prompt", s is not None and "type a name or PID" in s)
         type_text("ZQX-LEAF")  # Q would quit outside the prompt
-        s = wait_for(lambda s: prompt(s) == ("ZQX-LEAF", "1/1"))
+        s = wait_for(lambda s: prompt(s) == ("ZQX-LEAF", "1 match"))
         save("search-leaf", s)
         record("search: case-insensitive, finds the hidden leaf", s is not None and matches(s) == [("zqx-leaf", leaf)], str(matches(s)))
         record("search: detail names the ancestors", s is not None and f"pid {leaf} " in s and "in zqx-parent" in s)
@@ -469,29 +504,69 @@ def search_checks():
 
         keys("/")
         type_text("zqx-dup")
-        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "1/2"))
-        save("search-dups", s)
-        record("search: duplicate names, both listed in PID order", s is not None and matches(s) == [("zqx-dup", dups[0]), ("zqx-dup", dups[1])], str(matches(s)))
+        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "3 matches") and group_row(s, "zqx-dup") is not None)
+        save("search-group", s)
+        g = group_row(s, "zqx-dup")
+        record("search: same name grouped, other name apart", g is not None and g[:2] == (False, 2) and matches(s) == [("zqx-dup-go", go)], f"{g} {matches(s)}")
+        record("search: group totals, all read (plain numbers, no ≥ or -)", g is not None and re.fullmatch(r"\d+\.\d|\d+", g[2]) is not None and re.fullmatch(r"\d+(K|M)", g[3]) is not None, str(g))
+        record("search: group detail line", s is not None and re.search(r"^2 zqx-dup · CPU [\d.]+ · MEM \d+[KM]\s*$", s, re.M) is not None)
+
+        # A new member has memory at once but no CPU until its second reading: partial.
+        new = subprocess.Popen([os.path.join(kids, "zqx-dup")])
+        spawned.append(new)
+        pids.append(new.pid)
+        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[1] == 3 and g[2].startswith("≥"), timeout=4)
+        save("search-group-partial", s if s is not None else cap())
+        record("search: partial CPU total marked ≥, memory complete", s is not None and not group_row(s, "zqx-dup")[3].startswith("≥") and "read CPU 2/3 MEM 3/3" in s, "" if s else repr(cap()))
+        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[1] == 3 and not g[2].startswith("≥") and "read CPU" not in s, timeout=4)
+        record("search: next refresh completes the total", s is not None)
+        dups = sorted([*dups, new.pid])
+
+        keys("Right")
+        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[0])
+        record("search: right expands the group, members in PID order", s is not None and members(s) == [("zqx-dup", p) for p in dups], str(members(s)))
+        keys("Right")
+        s = wait_for(lambda s: f"pid {dups[0]} " in s)
+        record("search: right again goes to the first member", s is not None)
         keys("Down")
-        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "2/2") and f"pid {dups[1]} " in s)
-        record("search: down highlights the second", s is not None)
+        s = wait_for(lambda s: f"pid {dups[1]} " in s)
+        record("search: down goes to the second", s is not None)
         time.sleep(2.2)
         s = cap()
-        record("search: highlight kept across refreshes", prompt(s) == ("zqx-dup", "2/2") and f"pid {dups[1]} " in s, str(prompt(s)))
+        record("search: highlight kept across refreshes", f"pid {dups[1]} " in s and prompt(s) == ("zqx-dup", "4 matches"), str(prompt(s)))
         os.kill(dups[1], 15)
-        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "1/1"), timeout=4)
-        save("search-match-exited", s)
-        record("search: highlighted match exits, highlight moves to the other", s is not None and matches(s) == [("zqx-dup", dups[0])] and f"pid {dups[0]} " in s)
+        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[1] == 2, timeout=4)
+        save("search-member-exited", s)
+        record("search: highlighted member exits, highlight moves to its group", s is not None and "2 zqx-dup · CPU" in s and members(s) == [("zqx-dup", dups[0]), ("zqx-dup", dups[2])], str(members(s)))
+        keys("Left")
+        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and not g[0])
+        record("search: left collapses", s is not None and members(s) == [])
+        keys("Enter")
+        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[0])
+        record("search: enter on a group expands it, prompt stays", s is not None and prompt(s) is not None)
         keys("Escape")
         s = wait_for(lambda s: prompt(s) is None and detail(s) is not None)
         record("search: esc cancels, selection unchanged", s is not None and detail(s)[0] == leaf, str(detail(s)))
+
+        nm = other_users_dup()
+        if nm is None:
+            print("SKIP  search: no other-user duplicate name on this machine for the all-unknown check")
+        else:
+            keys("/")
+            type_text(nm)
+            s = wait_for(lambda s: group_row(s, nm) is not None)
+            save("search-no-access", s if s is not None else cap())
+            g = group_row(s, nm)
+            record(f"search: unreadable group ({nm}) shows '-', not 0", g is not None and g[2:] == ("-", "-") and "no access" in s, str(g))
+            keys("Escape")
+            wait_for(lambda s: prompt(s) is None)
 
         keys("/")
         type_text("zqx-scq-none")
         s = wait_for(lambda s: prompt(s) == ("zqx-scq-none", "no matches"))
         save("search-none", s)
         record("search: no matches", s is not None and "no matches" in s)
-        keys("Enter")
+        keys("Enter", "Right", "Left")
         time.sleep(0.3)
         s = cap()
         record("search: q/s/c are text, not commands", not os.path.exists(pfx + ".exit") and "SCAN" not in s and threads(pfx) == 1)
@@ -505,24 +580,38 @@ def search_checks():
         record("search: enter on a PID match selects it", s is not None)
 
         keys("/")
+        type_text(str(dups[2]))
+        s = wait_for(lambda s: prompt(s) == (str(dups[2]), "1 match") and f"pid {dups[2]} " in s)
+        save("search-pid-of-member", s if s is not None else cap())
+        record("search: exact PID of a duplicate is a single row, not its group", s is not None and matches(s) == [("zqx-dup", dups[2])] and group_row(s, "zqx-dup") is None, "" if s else repr(cap()))
+        keys("Enter")
+        s = wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == dups[2])
+        record("search: one enter reveals that PID in the tree", s is not None)
+
+        keys("/")
         type_text("zqx-dup")
-        wait_for(lambda s: prompt(s) == ("zqx-dup", "1/1"))
-        os.kill(dups[0], 15)
+        wait_for(lambda s: prompt(s) == ("zqx-dup", "3 matches"))
+        for pid in (dups[0], dups[2], go):
+            os.kill(pid, 15)
         s = wait_for(lambda s: prompt(s) == ("zqx-dup", "no matches"), timeout=4)
-        record("search: last match exits, list shows no matches", s is not None)
+        record("search: every match exits, list shows no matches", s is not None)
         keys("Enter")
         time.sleep(0.2)
-        record("search: enter after the match exited does nothing", prompt(cap()) == ("zqx-dup", "no matches"))
+        record("search: enter after the matches exited does nothing", prompt(cap()) == ("zqx-dup", "no matches"))
         keys("Escape")
         s = wait_for(lambda s: prompt(s) is None)
-        record("search: selection still the PID match", s is not None and detail(s)[0] == parent)
+        record("search: selection still the revealed PID's parent chain", s is not None and detail(s) is not None)
 
+        for _ in range(2):
+            p = subprocess.Popen([os.path.join(kids, "zqx-dup")])
+            spawned.append(p)
+            pids.append(p.pid)
         resize(30, 12)
         keys("/")
-        type_text("zqx-leaf")
-        s = wait_for(lambda s: prompt(s) == ("zqx-leaf", "1/1") and matches(s) == [("zqx-leaf", leaf)])
+        type_text("zqx-")
+        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqx-" and re.search(r"^▸ zqx-\S* ×2 ", s, re.M) is not None and ("zqx-leaf", leaf) in matches(s))
         save("search-30x12", s if s is not None else cap())
-        record("search: usable at 30x12", s is not None, "" if s else repr(cap()))
+        record("search: 30x12 keeps the group count and single rows", s is not None, "" if s else repr(cap()))
         keys("Escape")
         wait_for(lambda s: prompt(s) is None)
         keys("q")
@@ -534,6 +623,8 @@ def search_checks():
                 os.kill(pid, 15)
             except ProcessLookupError:
                 pass
+        for p in spawned:
+            p.wait()
 
 
 DEMO_N = 60

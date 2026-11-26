@@ -146,20 +146,22 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	put(app, dy, 0, text, cols, nc.A_BOLD)
 }
 
-// Search prompt on the footer row: "/query_  2/5  enter show  esc cancel".
+// Search prompt on the footer row: "/query_  12 matches  enter show  esc cancel".
 draw_prompt :: proc(app: ^App, y, cols: int) {
 	s := &app.search
 	q := ptree.query(s)
+	n := len(s.matches)
 	status: string
 	switch {
 	case q == "":
 		status = "name or PID"
-	case len(s.matches) == 0:
+	case n == 0:
 		status = "no matches"
 	case:
-		status = fmt.tprintf("%d/%d", s.row + 1, len(s.matches))
+		status = fmt.tprintf("%d %s", n, n == 1 ? "match" : "matches")
 	}
-	hint := "  enter show  esc cancel"
+	grouped := len(s.groups) < n
+	hint := grouped ? fmt.tprintf("  enter show  %s group  esc cancel", app.g.fold) : "  enter show  esc cancel"
 	// Keep the end of the query visible: it is what was just typed.
 	qw := max(1, cols - 2 - 2 - len(status))
 	runes := strings.rune_count(q)
@@ -178,20 +180,36 @@ draw_prompt :: proc(app: ^App, y, cols: int) {
 	x := 1 + strings.rune_count(q)
 	put(app, y, x, " ", cols - x, nc.A_REVERSE) // cursor
 	x += 3
-	put(app, y, x, status, cols - x, len(s.matches) == 0 && q != "" ? attr_of(app, .Warn) : nc.A_BOLD)
+	put(app, y, x, status, cols - x, n == 0 && q != "" ? attr_of(app, .Warn) : nc.A_BOLD)
 	x += len(status)
-	if x + len(hint) <= cols {
+	if x + strings.rune_count(hint) > cols {
+		hint = "  enter show  esc cancel"
+	}
+	if x + strings.rune_count(hint) <= cols {
 		put(app, y, x, hint, cols - x, nc.A_DIM)
 	}
 }
 
-// Match list shown in place of the tree while searching.
+// A group total: "-" when no member has a reading, a leading ">=" mark when only some
+// do (the sum is then a lower bound), else the plain sum.
+fmt_total :: proc(app: ^App, known, count: int, sum: string) -> string {
+	switch {
+	case known == 0:
+		return "-"
+	case known < count:
+		return strings.concatenate({app.g.atleast, sum}, context.temp_allocator)
+	}
+	return sum
+}
+
+// Match list shown in place of the tree while searching. Hits are grouped by exact name:
+// "▸ zsh ×7" is a group row with summed CPU and MEM; a name with one hit is a plain row.
 draw_matches :: proc(app: ^App, y, h, cols: int) {
 	t, s := &app.tree, &app.search
 	if h <= 0 {
 		return
 	}
-	if len(s.matches) == 0 {
+	if len(s.entries) == 0 {
 		msg := ptree.query(s) == "" ? "type a name or PID; esc to go back" : "no matches"
 		put(app, y, 0, msg, cols, nc.A_DIM)
 		return
@@ -203,9 +221,9 @@ draw_matches :: proc(app: ^App, y, h, cols: int) {
 	pid_w, cpu_w, mem_w, up_w := 7, 0, 0, 0
 	switch {
 	case cols >= TREE_WIDE_MIN:
-		cpu_w, mem_w, up_w = 6, 7, 6
+		cpu_w, mem_w, up_w = 7, 8, 6
 	case cols >= 30:
-		cpu_w, mem_w = 5, 6
+		cpu_w, mem_w = 6, 7
 	}
 	name_w := cols - pid_w - cpu_w - mem_w - up_w
 	row_y := y
@@ -215,31 +233,74 @@ draw_matches :: proc(app: ^App, y, h, cols: int) {
 		row_y += 1
 	}
 	ptree.search_scroll(s, visible)
-	for i in 0 ..< min(visible, len(s.matches) - s.top) {
+	for i in 0 ..< min(visible, len(s.entries) - s.top) {
 		r := s.top + i
-		idx := s.matches[r].idx
-		p := &t.procs[idx]
+		e := s.entries[r]
+		g := &s.groups[e.group]
+		label, pid, cpu, mem, up: string
+		if e.member < 0 {
+			// The count stays visible: the name is cut first.
+			marker := g.name in s.expanded ? app.g.open : app.g.closed
+			count := fmt.tprintf(" %s%d", app.g.times, g.count)
+			gname := ptree.name_str(&g.name)
+			nm := fit(gname, min(strings.rune_count(gname), max(0, name_w - 2 - strings.rune_count(count))))
+			label = strings.concatenate({marker, " ", nm, count}, context.temp_allocator)
+			cpu = fmt_total(app, g.cpu_known, g.count, fmt_cpu(g.cpu))
+			mem = fmt_total(app, g.mem_known, g.count, fmt_mem(g.mem))
+		} else {
+			idx := s.matches[e.member].idx
+			p := &t.procs[idx]
+			indent := g.count > 1 ? "    " : "  "
+			label = strings.concatenate({indent, ptree.name(p)}, context.temp_allocator)
+			pid = fmt.tprintf("%d", p.key.pid)
+			cpu, mem = fmt_cpu(t.cpu_pct[idx]), fmt_mem(p.mem)
+			up = fmt_age(t.now_us - p.key.start_us)
+		}
 		line := strings.concatenate({
-			fit(strings.concatenate({"  ", ptree.name(p)}, context.temp_allocator), name_w),
-			fit(fmt.tprintf("%d", p.key.pid), pid_w, true),
-			fit(cpu_w > 0 ? fmt_cpu(t.cpu_pct[idx]) : "", cpu_w, true),
-			fit(mem_w > 0 ? fmt_mem(p.mem) : "", mem_w, true),
-			fit(up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : "", up_w, true),
+			fit(label, name_w),
+			fit(pid, pid_w, true),
+			fit(cpu_w > 0 ? cpu : "", cpu_w, true),
+			fit(mem_w > 0 ? mem : "", mem_w, true),
+			fit(up_w > 0 ? up : "", up_w, true),
 		}, context.temp_allocator)
 		put(app, row_y + i, 0, line, cols, r == s.row ? nc.A_REVERSE | nc.A_BOLD : 0)
 	}
-	if !has_detail {
-		return
+	if has_detail {
+		draw_match_detail(app, y + h - 1, cols)
 	}
-	// Ancestors, nearest first, so a narrow pane cuts the farthest ones.
-	i, ok := ptree.search_current(t, s)
+}
+
+// Detail line for the highlighted row. A process: PID, uptime, and its ancestors,
+// nearest first, so a narrow pane cuts the farthest ones. A group: count and totals,
+// and how many members could be read when not all.
+draw_match_detail :: proc(app: ^App, y, cols: int) {
+	t, s := &app.tree, &app.search
+	e, ok := ptree.search_entry(s)
 	if !ok {
 		return
 	}
-	p := &t.procs[i]
+	d := app.g.dot
 	b := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&b, "pid %d %s up %s", p.key.pid, app.g.dot, fmt_age(t.now_us - p.key.start_us, long = true))
-	sep := fmt.tprintf(" %s ", app.g.dot)
+	if e.member < 0 {
+		g := &s.groups[e.group]
+		cpu := fmt_total(app, g.cpu_known, g.count, fmt_cpu(g.cpu))
+		mem := fmt_total(app, g.mem_known, g.count, fmt_mem(g.mem))
+		fmt.sbprintf(&b, "%d %s %s CPU %s %s MEM %s", g.count, ptree.name_str(&g.name), d, cpu, d, mem)
+		switch {
+		case g.cpu_known == 0 && g.mem_known == 0:
+			fmt.sbprintf(&b, " %s no access", d)
+		case g.cpu_known == g.mem_known && g.cpu_known < g.count:
+			fmt.sbprintf(&b, " %s %d of %d read", d, g.cpu_known, g.count)
+		case g.cpu_known < g.count || g.mem_known < g.count:
+			fmt.sbprintf(&b, " %s read CPU %d/%d MEM %d/%d", d, g.cpu_known, g.count, g.mem_known, g.count)
+		}
+		put(app, y, 0, strings.to_string(b), cols, nc.A_BOLD)
+		return
+	}
+	i := s.matches[e.member].idx
+	p := &t.procs[i]
+	fmt.sbprintf(&b, "pid %d %s up %s", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true))
+	sep := fmt.tprintf(" %s ", d)
 	for a, n := t.parent[i], 0; a >= 0 && n < 3; a, n = t.parent[a], n + 1 {
 		strings.write_string(&b, sep)
 		if n == 0 {
@@ -248,7 +309,7 @@ draw_matches :: proc(app: ^App, y, h, cols: int) {
 		strings.write_string(&b, ptree.name(&t.procs[a]))
 		sep = fmt.tprintf(" %s ", app.g.up)
 	}
-	put(app, y + h - 1, 0, strings.to_string(b), cols, nc.A_BOLD)
+	put(app, y, 0, strings.to_string(b), cols, nc.A_BOLD)
 }
 
 // Keys while the search prompt is open. Printable keys are query text, never commands.
@@ -258,9 +319,13 @@ handle_search_key :: proc(app: ^App, ch: c.int) {
 	case 27: // esc: back to the tree, unchanged
 		app.searching = false
 	case nc.KEY_ENTER, '\n', '\r':
-		if ptree.search_accept(t, s) {
+		if ptree.search_enter(t, s) {
 			app.searching = false
 		}
+	case nc.KEY_RIGHT:
+		ptree.search_right(t, s)
+	case nc.KEY_LEFT:
+		ptree.search_left(t, s)
 	case nc.KEY_BACKSPACE, 127, 8:
 		ptree.search_backspace(t, s)
 	case 21: // ctrl-u

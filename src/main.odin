@@ -66,6 +66,8 @@ Glyphs :: struct {
 	closed: string,
 	up:     string, // "in parent < grandparent" in the search detail line
 	hline:  string, // 100% border
+	times:   string, // group count, "zsh ×7"
+	atleast: string, // partial group total
 }
 
 UNICODE_GLYPHS :: Glyphs {
@@ -79,6 +81,8 @@ UNICODE_GLYPHS :: Glyphs {
 	closed = "▸",
 	up     = "‹",
 	hline  = "─",
+	times   = "×",
+	atleast = "≥",
 }
 
 ASCII_GLYPHS :: Glyphs {
@@ -92,6 +96,8 @@ ASCII_GLYPHS :: Glyphs {
 	closed = "+",
 	up     = "<",
 	hline  = "-",
+	times   = "x",
+	atleast = ">",
 }
 
 // Sample history, oldest first. The newest sample is always buf[SAMPLES-1]; the valid
