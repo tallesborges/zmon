@@ -114,6 +114,24 @@ act as commands.
   tree, its ancestors expand so it is visible. Everything else in the tree starts
   collapsed. `▸` marks a collapsed process with children, `▾` an expanded one.
 - In the tree, the sort orders siblings only: a child always stays under its parent.
+- Tree memory: in the tree, the MEM column is `TREE MEM` (`TREE` below 40 columns):
+  the process plus all its live descendants by parentage, collapsed ones included,
+  each process counted once. It is labeled like a group total: the footprint sum, `≥`
+  before it when some members have no footprint (RSS-only or unread), `R 1.8G` (RSS sum)
+  when no member has a footprint, `-` when none has a reading. RSS is never added to a
+  footprint. The MEM sort orders siblings by this tree value, so a small parent with
+  large helpers ranks by their total. `t` reranks at once in the MEM sort, since the
+  list and the tree rank by different values; the 5 s cadence then continues. The list
+  keeps memory per process; search groups stay by exact name.
+- The tree detail line adds, after the uptime, `self 120M · desc 2.3G · tree 2.4G` (the
+  process, its descendants, both; `desc none` for a leaf; `self -` when unknown), then
+  `RSS 5.7G of 319 via ps, not added` when the tree mixes footprint and RSS, and
+  `1 of 839 unread` when some members have no reading. A narrow pane cuts it from the
+  right; the `TREE MEM` cell stays.
+- Totals are rebuilt each second from the snapshot: one sort by start time and one pass
+  (each process is added into its parent after its own subtree is complete), so the cost
+  is linear in the number of processes. An exit, PID reuse, or reparent (an orphan
+  moving to `launchd`) changes the totals at the next refresh.
 - Values refresh every second; the order is reranked only every 5 s, so rows do not
   jump each second. No averaging: a rerank uses that second's values. Between reranks,
   each process keeps the place it was ranked at (a process that started since is placed
@@ -194,7 +212,7 @@ act as commands.
   expanded state while its name has matches. Searching never changes the tree until
   `enter` on a process.
 - Cost, 60 s at 100x30 on a Mac with about 840 processes: zmon itself about 1.0% of one
-  core and 4.4 MB max RSS (same as without the fallback); the ps queries add about
+  core (1.1% in the tree view) and 4.4 MB max RSS (same as without the fallback); the ps queries add about
   1.0% (about 50 ms per query for 320 PIDs, every 5 s).
 
 Demo fixture (same values as the Bubble Tea playground):
@@ -263,7 +281,13 @@ measured 0 counted as known), group navigation (`right`, `left`, `enter` on a gr
 on a member), rank order, PID versus digits in a name, an exact PID opening its group
 on that PID, no match and empty query, refresh when a member appears, exits, has its
 PID reused, the group shrinking to one process and growing back, the name disappearing,
-and all matches exiting, and query limits. Sort and view: the flat list by MEM and by
+and all matches exiting, and query limits. Tree memory: nested totals independent of
+what is expanded, descendants without the process, mixed footprint and RSS kept apart
+(the shown value the footprint part), all unknown as unknown, RSS only, an exit with
+the orphan reparented, PID reuse counted as the new process only, sibling order by tree
+memory against list order by process memory, `t` reranking at once in MEM but not in
+CPU, the 5 s hold on tree values, and a 100,000-process chain summed in one pass. Sort
+and view: the flat list by MEM and by
 CPU (unknowns last, ties by PID, every process listed), the first row selected at
 start, the selection following its process when its rank changes, a gone selection in
 the list taking the same row number, the tree keys doing nothing in the list, `t`
@@ -299,13 +323,23 @@ chart, no rule, swap in the readout), and 100x30. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
 MEM column non-increasing with `-` last right after `m`, the top row selected (checked
 by its reverse video), `c` giving `CPU ↓` with a non-increasing CPU column at once and
-no scan, the order held over 2 refreshes while CPU values move, `j` every 1.2 s holding
-it past 5 s, a rerank within 5 s after the last `j` with the selection kept, `c` again
+no scan, and with a CPU burner (`yes`) started then (new, so placed by its first value
+at the bottom): the order held over 2 refreshes with the burner not on top, `j` every
+1.2 s holding the rerank past 5 s, the selection kept through the rerank, the burner
+first (by `g`) 6.5 s after the last `j`, `c` again
 reranking at once (the in-order checks capture before the next refresh, retried up to 5
 times), `/PID enter`
 selecting the child in the list, the selection kept over two refreshes as CPU ranks
 move, `t` showing the same child in the tree with its ancestors expanded, `m` ordering
-the tree siblings by memory (`zmon` before `sleep`), and `t` back to the list. On the
+the tree siblings by memory (`zmon` before `sleep`), and `t` back to the list. Tree
+memory, with a controlled family built from a tiny C program that holds touched memory
+(`40[10[60],30]`: root 40 MiB with A 10 MiB, A's child G 60 MiB, and B 30 MiB): the root
+detail `self`/`desc`/`tree`, tree = self + desc, desc = the sum of the 3 descendants'
+own values (the grandchild counted once), at least 140 MiB, the root's cell equal to the
+detail, A (70 MiB tree) above B (30 MiB) though A's own memory is smaller, the same cell
+when the root is collapsed, A exiting with G reparented to `launchd` (root tree = self +
+B), and at 140 columns `kernel_task` with `self -`, a `≥` tree, `RSS … via ps, not
+added`, and `unread`. On the
 live tree, with a known pair (the test's shell and a `/bin/sleep` child it starts):
 `t` and `/PID enter` select zmon with the right PPID, `h`/`l`/`j`
 reach the parent and the child, the idle child shows `0.0` CPU and a known size, the

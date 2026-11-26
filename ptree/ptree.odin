@@ -31,6 +31,17 @@ Row :: struct {
 	depth: int,
 }
 
+// Memory of a set of processes (one process, or a process and all its live
+// descendants). Footprint and RSS (ps fallback) are kept apart and never added together;
+// n - mem_n - rss_n processes have no memory reading.
+Total :: struct {
+	n:     int,
+	mem:   i64, // footprint sum over native readings
+	mem_n: int,
+	rss:   i64, // RSS sum over ps readings
+	rss_n: int,
+}
+
 // Row order: highest first, unknown values last, ties by PID. In the tree it orders
 // siblings only; in the flat list, every process. Values refresh every update, but the
 // order is reranked only every RERANK_NS (and at once on set_sort), so rows do not jump
@@ -50,6 +61,7 @@ Tree :: struct {
 	parent:    [dynamic]int, // per proc, index of the parent or -1 for a root
 	kid_start: [dynamic]int, // children of i are kids[kid_start[i]:kid_start[i+1]], in sort order
 	kids:      [dynamic]int,
+	sub:       [dynamic]Total, // per proc: itself and all its live descendants
 	order:     [dynamic]int, // every proc, in sort order
 	roots:     [dynamic]int, // procs without a parent, in sort order
 	sort:      Sort,
@@ -94,6 +106,7 @@ destroy :: proc(t: ^Tree) {
 	delete(t.parent)
 	delete(t.kid_start)
 	delete(t.kids)
+	delete(t.sub)
 	delete(t.order)
 	delete(t.roots)
 	delete(t.ranked)
@@ -190,6 +203,7 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	for i in 0 ..< n {
 		t.kid_start[i + 1] += t.kid_start[i]
 	}
+	sum_subtrees(t)
 	arrange(t, rerank_due(t, now_ns), now_ns)
 
 	dead := make([dynamic]Key, context.temp_allocator)
@@ -247,9 +261,13 @@ rerank_due :: proc(t: ^Tree, now_ns: i64) -> bool {
 }
 
 // Switches between the flat list and the tree. The selection stays on its process; in
-// the tree its ancestors expand, so it is visible.
-set_flat :: proc(t: ^Tree, flat: bool) {
+// the tree its ancestors expand, so it is visible. With the MEM sort the two views rank
+// by different values (process vs tree memory), so the switch reranks at once.
+set_flat :: proc(t: ^Tree, flat: bool, now_ns: i64) {
 	t.flat = flat
+	if t.sort == .Mem {
+		arrange(t, true, now_ns)
+	}
 	if t.has_sel {
 		expand_ancestors(t)
 	}
@@ -360,14 +378,79 @@ expand_ancestors :: proc(t: ^Tree) {
 }
 
 // Sort value of a proc; negative when unknown.
+// The value shown in the sort column: in the list, the process's memory; in the tree,
+// its tree memory (see tree_value).
 sort_value :: proc(t: ^Tree, i: int) -> f64 {
 	switch t.sort {
 	case .Cpu:
 		return t.cpu_pct[i]
 	case .Mem:
-		return f64(t.procs[i].mem)
+		return t.flat ? f64(t.procs[i].mem) : tree_value(t.sub[i])
 	}
 	return -1
+}
+
+self_total :: proc(p: ^Proc) -> Total {
+	tot := Total {
+		n = 1,
+	}
+	switch {
+	case p.mem >= 0 && p.ps:
+		tot.rss, tot.rss_n = p.mem, 1
+	case p.mem >= 0:
+		tot.mem, tot.mem_n = p.mem, 1
+	}
+	return tot
+}
+
+// The live descendants of proc i, without i itself.
+descendants :: proc(t: ^Tree, i: int) -> Total {
+	all, me := t.sub[i], self_total(&t.procs[i])
+	return Total{all.n - me.n, all.mem - me.mem, all.mem_n - me.mem_n, all.rss - me.rss, all.rss_n - me.rss_n}
+}
+
+// The number a tree total shows: the footprint sum when any member has one, else the
+// RSS sum, else unknown (-1).
+tree_value :: proc(tot: Total) -> f64 {
+	switch {
+	case tot.mem_n > 0:
+		return f64(tot.mem)
+	case tot.rss_n > 0:
+		return f64(tot.rss)
+	}
+	return -1
+}
+
+// Fills sub. A parent always sorts before its child by (start, pid) (see update), so
+// adding each process into its parent in descending (start, pid) order adds a subtree
+// only once it is complete: one sort and one pass, each process counted once.
+@(private)
+sum_subtrees :: proc(t: ^Tree) {
+	n := len(t.procs)
+	resize(&t.sub, n)
+	Item :: struct {
+		start: i64,
+		pid:   i32,
+		idx:   int,
+	}
+	items := make([]Item, n, context.temp_allocator)
+	for i in 0 ..< n {
+		t.sub[i] = self_total(&t.procs[i])
+		items[i] = Item{t.procs[i].key.start_us, t.procs[i].key.pid, i}
+	}
+	slice.sort_by(items, proc(a, b: Item) -> bool {
+		return a.start > b.start || (a.start == b.start && a.pid > b.pid)
+	})
+	for it in items {
+		if j := t.parent[it.idx]; j >= 0 {
+			s, c := &t.sub[j], t.sub[it.idx]
+			s.n += c.n
+			s.mem += c.mem
+			s.mem_n += c.mem_n
+			s.rss += c.rss
+			s.rss_n += c.rss_n
+		}
+	}
 }
 
 // Fills order, roots, and each kids range in sort order. Parents and kid_start must be

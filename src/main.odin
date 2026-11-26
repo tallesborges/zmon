@@ -753,7 +753,7 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		case 'c':
 			ptree.set_sort(t, .Cpu, mono_ns(app))
 		case 't':
-			ptree.set_flat(t, !t.flat)
+			ptree.set_flat(t, !t.flat, mono_ns(app))
 		}
 		// Row navigation holds the automatic rerank for 5 s, so rows stay put.
 		switch ch {

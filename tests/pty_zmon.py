@@ -328,7 +328,8 @@ def detail(screen):
     """The selected process's detail line: (pid, ppid, children, uptime, rest), or with
     a narrow pane cutting the line, (pid, None, None, uptime-or-None, "")."""
     for line in (screen or "").splitlines():
-        m = re.match(r"pid (\d+) · up (\S+) · (\d+) child(?:ren)? · ppid (\d+)(.*)", line)
+        # In the tree, "· self … · desc … · tree …" (and coverage notes) sit after up.
+        m = re.match(r"pid (\d+) · up (\S+)(?: · self .+?)? · (\d+) child(?:ren)? · ppid (\d+)(.*)", line)
         if m:
             return int(m.group(1)), int(m.group(4)), int(m.group(3)), m.group(2), m.group(5)
         m = re.match(r"pid (\d+)(?: · up (\S+))?", line)
@@ -340,7 +341,7 @@ def detail(screen):
 def row(screen, name):
     """Cells of the first tree row named `name`: (indent, cpu, mem, up)."""
     for line in (screen or "").splitlines()[2:]:
-        m = re.match(r"^( *)[▾▸ ] (\S+) +(\S+) +(\S+)(?: +(\S+))?\s*$", line)
+        m = re.match(r"^( *)[▾▸ ] (\S+) +(\S+) +((?:R )?\S+)(?: +(\S+))?\s*$", line)
         if m and m.group(2) == name:
             return len(m.group(1)), m.group(3), m.group(4), m.group(5)
     return None
@@ -401,6 +402,7 @@ def sort_now(key, header, _unused):
     for tries in range(1, 6):
         keys(key)
         wait_for(lambda s: re.search(header, s) is not None, timeout=1)
+        time.sleep(0.15)  # on a retry the header is already there; let zmon take the key
         lines, _ = cap_marked()
         _, rows = list_rows(lines)
         if rows and ordered([r[1] for r in rows] if "CPU ↓" in header else [r[2] for r in rows], float if "CPU ↓" in header else to_bytes):
@@ -422,6 +424,7 @@ def common_order(a, b):
 def sort_checks():
     """Flat list, sort keys, and the list/tree toggle, with the runner's /bin/sleep child."""
     pfx = start(100, 30, "sort", kid=True)
+    spawned = []
     try:
         s = wait_for(lambda s: detail(s) is not None and re.search(r"^ *\d+\.\d|^.* \d+ +\S+ +\S+$", s, re.M) is not None, timeout=4)
         kid = read(pfx + ".kid")
@@ -443,24 +446,34 @@ def sort_checks():
         record("sort: c sorts by CPU at once, unknown last", ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
         record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
 
-        # Cadence: 2.5 s later (2 refreshes) the order is the same; with j every 1.2 s it
-        # stays the same past the 5 s rerank; 5 s after the last j, it reranks.
+        # Cadence, with a CPU burner started now: it is new, so it is placed by its first
+        # value (no CPU yet: at the bottom, off screen) and held there until a rerank, when
+        # it jumps to the top. That makes the rerank visible on any machine.
         before = order_of(rows)
+        burner = subprocess.Popen(["/usr/bin/yes"], stdout=subprocess.DEVNULL)
+        spawned.append(burner)
         time.sleep(2.5)
         _, rows2 = list_rows(cap_marked()[0])
         same = common_order(before, order_of(rows2))
-        record("sort: order held over 2 refreshes (CPU values moved)", same[0] == same[1] and len(same[0]) >= 8 and [r[1] for r in rows2] != [r[1] for r in rows][:len(rows2)], f"{len(same[0])} names")
+        record("sort: order held over 2 refreshes, burner not on top", same[0] == same[1] and len(same[0]) >= 8 and rows2 and rows2[0][0] != "yes", f"{len(same[0])} names, top {rows2[0][0] if rows2 else None}")
+        tops = []
         for _ in range(4):
             keys("j")
             time.sleep(1.2)
+            _, r = list_rows(cap_marked()[0])
+            tops.append(r[0][0] if r else None)
         lines3, _ = cap_marked()
-        _, rows3 = list_rows(lines3)
-        same = common_order(before, order_of(rows3))
-        record("sort: j holds the rerank past 5 s", same[0] == same[1] and len(same[0]) >= 8, f"{len(same[0])} names")
+        record("sort: j every 1.2 s holds the rerank past 5 s", "yes" not in tops, str(tops))
+        # The selected row keeps its screen row through a rerank, so the burner can rank
+        # above it out of view; g (first row) shows the rank.
         d = detail("\n".join(lines3))
-        s = wait_for(lambda s: (_r := list_rows(s.splitlines())[1]) and ordered([r[1] for r in _r], float) and common_order(before, order_of(_r))[0] != common_order(before, order_of(_r))[1], timeout=7)
-        record("sort: reranks within 5 s after the last j", s is not None)
-        record("sort: selection kept through the rerank", s is not None and detail(s) is not None and d is not None and detail(s)[0] == d[0], f"{d and d[0]} -> {detail(s) and detail(s)[0]}")
+        time.sleep(6.5)  # the hold ends 5 s after the last j; the next sample reranks
+        dd = detail(cap())
+        record("sort: selection kept through the rerank", dd is not None and d is not None and dd[0] == d[0], f"{d and d[0]} -> {dd and dd[0]}")
+        keys("g")
+        s = wait_for(lambda s: (_r := list_rows(s.splitlines())[1]) and _r[0][0] == "yes", timeout=1)
+        record("sort: reranked 5 s after the last j (burner first)", s is not None, str(list_rows(cap().splitlines())[1][:1]))
+        burner.kill()
         lines, rows, tries = sort_now("c", r"PROCESS +CPU ↓ +MEM +UP", 1)
         record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
 
@@ -477,7 +490,7 @@ def sort_checks():
         line = tree_line(s, "sleep") or ""
         record("sort: t shows the tree, same process, ancestors expanded", s is not None and d is not None and d[0] == kid and len(line) - len(line.lstrip()) > 0, str(d))
         keys("m")
-        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
         lines = (s or "").splitlines()
         zi = next((i for i, l in enumerate(lines) if l == tree_line(s, "zmon")), -1)
         ki = next((i for i, l in enumerate(lines) if l == tree_line(s, "sleep")), -1)
@@ -490,6 +503,9 @@ def sort_checks():
         code, same = exited(pfx)
         record("sort: q exits 0, termios restored", code == "0" and same, f"exit={code}")
     finally:
+        for p in spawned:
+            p.kill()
+            p.wait()
         try:
             os.kill(read(pfx + ".kid"), 15)
         except (ProcessLookupError, FileNotFoundError, ValueError):
@@ -507,7 +523,7 @@ def tree_checks():
         save("tree-start", s)
         d = detail(s)
         record("tree: t, then / PID enter selects zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
-        record("tree: header", s is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", s) is not None and "t list" in s)
+        record("tree: header", s is not None and re.search(r"PROCESS +CPU% +TREE MEM ↓ +UP", s) is not None and "t list" in s)
 
         keys("h")  # zmon is a leaf: h goes to the parent
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner)
@@ -551,10 +567,11 @@ def tree_checks():
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == 0)
         save("tree-kernel", s)
         r = row(s, "kernel_task")
-        record("tree: no access shows '-', not 0", s is not None and "metrics: no access" in s and r is not None and r[1:3] == ("-", "-"), str(r))
+        # In the tree the MEM cell is the tree total; the process's own memory is "self".
+        record("tree: kernel_task self '-' and CPU '-' (unknown, not 0)", s is not None and tree_detail(s) is not None and tree_detail(s)[0] == "-" and r is not None and r[1] == "-", f"{r} {tree_detail(s)}")
 
         resize(34, 14)
-        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +MEM ↓\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +TREE ↓\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
         save("tree-34x14", s if s is not None else cap())
         record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
         keys("G")
@@ -1080,13 +1097,159 @@ def ps_real_checks():
     goto_pid(read(pfx + ".pid"))
     c = sel_cells()
     record("psreal: zmon itself stays native (footprint, no R)", c is not None and not c[2].startswith("R ") and "via ps" not in cap(), str(c))
-    keys("t", "g")
-    s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == 0, timeout=2)
-    record("psreal: PID 0 (kernel_task) stays '-' and 'no access'", s is not None and "metrics: no access" in s and "ps failed" not in s and row(s, "kernel_task") is not None and row(s, "kernel_task")[1:3] == ("-", "-"), str(row(s, "kernel_task")))
+    s = goto_pid(0)
+    c = sel_cells()
+    record("psreal: PID 0 (kernel_task) stays '-' and 'no access'", s is not None and "metrics: no access" in s and "ps failed" not in s and c is not None and c[1:3] == ("-", "-"), str(c))
     t_cpu = subprocess.run(["/bin/ps", "-o", "time=", "-p", str(read(pfx + ".pid"))], capture_output=True, text=True).stdout.strip()
     keys("q")
     code, same = exited(pfx)
     record("psreal: q exits 0", code == "0" and same, f"exit={code} zmon cpu {t_cpu}")
+
+
+FAM_C = r"""
+#include <spawn.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+extern char **environ;
+// "40[10[60],30]": hold 40 MiB (touched, so it counts in the footprint), then start one
+// copy of this program per child spec, and wait.
+int main(int argc, char **argv) {
+    char *s = argv[1];
+    long mb = strtol(s, &s, 10);
+    char *p = malloc(mb << 20);
+    memset(p, 1, mb << 20);
+    if (*s == '[') {
+        s++;
+        while (*s && *s != ']') {
+            char *b = s;
+            int depth = 0;
+            while (*s && !(depth == 0 && (*s == ',' || *s == ']'))) {
+                depth += (*s == '[') - (*s == ']');
+                s++;
+            }
+            char *args[] = {argv[0], strndup(b, s - b), 0};
+            pid_t pid;
+            posix_spawn(&pid, argv[0], 0, 0, args, environ);
+            if (*s == ',') s++;
+        }
+    }
+    for (;;) pause();
+}
+"""
+
+
+def build_fam():
+    d = os.path.join(OUT, "kids")
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "fam.c")
+    with open(src, "w") as f:
+        f.write(FAM_C)
+    subprocess.run(["cc", "-o", os.path.join(d, "zqx-fam"), src], check=True)
+    return os.path.join(d, "zqx-fam")
+
+
+def kids_of(pid):
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,rss="], capture_output=True, text=True).stdout
+    return {int(a): int(c) for a, b, c in (l.split() for l in out.splitlines()) if int(b) == pid}
+
+
+TREE_MEM = re.compile(r"· self ((?:R )?\S+) · desc ((?:R )?\S+) · tree ((?:R )?\S+)")
+
+
+def tree_detail(screen):
+    m = TREE_MEM.search(screen or "")
+    return m.groups() if m else None
+
+
+def fam_lines(screen):
+    """(indent, marker, tree mem) of each zqx-fam row, top to bottom."""
+    out = []
+    for line in (screen or "").splitlines():
+        m = re.match(r"^( *)([▾▸ ]) zqx-fam +(\S+) +((?:R )?\S+) +\S+\s*$", line)
+        if m:
+            out.append((len(m.group(1)), m.group(2), m.group(4)))
+    return out
+
+
+def near(a, b, tol):
+    return a is not None and b is not None and abs(a - b) <= tol
+
+
+def tree_mem_checks():
+    """Tree memory with a controlled family: root 40M with A (10M, child G 60M) and B
+    (30M). List order by self (B before A); tree order by tree memory (A before B)."""
+    fam = build_fam()
+    pre = f"'{fam}' '40[10[60],30]' & echo $! > '{OUT}/fam.pid'\n"
+    pfx = start(100, 40, "treemem", pre=pre)
+    pids = []
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        root = read(OUT + "/fam.pid")
+        end = time.monotonic() + 4
+        while time.monotonic() < end and not (len(k := kids_of(root)) == 2 and all(v > 5000 for v in k.values())):
+            time.sleep(0.1)
+        kids = kids_of(root)
+        a = min(kids, key=kids.get)
+        b = max(kids, key=kids.get)
+        g = child_of(a)
+        pids = [root, a, b, g]
+        time.sleep(1.5)  # every member read at least once
+
+        selfs = {}
+        keys("t")
+        for pid in (g, a, b, root):
+            s = goto_pid(pid)
+            td = tree_detail(s)
+            selfs[pid] = to_bytes(td[0]) if td else None
+        s = cap()
+        save("treemem-root", s)
+        td = tree_detail(s)
+        mib = 1 << 20
+        self_r, desc_r, tree_r = (to_bytes(x) for x in td) if td else (None, None, None)
+        record("treemem: root detail self, desc, tree", td is not None, str(td))
+        record("treemem: tree = self + desc (1 MiB rounding)", near(tree_r, (self_r or 0) + (desc_r or 0), 2 * mib), str(td))
+        want_desc = sum(selfs[p] for p in (a, b, g)) if all(selfs.get(p) for p in (a, b, g)) else None
+        record("treemem: desc = sum of the 3 descendants' self (each once, grandchild too)", near(desc_r, want_desc, 3 * mib), f"{desc_r and desc_r / mib:.0f}M vs {want_desc and want_desc / mib:.0f}M")
+        record("treemem: tree holds the touched 140 MiB", tree_r is not None and tree_r >= 140 * mib, str(td))
+        lines = fam_lines(s)
+        record("treemem: root row TREE MEM cell = detail tree", lines and lines[0][2] == td[2], str(lines[:1]))
+        record("treemem: siblings by tree memory: A (10M + 60M child) before B (30M)", len(lines) >= 3 and lines[1][1] in "▾▸" and lines[2][1] == " "
+               or len(lines) >= 4 and lines[1][1] in "▾▸" and lines[3][1] == " ", str(lines))
+
+        keys("h")  # collapse the root: its cell keeps the whole tree
+        s = wait_for(lambda s: (l := fam_lines(s)) and l[0][1] == "▸" and len(l) == 1)
+        record("treemem: collapsed root keeps the same TREE MEM", s is not None and near(to_bytes(fam_lines(s)[0][2]), tree_r, 2 * mib), str(fam_lines(s)))
+        keys("l")
+        wait_for(lambda s: (l := fam_lines(s)) and l[0][1] == "▾")
+
+        os.kill(a, 15)  # A exits; G is reparented to launchd
+        s = wait_for(lambda s: (td := tree_detail(s)) is not None and (d := detail(s)) is not None and d[2] == 1, timeout=4)
+        save("treemem-after-exit", s if s is not None else cap())
+        td = tree_detail(s)
+        record("treemem: after A exits, root tree = self + B only (G reparented)", td is not None and near(to_bytes(td[2]), selfs[root] + selfs[b], 3 * mib), f"{td} want {(selfs[root] + selfs[b]) / mib:.0f}M")
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(g)], capture_output=True, text=True).stdout.strip()
+        record("treemem: G now has ppid 1", out == "1", out)
+
+        # Mixed and partial coverage: everything is under kernel_task (PID 0, unreadable).
+        resize(140, 40)  # its detail line is long
+        s = goto_pid(0)
+        s = wait_for(lambda s: "via ps, not added" in s and "unread" in s, timeout=12)
+        save("treemem-kernel", s if s is not None else cap())
+        r = row(s, "kernel_task")
+        record("treemem: kernel_task: self '-', tree ≥ footprint, RSS apart, unread counted", s is not None and tree_detail(s)[0] == "-" and tree_detail(s)[2].startswith("≥") and r is not None and r[2].startswith("≥"), str(tree_detail(s)))
+
+        keys("t")  # back to the list: memory per process again
+        s = wait_for(lambda s: "t tree" in s)
+        record("treemem: list shows MEM per process, no tree detail", s is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", s) is not None and tree_detail(s) is None)
+        keys("q")
+        exited(pfx)
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
 
 
 def main():
@@ -1166,6 +1329,7 @@ def main():
     live_checks()
     sort_checks()
     tree_checks()
+    tree_mem_checks()
     ps_fake_checks()
     ps_real_checks()
     search_checks()

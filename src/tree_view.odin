@@ -75,6 +75,19 @@ fmt_proc_mem :: proc(p: ^ptree.Proc) -> string {
 	return fmt_mem(p.mem)
 }
 
+// Tree memory (a process and its descendants), labeled like a group total: the footprint
+// sum when any member has one (">=" when not all do; RSS is never added in), else the
+// RSS sum as "R" (">=" when not all have it), else "-".
+fmt_tree_mem :: proc(app: ^App, tot: ptree.Total) -> string {
+	switch {
+	case tot.mem_n > 0:
+		return fmt_total(app, tot.mem_n, tot.n, fmt_mem(tot.mem))
+	case tot.rss_n > 0:
+		return strings.concatenate({"R ", fmt_total(app, tot.rss_n, tot.n, fmt_mem(tot.rss))}, context.temp_allocator)
+	}
+	return "-"
+}
+
 // Group memory: the footprint total when any member has one; RSS only when no member
 // does (labeled R); RSS is never added to footprint.
 fmt_group_mem :: proc(app: ^App, g: ^ptree.Group) -> string {
@@ -149,15 +162,22 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	visible := h - int(has_detail) - int(has_header)
 	app.tree_h = visible
 
-	cpu_w, mem_w, up_w := 5, 7, 0 // MEM fits "R 232M" plus a space
-	if cols >= TREE_WIDE_MIN {
+	// MEM fits "R 232M" plus a space. In the tree it is the tree memory: "R ≥232M", and a
+	// wider "TREE MEM" header.
+	wide := cols >= TREE_WIDE_MIN
+	cpu_w, mem_w, up_w := 5, 7, 0
+	if wide {
 		cpu_w, mem_w, up_w = 6, 7, 6
+	}
+	mem_name := "MEM"
+	if !t.flat {
+		mem_w, mem_name = wide ? 11 : 8, wide ? "TREE MEM" : "TREE"
 	}
 	name_w := cols - cpu_w - mem_w - up_w
 	row_y := y
 	if has_header {
 		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
-		mem_h := t.sort == .Mem ? fmt.tprintf("MEM %s", app.g.down) : "MEM"
+		mem_h := t.sort == .Mem ? fmt.tprintf("%s %s", mem_name, app.g.down) : mem_name
 		hdr := strings.concatenate({fit("PROCESS", name_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
 		put(app, row_y, 0, hdr, cols, nc.A_BOLD)
 		row_y += 1
@@ -181,7 +201,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 			label = fit(strings.concatenate({indent, marker, " ", ptree.name(p)}, context.temp_allocator), name_w)
 		}
 		cpu := fmt_cpu(t.cpu_pct[r.idx])
-		mem := fmt_proc_mem(p)
+		mem := t.flat ? fmt_proc_mem(p) : fmt_tree_mem(app, t.sub[r.idx])
 		up := up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : ""
 		yy := row_y + i
 		if ri == t.sel_row {
@@ -192,7 +212,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		put(app, yy, 0, label, name_w)
 		cpu_attr := t.cpu_pct[r.idx] < 0 ? nc.A_DIM : attr_of(app, cpu_pair(t.cpu_pct[r.idx]))
 		put(app, yy, name_w, fit(cpu, cpu_w, true), cpu_w, cpu_attr)
-		put(app, yy, name_w + cpu_w, fit(mem, mem_w, true), mem_w, p.mem < 0 ? nc.A_DIM : 0)
+		put(app, yy, name_w + cpu_w, fit(mem, mem_w, true), mem_w, mem == "-" ? nc.A_DIM : 0)
 		put(app, yy, name_w + cpu_w + mem_w, fit(up, up_w, true), up_w, nc.A_DIM)
 	}
 
@@ -208,8 +228,21 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	p := &t.procs[i]
 	k := ptree.kid_count(t, i)
 	d := app.g.dot
-	// Most useful first, so a narrow pane cuts the least useful part.
-	text := fmt.tprintf("pid %d %s up %s %s %d %s %s ppid %d", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), d, k, k == 1 ? "child" : "children", d, p.ppid)
+	// Most useful first, so a narrow pane cuts the least useful part. The tree adds the
+	// memory of the process, of its descendants, and of both.
+	tree := ""
+	if !t.flat {
+		all, desc := t.sub[i], ptree.descendants(t, i)
+		desc_s := desc.n == 0 ? "none" : fmt_tree_mem(app, desc)
+		tree = fmt.tprintf(" %s self %s %s desc %s %s tree %s", d, fmt_proc_mem(p), d, desc_s, d, fmt_tree_mem(app, all))
+		if all.mem_n > 0 && all.rss_n > 0 {
+			tree = fmt.tprintf("%s %s RSS %s of %d via ps, not added", tree, d, fmt_mem(all.rss), all.rss_n)
+		}
+		if u := all.n - all.mem_n - all.rss_n; u > 0 && all.n > 1 {
+			tree = fmt.tprintf("%s %s %d of %d unread", tree, d, u, all.n)
+		}
+	}
+	text := fmt.tprintf("pid %d %s up %s%s %s %d %s %s ppid %d", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), tree, d, k, k == 1 ? "child" : "children", d, p.ppid)
 	switch {
 	case p.ps:
 		text = fmt.tprintf("%s %s via ps: MEM is RSS, CPU over 5 s", text, d)

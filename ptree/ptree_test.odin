@@ -1,6 +1,7 @@
 package ptree
 
 import "core:testing"
+import "core:time"
 
 SEC :: i64(1_000_000_000)
 
@@ -16,10 +17,11 @@ mk :: proc(pid, ppid: i32, start: i64, nm: string, cpu_ns: i64 = UNKNOWN, mem: i
 }
 
 // root(1) -> shell(10) -> {build(20) -> {cc(30), ld(31)}, editor(21)}; daemon(5) under root.
-// Memory falls with the PID among siblings, so the default MEM order is also PID order.
+// Memory falls with the PID among siblings, so the default MEM order is also PID order,
+// in the list (process memory) and in the tree (tree memory: daemon 31M > shell's 30M).
 base :: proc() -> [dynamic]Proc {
 	s := make([dynamic]Proc, context.temp_allocator)
-	append(&s, mk(1, 0, 100, "root"), mk(5, 1, 110, "daemon", UNKNOWN, 9 << 20), mk(10, 1, 200, "shell", 0, 8 << 20))
+	append(&s, mk(1, 0, 100, "root"), mk(5, 1, 110, "daemon", UNKNOWN, 31 << 20), mk(10, 1, 200, "shell", 0, 8 << 20))
 	append(&s, mk(20, 10, 300, "build", 0, 7 << 20), mk(21, 10, 310, "editor", 0, 6 << 20))
 	append(&s, mk(30, 20, 400, "cc", 0, 5 << 20), mk(31, 20, 410, "ld", 0, 4 << 20))
 	return s
@@ -228,7 +230,7 @@ test_flat_list_sort :: proc(tt: ^testing.T) {
 	defer destroy(&t)
 	t.flat = true
 	s := base()
-	append(&s, mk(40, 21, 500, "big", 0, 20 << 20), mk(41, 21, 501, "tie", 0, 6 << 20)) // tie: same MEM as editor
+	append(&s, mk(40, 21, 500, "big", 0, 40 << 20), mk(41, 21, 501, "tie", 0, 6 << 20)) // tie: same MEM as editor
 	update(&t, s[:], SEC, 0)
 	// MEM: highest first, ties by PID (editor 21 before tie 41), unknown (root) last.
 	expect_rows(tt, &t, {"big", "daemon", "shell", "build", "editor", "tie", "cc", "ld", "root"})
@@ -239,7 +241,7 @@ test_flat_list_sort :: proc(tt: ^testing.T) {
 	testing.expect_value(tt, len(t.rows), len(t.procs)) // collapsed branches are listed too
 
 	s2 := base()
-	append(&s2, mk(40, 21, 500, "big", SEC / 10, 20 << 20), mk(41, 21, 501, "tie", 0, 6 << 20))
+	append(&s2, mk(40, 21, 500, "big", SEC / 10, 40 << 20), mk(41, 21, 501, "tie", 0, 6 << 20))
 	for &p in s2 {
 		switch p.key.pid {
 		case 30:
@@ -274,7 +276,7 @@ test_flat_selection_follows_rank :: proc(tt: ^testing.T) {
 	t.top = 4
 	testing.expect_value(tt, t.sel_row, 5)
 	s := base()
-	s[6].mem = 30 << 20 // ld grows to the top
+	s[6].mem = 40 << 20 // ld grows to the top
 	update(&t, s[:], 6 * SEC, 0) // 5 s after the first rank: rerank
 	expect_rows(tt, &t, {"ld", "daemon", "shell", "build", "editor", "cc", "root"})
 	testing.expect_value(tt, sel_name(&t), "ld")
@@ -300,15 +302,15 @@ test_toggle_keeps_identity :: proc(tt: ^testing.T) {
 	t.flat = true
 	update(&t, base()[:], SEC, 0)
 	select_pid(&t, 30) // cc, hidden in the tree under build
-	set_flat(&t, false)
+	set_flat(&t, false, SEC)
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
 	testing.expect_value(tt, sel_name(&t), "cc")
 	testing.expect_value(tt, t.rows[t.sel_row].depth, 3)
 	move(&t, 2) // editor
-	set_flat(&t, true)
+	set_flat(&t, true, SEC)
 	testing.expect_value(tt, sel_name(&t), "editor")
 	testing.expect_value(tt, len(t.rows), 7)
-	set_flat(&t, false)
+	set_flat(&t, false, SEC)
 	testing.expect_value(tt, sel_name(&t), "editor")
 }
 
@@ -320,8 +322,9 @@ test_tree_sorts_siblings_only :: proc(tt: ^testing.T) {
 	s[6].mem = 50 << 20 // ld: the largest process, but it stays under build
 	update(&t, s[:], SEC, 0)
 	select_pid(&t, 30)
-	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "ld", "cc", "editor"})
-	testing.expect_value(tt, t.rows[4].depth, 3)
+	// shell's tree (76M with ld) passes daemon (31M); ld passes cc under build.
+	expect_rows(tt, &t, {"root", "shell", "build", "ld", "cc", "editor", "daemon"})
+	testing.expect_value(tt, t.rows[3].depth, 3)
 	set_sort(&t, .Cpu, SEC) // all CPU unknown on the first sample: PID order
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
 	testing.expect_value(tt, sel_name(&t), "cc")
@@ -438,7 +441,7 @@ test_manual_sort_reranks_now :: proc(tt: ^testing.T) {
 	update(&t, s[:], 8 * SEC, 0)
 	set_sort(&t, .Cpu, 8 * SEC)
 	expect_rows(tt, &t, {"a", "b", "c", "root"})
-	set_flat(&t, false) // the tree uses the same ranked values for siblings
+	set_flat(&t, false, 8 * SEC) // the tree uses the same ranked values for siblings
 	select_pid(&t, 12)
 	expect_rows(tt, &t, {"root", "a", "b", "c"})
 }
@@ -451,11 +454,11 @@ test_tree_siblings_hold :: proc(tt: ^testing.T) {
 	select_pid(&t, 30)
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
 	s := base()
-	s[6].mem = 90 << 20 // ld passes cc
+	s[6].mem = 90 << 20 // ld passes cc, and shell's tree passes daemon
 	update(&t, s[:], 2 * SEC, 0)
 	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "cc", "ld", "editor"})
 	update(&t, s[:], 6 * SEC, 0)
-	expect_rows(tt, &t, {"root", "daemon", "shell", "build", "ld", "cc", "editor"})
+	expect_rows(tt, &t, {"root", "shell", "build", "ld", "cc", "editor", "daemon"})
 	testing.expect_value(tt, sel_name(&t), "cc")
 }
 
@@ -487,3 +490,112 @@ test_ps_values :: proc(tt: ^testing.T) {
 	testing.expect_value(tt, g.rss_known, 2)
 	testing.expect_value(tt, g.cpu_known, 2) // 60 and 61; 62 needs a second native reading
 }
+
+// Tree memory fixture: browser(10) self 100M with helpers gpu(11) 300M, tab(12) 200M,
+// and tab's child render(13) 50M. sys(20) is a root daemon read via ps (RSS 80M) with a
+// native child agent(21) 10M and an unreadable child hidden(22).
+family :: proc() -> [dynamic]Proc {
+	s := make([dynamic]Proc, context.temp_allocator)
+	append(&s, mk(1, 0, 100, "root"), mk(10, 1, 200, "browser", 0, 100 << 20))
+	append(&s, mk(11, 10, 201, "gpu", 0, 300 << 20), mk(12, 10, 202, "tab", 0, 200 << 20), mk(13, 12, 203, "render", 0, 50 << 20))
+	sys := mk(20, 1, 300, "sys", UNKNOWN, 80 << 20)
+	sys.denied, sys.ps = true, true
+	hidden := mk(22, 20, 302, "hidden")
+	hidden.denied = true
+	append(&s, sys, mk(21, 20, 301, "agent", 0, 10 << 20), hidden)
+	return s
+}
+
+tot :: proc(t: ^Tree, pid: i32) -> Total {
+	return t.sub[t.by_pid[pid]]
+}
+
+@(test)
+test_tree_totals :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	update(&t, family()[:], SEC, 0)
+	expect_rows(tt, &t, {"root"}) // all collapsed: totals do not depend on what is shown
+	testing.expect_value(tt, tot(&t, 10), Total{4, 650 << 20, 4, 0, 0})
+	testing.expect_value(tt, tot(&t, 12), Total{2, 250 << 20, 2, 0, 0})
+	testing.expect_value(tt, tot(&t, 13), Total{1, 50 << 20, 1, 0, 0})
+	d := descendants(&t, t.by_pid[10])
+	testing.expect_value(tt, d, Total{3, 550 << 20, 3, 0, 0})
+	// Mixed: sys's RSS is kept apart from agent's footprint; hidden has no reading.
+	testing.expect_value(tt, tot(&t, 20), Total{3, 10 << 20, 1, 80 << 20, 1})
+	testing.expect_value(tt, tree_value(tot(&t, 20)), f64(10 << 20)) // shown: footprint part
+	testing.expect_value(tt, descendants(&t, t.by_pid[20]), Total{2, 10 << 20, 1, 0, 0})
+	// root has no reading itself: everything below, each process once.
+	testing.expect_value(tt, tot(&t, 1), Total{8, 660 << 20, 5, 80 << 20, 1})
+	testing.expect_value(tt, tree_value(Total{n = 2}), -1) // all unknown stays unknown
+	testing.expect_value(tt, tree_value(Total{2, 0, 0, 5, 1}), 5) // RSS only
+
+	select_pid(&t, 13)
+	testing.expect_value(tt, tot(&t, 10), Total{4, 650 << 20, 4, 0, 0}) // expanding changes nothing
+}
+
+@(test)
+test_tree_totals_exit_and_reparent :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	update(&t, family()[:], SEC, 0)
+	// tab exits; render is reparented to root (launchd adopts orphans).
+	s := family()
+	ordered_remove(&s, 3)
+	s[3].ppid = 1
+	update(&t, s[:], 2 * SEC, 0)
+	testing.expect_value(tt, tot(&t, 10), Total{2, 400 << 20, 2, 0, 0})
+	testing.expect_value(tt, t.parent[t.by_pid[13]], t.by_pid[1])
+	// PID 12 is reused by a new child of browser: counted as the new process only.
+	append(&s, mk(12, 10, 900, "tab2", 0, 1 << 20))
+	update(&t, s[:], 3 * SEC, 0)
+	testing.expect_value(tt, tot(&t, 10), Total{3, 401 << 20, 3, 0, 0})
+}
+
+@(test)
+test_tree_sort_by_tree_memory :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	// a(10) self 10M with child 60M; b(11) self 30M, leaf. List: b first; tree: a first.
+	s := make([dynamic]Proc, context.temp_allocator)
+	append(&s, mk(1, 0, 100, "root"), mk(10, 1, 200, "a", 0, 10 << 20), mk(11, 1, 201, "b", 0, 30 << 20), mk(12, 10, 202, "kid", 0, 60 << 20))
+	t.flat = true
+	update(&t, s[:], SEC, 0)
+	expect_rows(tt, &t, {"kid", "b", "a", "root"})
+	select_pid(&t, 11)
+	set_flat(&t, false, 2 * SEC) // reranks at once by tree memory
+	expect_rows(tt, &t, {"root", "a", "b"})
+	testing.expect_value(tt, sel_name(&t), "b")
+	testing.expect_value(tt, t.ranked_ns, 2 * SEC)
+	// kid shrinks: a's tree (15M) falls under b; held until the 5 s rerank.
+	s[3].mem = 5 << 20
+	update(&t, s[:], 3 * SEC, 0)
+	expect_rows(tt, &t, {"root", "a", "b"})
+	update(&t, s[:], 7 * SEC, 0)
+	expect_rows(tt, &t, {"root", "b", "a"})
+	testing.expect_value(tt, sel_name(&t), "b")
+	set_flat(&t, true, 8 * SEC) // back to the list: process memory again
+	expect_rows(tt, &t, {"b", "a", "kid", "root"})
+	set_sort(&t, .Cpu, 8 * SEC)
+	set_flat(&t, false, 9 * SEC) // CPU: same values in both views, no extra rerank
+	testing.expect_value(tt, t.ranked_ns, 8 * SEC)
+}
+
+@(test)
+test_tree_totals_linear :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	// A chain of 100,000 processes: summing by walking ancestors would be ~5e9 steps.
+	N :: 100_000
+	s := make([dynamic]Proc, 0, N, context.temp_allocator)
+	for i in 0 ..< N {
+		append(&s, mk(i32(i + 1), i32(i), i64(i + 1), "n", 0, 1 << 10))
+	}
+	start := time.tick_now()
+	update(&t, s[:], SEC, 0)
+	took := time.tick_since(start)
+	testing.expect_value(tt, tot(&t, 1), Total{N, N << 10, N, 0, 0})
+	testing.expect_value(tt, tot(&t, N), Total{1, 1 << 10, 1, 0, 0})
+	testing.expectf(tt, time.duration_seconds(took) < 10, "update took %v (debug build: about 1 s; quadratic: minutes)", took)
+}
+
