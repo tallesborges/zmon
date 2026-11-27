@@ -252,7 +252,7 @@ other key cancel, and nothing is sent.
 - Columns: CPU% (percent of one core, like `top`; can pass 100), MEM (physical
   footprint, as Activity Monitor's Memory column), UP (time since start). Below 40
   columns UP is dropped; the detail line still has it.
-- The bottom line shows the selection: `pid · up · children · ppid`, plus `via ps: MEM
+- The bottom line shows the selection: `pid · up · children · ppid · user`, plus `via ps: MEM
   is RSS, CPU over 5 s` for a process read by the ps fallback, or `metrics: no access`
   when CPU and memory cannot be read (`no access (ps failed)` when the last ps query
   failed).
