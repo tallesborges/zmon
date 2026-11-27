@@ -22,6 +22,7 @@ Proc :: struct {
 	denied:   bool, // the native read was refused (EPERM)
 	ps:       bool, // mem and ps_cpu come from the ps fallback; mem is RSS, not footprint
 	ps_cpu:   f64, // with ps: CPU % over the last ps interval; < 0 = unknown
+	uid:      u32, // effective user ID (owner)
 	name_len: u8,
 	name:     [NAME_MAX]u8,
 }

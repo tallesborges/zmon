@@ -54,6 +54,7 @@ Processes (live):
 | `enter`, `space` | tree: expand or collapse |
 | `/` | search |
 | `K` | end the selected process (see End a process) |
+| `i` | inspect the selected process (see Inspector) |
 
 Search (`/`): the footer becomes the prompt and the tree area lists the matches. While
 it is open, every printable key is query text, so `q`, `s`, `c`, `j`, and `k` never
@@ -117,6 +118,52 @@ act as commands.
   same colors.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
+
+## Inspector
+
+`i` in the live list or tree shows one process in place of the list: its executable
+path, each argument on its own line (`arg 0`, `arg 1`, ...), working directory, parent,
+owner, PID, thread count (and how many are running), and cumulative CPU time (user +
+system since it started; not its age and not CPU %). `f` shows its open files. The
+selection stays where it was; `esc` goes back.
+
+| Key | Details | Open files |
+|-----|---------|------------|
+| `f` | show open files | - |
+| `r` | read the details again | read the open files again |
+| `up`/`down`, `j`/`k`, `pgup`/`pgdn`, `g`/`G` | scroll | scroll |
+| `esc` | back to the list | back to the details |
+| `q`, `i` | back to the list | back to the list |
+
+- On demand, for that one process: read when you press `i`, `f`, or `r`, never for the
+  whole list and never in the background. The title says how old the snapshot is
+  (`snapshot 12s ago`); `r` reads it again. Nothing is written to disk.
+- Each snapshot is checked against the process's PID and start time before and after
+  it is read. If it exited or its PID is now another process, nothing is shown
+  (`it has exited; nothing read`). If it exits while the inspector is open, the title
+  says `has exited since` and the old snapshot stays until `r`.
+- Arguments: from `sysctl(KERN_PROCARGS2)`. The environment, which that call returns
+  after the arguments, is never parsed or shown; the buffer is zeroed and freed. At most
+  64 arguments (`showing 64 of 83 arguments`) and 1,024 bytes each (`[cut]`).
+- Text is cleaned for the terminal: control characters (including escape sequences),
+  invalid UTF-8, and bidirectional controls show as `?`. Long values wrap.
+- Open files: `PROC_PIDLISTFDS`, then the path and mode (`r`, `w`, `rw`) of each file;
+  sockets, pipes, and other kinds by type. At most 1,024 (`first 1024 shown; more are
+  not listed`). `no open files` and `permission denied` are different results.
+- Open is not in use: a file can be open and idle. The `disk I/O` line is the whole
+  process's disk reads and writes between two snapshots (`r` again to measure); macOS
+  has no per-file counter.
+- Threads and CPU time: `PROC_PIDTASKINFO`. Another user's process refuses it: threads
+  show `unavailable: permission denied (another user's process)`, never 0, and CPU time
+  comes from the last ps fallback sample of that same process, with its age (`via ps,
+  3s old`).
+- Another user's process: its path is shown; arguments, working directory, and open
+  files show `permission denied (another user's process)`. No sudo.
+- In a narrow pane, a label that would leave too little room goes on its own row, with
+  the value indented below it.
+- `K`, `m`, `c`, `t`, and `/` do nothing while the inspector is open. `i` is query
+  text in search and does nothing in `--demo`. Model: `inspect/` (no OS calls); UI:
+  `src/inspector.odin`.
 
 ## End a process
 
@@ -197,6 +244,11 @@ other key cancel, and nothing is sent.
   where it can.
 - Search `enter` selects the process in the current view: in the list it moves to its
   row; in the tree its ancestors expand.
+- PID and USER (the effective owner; names looked up once per UID with `getpwuid_r`,
+  the number when there is no name; cut to 8 characters, other users dimmed) follow the
+  name. As the pane narrows, USER goes first (below about 60 columns in the list), then
+  PID (below about 30). Both are on the detail line (`pid 1 · … · user root`) and in the
+  inspector.
 - Columns: CPU% (percent of one core, like `top`; can pass 100), MEM (physical
   footprint, as Activity Monitor's Memory column), UP (time since start). Below 40
   columns UP is dropped; the detail line still has it.
@@ -312,6 +364,7 @@ Demo fixture (same values as the Bubble Tea playground):
 odin test ptree -vet -strict-style       # tree model, synthetic snapshots
 odin test fallback -vet -strict-style    # ps fallback: parse, CPU delta, staleness
 odin test endproc -vet -strict-style     # end-process checks
+odin test inspect -vet -strict-style     # inspector: args parsing, text cleaning, caps
 taskpolicy -a uv run tests/pty_zmon.py   # screen; private tmux server, never touches your sessions
 taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under $TMPDIR
 ```
@@ -421,6 +474,28 @@ and an unreadable group as `-`. With the real `/bin/ps`: launchd (root) getting 
 RSS within 2 queries, its RSS within 10% of `/bin/ps`, WindowServer via ps, zmon itself
 staying native, and PID 0 staying `-` and `no access`.
 
+`inspect` tests: arguments parsed without the environment that follows them, 64-argument
+and short-buffer cases, bad buffers, text cleaning (escape sequences, C1, bidirectional
+controls, invalid UTF-8, never splitting a character), line and byte caps, zeroed text
+on reset, reuse after destroy, the identity check (same, exited, zombie, reused), wrapping,
+modes, fd types, and the CPU time format.
+
+Inspector and columns, in `pty_zmon.py`, only on disposable processes for the details
+and files (a tiny C program run with synthetic arguments, a secret environment variable,
+a known working directory, 2 idle threads, about 0.3 s of CPU, a file open `rw` and one
+open `w`; one with no open files; one with 1,100; one with 83 arguments). Checks: name,
+PID, path, each argument (one with spaces, one with an escape sequence shown as `?` and
+not reaching the terminal, one of 1,504 bytes cut at 1,024), the environment not shown,
+cwd, parent, user, PID, 3 threads, CPU time matching `ps`, the list keys doing nothing,
+the open files with modes and their count, `r` showing a closed file gone and a new one
+open, the 4 MiB write in the disk I/O line, `esc` back to details and to the list with
+the same selection, `no open files`, the 1,024 cap, the argument cap, an exit while
+open and `r`/`f` after it, another user's process (denied args, cwd, files, threads;
+CPU time via ps; its details are not saved), the 24-column layout, and `i` as search
+text. Columns: PID and USER on every visible row matching `ps`, `root` for launchd, the
+WindowServer user, and which columns remain at 100, 60, 40, 30, and 24 columns and in
+the tree at 60.
+
 `endproc` tests: each check (gone, zombie, PID reused, PID 0 and 1, zmon, its ancestors,
 each of the three UIDs, unreadable path, system path) and the system path list.
 
@@ -465,6 +540,10 @@ to test another build. Test hook: `ZMON_PS_BIN=/abs/path` runs that program inst
 - Homebrew ncurses reads terminfo from `~/.terminfo` and its own share dir, not
   `/usr/share/terminfo`.
 
+- Inspector limits: a snapshot is a few system calls on the main thread, bounded by the
+  caps (1,100 open files took about 10 ms from key to screen). A path on a hung network
+  volume could still make one of them slow. Thread names, per-thread CPU, and files of
+  another user's processes are not shown.
 - End-process limits: macOS has no handle for a process, so a PID can be reused between
   the last check and the signal (a window of microseconds after a fresh `sysctl`
   reading). An app that is busy may take a while to answer its quit request; zmon waits

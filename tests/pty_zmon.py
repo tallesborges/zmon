@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -341,9 +342,10 @@ def detail(screen):
 def row(screen, name):
     """Cells of the first tree row named `name`: (indent, cpu, mem, up)."""
     for line in (screen or "").splitlines()[2:]:
-        m = re.match(r"^( *)[▾▸ ] (\S+) +(\S+) +((?:R )?\S+)(?: +(\S+))?\s*$", line)
+        # PID and USER sit between the name and CPU when the pane is wide enough.
+        m = re.match(r"^( *)[▾▸ ] (\S+)(?: +(\d+) +([A-Za-z_][\w.-]*))? +(\S+) +((?:R )?\S+)(?: +(\S+))?\s*$", line)
         if m and m.group(2) == name:
-            return len(m.group(1)), m.group(3), m.group(4), m.group(5)
+            return len(m.group(1)), m.group(5), m.group(6), m.group(7)
     return None
 
 
@@ -378,6 +380,7 @@ def list_rows(lines):
     h = next((i for i, l in enumerate(lines) if l.startswith("PROCESS ")), None)
     if h is None:
         return None, []
+    has_pid, has_user = " PID " in lines[h], " USER " in lines[h]
     out = []
     for l in lines[h + 1:]:
         if l.startswith("pid "):
@@ -385,8 +388,11 @@ def list_rows(lines):
         parts = l.split()
         if len(parts) >= 5 and parts[-3] == "R":  # RSS from the ps fallback: "R 232M"
             parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
-        if len(parts) >= 4:
-            out.append((" ".join(parts[:-3]), parts[-3], parts[-2]))
+        if len(parts) >= 4 + has_pid + has_user:
+            rest = parts[:-3]
+            user = rest.pop() if has_user else None
+            pid = int(rest.pop()) if has_pid else None
+            out.append((" ".join(rest), parts[-3], parts[-2], pid, user))
     return h, out
 
 
@@ -431,17 +437,17 @@ def sort_checks():
         lines, sel = cap_marked()
         save("sort-start", "\n".join(lines))
         h, rows = list_rows(lines)
-        record("sort: starts as a flat list, MEM ↓ in the header", h is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", lines[h]) is not None
+        record("sort: starts as a flat list, MEM ↓ in the header", h is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +MEM ↓ +UP", lines[h]) is not None
                and not any(re.match(r"^ *[▸▾] ", l) for l in lines[h + 1:]) and "t tree" in lines[-1], lines[h] if h is not None else "")
         # The start screen can be a refresh after the first rank, so check the order right
         # after m (same key: reranks now).
-        _, mrows, tries = sort_now("m", r"PROCESS +CPU% +MEM ↓ +UP", 1)
+        _, mrows, tries = sort_now("m", r"PROCESS +(?:PID +(?:USER +)?)?CPU% +MEM ↓ +UP", 1)
         record("sort: m ranks by MEM at once, highest first, unknown last", len(mrows) > 10 and ordered([r[2] for r in mrows], to_bytes), f"{tries} tries: {[r[2] for r in mrows][:12]}")
         record("sort: selection starts on the top row", sel is not None and h is not None and sel == h + 1, f"{sel} vs {h}")
 
         # c ranks at once. The values refresh each second but the order only every 5 s, so
         # the CPU column is in order only until the next refresh: retry if one came first.
-        lines, rows, tries = sort_now("c", r"PROCESS +CPU ↓ +MEM +UP", 1)
+        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +MEM +UP", 1)
         save("sort-cpu", "\n".join(lines))
         record("sort: c sorts by CPU at once, unknown last", ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
         record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
@@ -474,7 +480,7 @@ def sort_checks():
         s = wait_for(lambda s: (_r := list_rows(s.splitlines())[1]) and _r[0][0] == "yes", timeout=1)
         record("sort: reranked 5 s after the last j (burner first)", s is not None, str(list_rows(cap().splitlines())[1][:1]))
         burner.kill()
-        lines, rows, tries = sort_now("c", r"PROCESS +CPU ↓ +MEM +UP", 1)
+        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +MEM +UP", 1)
         record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
 
         s = goto_pid(kid)
@@ -490,7 +496,7 @@ def sort_checks():
         line = tree_line(s, "sleep") or ""
         record("sort: t shows the tree, same process, ancestors expanded", s is not None and d is not None and d[0] == kid and len(line) - len(line.lstrip()) > 0, str(d))
         keys("m")
-        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
         lines = (s or "").splitlines()
         zi = next((i for i, l in enumerate(lines) if l == tree_line(s, "zmon")), -1)
         ki = next((i for i, l in enumerate(lines) if l == tree_line(s, "sleep")), -1)
@@ -523,7 +529,7 @@ def tree_checks():
         save("tree-start", s)
         d = detail(s)
         record("tree: t, then / PID enter selects zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
-        record("tree: header", s is not None and re.search(r"PROCESS +CPU% +TREE MEM ↓ +UP", s) is not None and "t list" in s)
+        record("tree: header", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +TREE MEM ↓ +UP", s) is not None and "t list" in s)
 
         keys("h")  # zmon is a leaf: h goes to the parent
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner)
@@ -571,7 +577,7 @@ def tree_checks():
         record("tree: kernel_task self '-' and CPU '-' (unknown, not 0)", s is not None and tree_detail(s) is not None and tree_detail(s)[0] == "-" and r is not None and r[1] == "-", f"{r} {tree_detail(s)}")
 
         resize(34, 14)
-        s = wait_for(lambda s: re.search(r"PROCESS +CPU% +TREE ↓\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +TREE ↓\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
         save("tree-34x14", s if s is not None else cap())
         record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
         keys("G")
@@ -1166,7 +1172,7 @@ def fam_lines(screen):
     """(indent, marker, tree mem) of each zqx-fam row, top to bottom."""
     out = []
     for line in (screen or "").splitlines():
-        m = re.match(r"^( *)([▾▸ ]) zqx-fam +(\S+) +((?:R )?\S+) +\S+\s*$", line)
+        m = re.match(r"^( *)([▾▸ ]) zqx-fam(?: +\d+ +[A-Za-z_][\w.-]*)? +(\S+) +((?:R )?\S+) +\S+\s*$", line)
         if m:
             out.append((len(m.group(1)), m.group(2), m.group(4)))
     return out
@@ -1241,7 +1247,7 @@ def tree_mem_checks():
 
         keys("t")  # back to the list: memory per process again
         s = wait_for(lambda s: "t tree" in s)
-        record("treemem: list shows MEM per process, no tree detail", s is not None and re.search(r"PROCESS +CPU% +MEM ↓ +UP", s) is not None and tree_detail(s) is None)
+        record("treemem: list shows MEM per process, no tree detail", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +MEM ↓ +UP", s) is not None and tree_detail(s) is None)
         keys("q")
         exited(pfx)
     finally:
@@ -1565,6 +1571,324 @@ def demo_end_check():
     exited(pfx)
 
 
+def ps_user(pid):
+    return subprocess.run(["ps", "-o", "user=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def column_checks():
+    """PID and USER columns: values against ps, and which widths keep them."""
+    pfx = start(100, 30, "cols", kid=True)
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        kid = read(pfx + ".kid")
+        lines, _ = cap_marked()
+        h, rows = list_rows(lines)
+        record("cols: 100 cols list header has PID and USER", h is not None and re.search(r"PROCESS +PID +USER +CPU% +MEM ↓ +UP", lines[h]) is not None, lines[h] if h is not None else "")
+        bad = [r for r in rows if r[3] is not None and ps_user(r[3]) and ps_user(r[3])[:8] != r[4]]
+        record("cols: every visible row's USER matches ps (first 8 characters)", rows and not bad, f"{len(rows)} rows, mismatches {[(r[3], r[4]) for r in bad][:3]}")
+        goto_pid(kid)
+        _, rows = list_rows(cap_marked()[0])
+        me = [r for r in rows if r[3] == kid]
+        record("cols: our child: PID and our user", me and me[0][4] == ps_user(kid)[:8], str(me[:1] and me[0][3:]))
+        s = goto_pid(1)
+        _, rows = list_rows(cap_marked()[0])
+        ld = [r for r in rows if r[3] == 1]
+        record("cols: launchd (PID 1) is root", ld and ld[0][4] == "root" and "· user root" in (detail(s) or ("",) * 5)[4], str(ld[:1] and ld[0][3:]))
+        ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
+        if ws:
+            goto_pid(int(ws[0]))
+            _, rows = list_rows(cap_marked()[0])
+            w = [r for r in rows if r[3] == int(ws[0])]
+            record("cols: WindowServer shows its system user", w and w[0][4] == ps_user(int(ws[0]))[:8] and w[0][4] != ps_user(kid)[:8], str(w[:1] and w[0][3:]))
+        for wd, want_pid, want_user in ((60, True, True), (40, True, False), (30, True, False), (24, False, False)):
+            resize(wd, 30)
+            s = wait_for(lambda s: (hl := next((l for l in s.splitlines() if l.startswith("PROCESS")), None)) is not None and len(hl) <= wd
+                         and (" PID" in hl) == want_pid and (" USER" in hl) == want_user, timeout=2)
+            hl = next((l for l in (s or cap()).splitlines() if l.startswith("PROCESS")), "")
+            record(f"cols: {wd} cols: PID {'kept' if want_pid else 'dropped'}, USER {'kept' if want_user else 'dropped'}", s is not None, hl)
+        resize(60, 30)
+        keys("t")
+        s = wait_for(lambda s: re.search(r"PROCESS +PID +USER +CPU% +TREE(?: MEM)? ↓", s) is not None, timeout=2)
+        record("cols: tree at 60 cols keeps PID and USER", s is not None, next((l for l in cap().splitlines() if l.startswith("PROCESS")), ""))
+        keys("q")
+        exited(pfx)
+    finally:
+        try:
+            os.kill(read(pfx + ".kid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
+
+
+INSP_C = r"""
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+static void *idle(void *a) { (void)a; for (;;) pause(); }
+// zqx-insp MODE DIR [ARGS...]. normal: 2 extra idle threads (3 in all), about 0.3 s of
+// CPU at start, cwd DIR/zqx-cwd, zqx-known.txt open rw and
+// zqx-io.bin open w; SIGUSR1 closes zqx-known.txt and opens zqx-second.txt; SIGUSR2
+// writes 4 MiB to zqx-io.bin and syncs it. empty: no open files. many: 1100 open fds.
+static volatile sig_atomic_t u1, u2;
+static void h1(int s) { (void)s; u1 = 1; }
+static void h2(int s) { (void)s; u2 = 1; }
+static char buf[1 << 20];
+int main(int argc, char **argv) {
+    const char *mode = argv[1], *dir = argv[2];
+    char p[4096];
+    if (!strcmp(mode, "empty")) {
+        for (int fd = 0; fd < 1024; fd++) close(fd);
+        for (;;) pause();
+    }
+    if (!strcmp(mode, "many")) {
+        struct rlimit r = {4096, 4096};
+        setrlimit(RLIMIT_NOFILE, &r);
+        for (int i = 0; i < 1100; i++) open("/dev/null", O_RDONLY);
+        for (;;) pause();
+    }
+    snprintf(p, sizeof p, "%s/zqx-cwd", dir);
+    chdir(p);
+    snprintf(p, sizeof p, "%s/zqx-known.txt", dir);
+    int known = open(p, O_RDWR | O_CREAT, 0644);
+    snprintf(p, sizeof p, "%s/zqx-io.bin", dir);
+    int io = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    pthread_t t;
+    pthread_create(&t, 0, idle, 0);
+    pthread_create(&t, 0, idle, 0);
+    volatile unsigned long x = 0;
+    while (clock() < CLOCKS_PER_SEC * 3 / 10) x++;
+    snprintf(p, sizeof p, "%s/ready", dir);
+    close(open(p, O_WRONLY | O_CREAT, 0644));
+    signal(SIGUSR1, h1);
+    signal(SIGUSR2, h2);
+    for (;;) {
+        pause();
+        if (u1) {
+            u1 = 0;
+            close(known);
+            snprintf(p, sizeof p, "%s/zqx-second.txt", dir);
+            open(p, O_RDONLY | O_CREAT, 0644);
+        }
+        if (u2) {
+            u2 = 0;
+            memset(buf, 7, sizeof buf);
+            for (int i = 0; i < 4; i++) write(io, buf, sizeof buf);
+            fsync(io);
+        }
+    }
+}
+"""
+
+
+def build_insp():
+    d = os.path.join(OUT, "kids")
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "insp.c")
+    with open(src, "w") as f:
+        f.write(INSP_C)
+    subprocess.run(["cc", "-o", os.path.join(d, "zqx-insp"), src], check=True)
+    return os.path.join(d, "zqx-insp")
+
+
+def insp_title(s):
+    lines = (s or "").splitlines()
+    return next((l for l in lines if l.startswith("INSPECT ") or l.startswith("OPEN FILES ")), None)
+
+
+def insp_line(s, label):
+    """Text of the inspector line with this label (first row only)."""
+    for l in (s or "").splitlines():
+        if l.startswith(label + " ") and len(l) > 8:
+            return l[8:].rstrip() if not label[0].isdigit() else l
+    return None
+
+
+FD_TYPES = ("file", "socket", "pipe", "kqueue", "other", "shm", "sem", "fsevt", "chan", "nexus", "netpol")
+
+
+def file_rows(s):
+    """(fd, mode, type, name) of the open-files rows (100 cols: the label column is 15
+    wide; a long name continues on rows that start with 15 spaces)."""
+    out = []
+    for l in (s or "").splitlines():
+        m = re.match(r"^ {0,3}(\d+) (\S*) *(\S+) (.*?)\s*$", l)
+        if m and m.group(3) in FD_TYPES or (m and m.group(2) in FD_TYPES):
+            fd, mode, typ, name = m.groups()
+            if mode in FD_TYPES:
+                mode, typ, name = "", mode, (typ + " " + name).strip()
+            out.append([int(fd), mode, typ, name])
+        elif out and l.startswith(" " * 15) and l.strip():
+            out[-1][3] += l.strip()
+    return [tuple(r) for r in out]
+
+
+def inspector_checks():
+    """i and f, on disposable processes only (no real process's details are saved)."""
+    fx = build_insp()
+    d = os.path.join(OUT, "insp")
+    os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
+    long = "zqx-" + "L" * 1500
+    pre = (f"ZQX_SECRET=zqx-env-value '{fx}' normal '{d}' 'zqx two words' \"$(printf '\\033[31mzqx-red')\" '{long}' & echo $! > '{OUT}/insp.normal'\n"
+           f"'{fx}' normal '{d}' & echo $! > '{OUT}/insp.doomed'\n"
+           f"'{fx}' empty '{d}' & echo $! > '{OUT}/insp.empty'\n"
+           f"'{fx}' many '{d}' & echo $! > '{OUT}/insp.many'\n"
+           f"'{fx}' args '{d}' {' '.join(['zqx-a'] * 80)} & echo $! > '{OUT}/insp.args'\n")
+    pfx = start(100, 40, "insp", pre=pre)
+    pids = []
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        normal, doomed, empty, many, args = (read(f"{OUT}/insp.{n}") for n in ("normal", "doomed", "empty", "many", "args"))
+        pids = [normal, doomed, empty, many, args]
+        runner = read(pfx + ".ppid")
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not os.path.exists(os.path.join(d, "ready")):
+            time.sleep(0.05)  # the fixture has its threads, CPU time, cwd, and files
+        goto_pid(normal)
+        keys("i")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and f"INSPECT zqx-insp (pid {normal})" in t, timeout=2)
+        save("insp-details", s)
+        record("insp: i opens details with name and PID", s is not None, insp_title(s))
+        record("insp: path is the fixture", (insp_line(s, "path") or "").endswith("/kids/zqx-insp"), "")
+        record("insp: arguments one per line, spaces kept", insp_line(s, "arg 1") == "normal" and insp_line(s, "arg 3") == "zqx two words", f"{insp_line(s, 'arg 3')!r}")
+        record("insp: control characters shown as '?', not sent to the terminal", insp_line(s, "arg 4") == "?[31mzqx-red", repr(insp_line(s, "arg 4")))
+        record("insp: threads: 3 (2 idle threads + main)", (insp_line(s, "threads") or "").startswith("3 ("), insp_line(s, "threads"))
+        m = re.match(r"(\d+)\.(\d\d) s \(user ", insp_line(s, "cputime") or "")
+        ps_t = subprocess.run(["ps", "-o", "time=", "-p", str(normal)], capture_output=True, text=True).stdout.strip()
+        pm = re.fullmatch(r"(\d+):(\d+)\.(\d+)", ps_t)
+        shown = int(m.group(1)) + int(m.group(2)) / 100 if m else None
+        want = int(pm.group(1)) * 60 + int(pm.group(2)) + int(pm.group(3)) / 100 if pm else None
+        record("insp: cputime = user + system, about 0.3 s, matches ps", shown is not None and want is not None and shown >= 0.25 and abs(shown - want) <= 0.06, f"{insp_line(s, 'cputime')} vs ps {ps_t}")
+        record("insp: cwd, parent, user, pid", (insp_line(s, "cwd") or "").endswith("/insp/zqx-cwd") and insp_line(s, "parent") == f"bash (pid {runner})"
+               and (insp_line(s, "user") or "").endswith("you)") and insp_line(s, "pid") == str(normal), f"{insp_line(s, 'parent')} {insp_line(s, 'user')}")
+        seen = s
+        keys("G")
+        s = wait_for(lambda s: "[cut]" in s, timeout=2)
+        seen += s or ""
+        record("insp: a 1,504-byte argument is cut at 1,024 bytes, wrapped", s is not None and "LLLL" in s, "")
+        record("insp: the environment is not shown", "ZQX_SECRET" not in seen and "zqx-env-value" not in seen)
+        raw = tmux("capture-pane", "-e", "-p", "-t", "s")
+        record("insp: no raw escape from the argument reaches the screen", "\x1b[31mzqx" not in raw)
+        keys("g")
+
+        keys("m", "c", "t", "K", "/")  # list keys do nothing in the inspector
+        time.sleep(0.3)
+        s = cap()
+        record("insp: m, c, t, K, / do nothing here", insp_title(s) is not None and "INSPECT" in insp_title(s) and "y/N" not in s and prompt(s) is None)
+
+        keys("f")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("OPEN FILES"), timeout=2)
+        save("insp-files", s)
+        rows = file_rows(s)
+        known = [r for r in rows if r[3].endswith("/zqx-known.txt")]
+        record("insp: f lists open files; the known file is open rw", known and known[0][1:3] == ("rw", "file"), str(known[:1] and known[0][:3]))
+        n_open = re.search(r"· (\d+) open ·", insp_title(s) or "")
+        record("insp: title counts the open files", n_open is not None and int(n_open.group(1)) == len(rows), f"{n_open and n_open.group(1)} vs {len(rows)} rows")
+        record("insp: first snapshot: disk I/O needs r again; open is not in use", "r again to measure" in s and "open is not in use" in s)
+        os.kill(normal, signal.SIGUSR1)
+        os.kill(normal, signal.SIGUSR2)
+        time.sleep(1.2)
+        keys("r")
+        s = wait_for(lambda s: any(r[3].endswith("/zqx-second.txt") for r in file_rows(s)), timeout=3)
+        save("insp-files-refreshed", s if s is not None else cap())
+        rows = file_rows(s)
+        record("insp: r: the closed file is gone, the new one is open r", s is not None and not any(r[3].endswith("/zqx-known.txt") for r in rows)
+               and [r[1] for r in rows if r[3].endswith("/zqx-second.txt")] == ["r"], "")
+        m = re.search(r"wrote ([\d.]+) (B|KiB|MiB|GiB) in the last", s or "")
+        wrote = float(m.group(1)) * {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}[m.group(2)] if m else 0
+        record("insp: disk I/O since the last snapshot shows the 4 MiB write", wrote >= 4 * (1 << 20) * 0.95, m.group(0) if m else "no I/O line")
+
+        keys("Escape")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("INSPECT"), timeout=2)
+        record("insp: esc in files goes back to details", s is not None)
+        keys("Escape")
+        s = wait_for(lambda s: insp_title(s) is None and detail(s) is not None, timeout=2)
+        record("insp: esc again: the list, same selection", s is not None and detail(s)[0] == normal, str(detail(s) and detail(s)[0]))
+
+        goto_pid(empty)
+        keys("i", "f")
+        s = wait_for(lambda s: "no open files" in s, timeout=2)
+        record("insp: a process with no open files: 'no open files', 0 open", s is not None and "· 0 open ·" in (insp_title(s) or ""), insp_title(s))
+        keys("q")
+        goto_pid(many)
+        t0 = time.monotonic()
+        keys("i", "f")
+        s = wait_for(lambda s: "more are not listed" in s, timeout=3)
+        dt = time.monotonic() - t0
+        record("insp: 1,100 open fds: first 1024 listed, the rest flagged", s is not None and "· 1024 open ·" in (insp_title(s) or ""), f"{dt:.2f} s key to screen")
+        keys("q")
+        goto_pid(args)
+        keys("i")
+        s = wait_for(lambda s: "showing 64 of 83 arguments" in s, timeout=2)
+        if s is None:
+            keys("G")
+            s = wait_for(lambda s: "showing 64 of 83 arguments" in s, timeout=2)
+        record("insp: 83 arguments: 64 shown, the count given", s is not None)
+        keys("q")
+
+        goto_pid(doomed)
+        keys("i")
+        wait_for(lambda s: (t := insp_title(s)) is not None and f"(pid {doomed})" in t, timeout=2)
+        os.kill(doomed, 9)
+        s = wait_for(lambda s: "has exited since" in s, timeout=3)
+        record("insp: the process exits: the title says so, the snapshot stays", s is not None and insp_line(s, "arg 1") == "normal")
+        keys("r")
+        s = wait_for(lambda s: "it has exited; nothing read" in s, timeout=2)
+        record("insp: r after the exit: nothing read", s is not None and insp_line(s, "arg 1") is None)
+        keys("f")
+        s = wait_for(lambda s: "it has exited; nothing read" in s and "OPEN FILES" in (insp_title(s) or ""), timeout=2)
+        record("insp: f after the exit: nothing read", s is not None)
+        keys("q")
+
+        goto_pid(1)  # another user's process: only check the words; the screen is not saved
+        keys("i")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and "(pid 1)" in t, timeout=2)
+        record("insp: another user's process: args and cwd denied", s is not None and insp_line(s, "arg 0") is None
+               and (insp_line(s, "args") or "").startswith("permission denied (another user") and (insp_line(s, "cwd") or "").startswith("permission denied"), "")
+        record("insp: another user's process: threads unavailable (not 0), CPU time via ps with its age", (insp_line(s, "threads") or "").startswith("unavailable: permission denied")
+               and re.match(r"\S.* via ps, \d+s old \(user \+ system", insp_line(s, "cputime") or "") is not None, f"{insp_line(s, 'threads')} | {re.sub(r'^[^ ]+', 'T', insp_line(s, 'cputime') or '')}")
+        keys("f")
+        s = wait_for(lambda s: "OPEN FILES" in (insp_title(s) or ""), timeout=2)
+        record("insp: another user's open files: denied, not 'no open files'", s is not None and "permission denied (another user" in s and "no open files" not in s)
+        keys("q")
+
+        goto_pid(normal)
+        resize(24, 18)
+        keys("i")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and "INSPECT" in t, timeout=2)
+        save("insp-24x18", s)
+        lines = (s or "").splitlines()
+        pi = next((i for i, l in enumerate(lines) if l.startswith("path ")), None)
+        record("insp: 24 cols: details wrap the path", pi is not None and lines[pi + 1].startswith(" " * 8) and lines[pi + 1].strip() != "", "")
+        record("insp: 24 cols: the footer still says esc back", (footer(s) or "").startswith("esc back"))
+        keys("f")
+        s = wait_for(lambda s: "OPEN FILES" in (insp_title(s) or ""), timeout=2)
+        save("insp-files-24x18", s)
+        lines = (s or "").splitlines()
+        hi = next((i for i, l in enumerate(lines) if l.strip().startswith("FD MODE TYPE")), None)
+        record("insp: 24 cols: files stack the fd line over an indented name", hi is not None and lines[hi + 1].startswith("  NAME"), "")
+        keys("q")
+        resize(100, 40)
+
+        keys("/")
+        type_text("zqxi")
+        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqxi", timeout=2)
+        record("insp: i typed in search is query text", s is not None and insp_title(s) is None)
+        keys("Escape")
+        keys("q")
+        code, same = exited(pfx)
+        record("insp: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+    finally:
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
 def main():
     setup()
 
@@ -1648,6 +1972,8 @@ def main():
     search_checks()
     end_checks()
     demo_end_check()
+    column_checks()
+    inspector_checks()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

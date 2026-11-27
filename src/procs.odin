@@ -2,6 +2,8 @@ package zmon
 
 import "base:intrinsics"
 import "core:c"
+import "core:fmt"
+import "core:strings"
 import "core:sys/posix"
 
 import "../endproc"
@@ -119,6 +121,7 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 			ppid   = load(i32, k, KI_PPID),
 			cpu_ns = ptree.UNKNOWN,
 			mem    = ptree.UNKNOWN,
+			uid    = load(u32, k, KI_EUID),
 		}
 		ptree.set_name(&p, cstr(k[KI_COMM:KI_COMM + 17]))
 		add_details(col, &p, sec, usec)
@@ -154,9 +157,9 @@ add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	p.mem = i64(load(u64, ru[:], RU_FOOTPRINT))
 }
 
-// A fresh reading of one process for the end-process checks: sysctl(KERN_PROC_PID) for
-// its identity, state, and UIDs, and proc_pidpath for its executable (which works only
-// for our own processes; the path stays empty otherwise).
+// A fresh reading of one process for the end-process checks and the inspector:
+// sysctl(KERN_PROC_PID) for its identity, state, and UIDs, and proc_pidpath for its
+// executable (empty when it cannot be read, as for PID 0).
 read_proc_info :: proc(pid: i32, info: ^endproc.Info) {
 	info^ = {}
 	if pid < 0 {
@@ -179,4 +182,34 @@ read_proc_info :: proc(pid: i32, info: ^endproc.Info) {
 	if n := proc_pidpath(c.int(pid), &info.path[0], endproc.PATH_MAX); n > 0 {
 		info.path_n = int(n)
 	}
+}
+
+// User names by UID, looked up once each (getpwuid_r, no subprocess) and kept for the
+// run; a UID with no name shows as its number. Bounded by the UIDs seen.
+User_Names :: struct {
+	names: map[u32]string,
+}
+
+user_name :: proc(u: ^User_Names, uid: u32) -> string {
+	if n, ok := u.names[uid]; ok {
+		return n
+	}
+	pw: posix.passwd
+	res: ^posix.passwd
+	buf: [1024]u8
+	name: string
+	if posix.getpwuid_r(posix.uid_t(uid), &pw, &buf[0], len(buf), &res) == .NONE && res != nil && pw.pw_name != nil && len(pw.pw_name) > 0 {
+		name = strings.clone(string(pw.pw_name))
+	} else {
+		name = fmt.aprintf("%d", uid)
+	}
+	u.names[uid] = name
+	return name
+}
+
+user_names_destroy :: proc(u: ^User_Names) {
+	for _, n in u.names {
+		delete(n)
+	}
+	delete(u.names)
 }

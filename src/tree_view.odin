@@ -10,6 +10,8 @@ import "../fallback"
 import "../ptree"
 
 TREE_WIDE_MIN :: 40 // narrower panes drop the UP column; the detail line still has it
+PID_W :: 6 // " 99999"
+USER_W :: 9 // " " + 8 characters of the user name
 
 // Monotonic time for the process model: CPU %, rerank cadence, and navigation holds.
 mono_ns :: proc(app: ^App) -> i64 {
@@ -175,11 +177,21 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		mem_w, mem_name = wide ? 11 : 8, wide ? "TREE MEM" : "TREE"
 	}
 	name_w := cols - cpu_w - mem_w - up_w
+	// PID and USER after the name, while the name keeps room: USER goes first when the
+	// pane narrows, then PID. Both are also on the detail line.
+	pid_w, user_w := 0, 0
+	if name_w - PID_W >= 12 {
+		pid_w = PID_W
+		if name_w - PID_W - USER_W >= 14 {
+			user_w = USER_W
+		}
+	}
+	name_w -= pid_w + user_w
 	row_y := y
 	if has_header {
 		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
 		mem_h := t.sort == .Mem ? fmt.tprintf("%s %s", mem_name, app.g.down) : mem_name
-		hdr := strings.concatenate({fit("PROCESS", name_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
+		hdr := strings.concatenate({fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
 		put(app, row_y, 0, hdr, cols, nc.A_BOLD)
 		row_y += 1
 	}
@@ -204,17 +216,24 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		cpu := fmt_cpu(t.cpu_pct[r.idx])
 		mem := t.flat ? fmt_proc_mem(p) : fmt_tree_mem(app, t.sub[r.idx])
 		up := up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : ""
+		pid := pid_w > 0 ? fmt.tprintf("%d", p.key.pid) : ""
+		user := user_w > 0 ? strings.concatenate({" ", user_name(&app.users, p.uid)}, context.temp_allocator) : ""
 		yy := row_y + i
 		if ri == t.sel_row {
-			line := strings.concatenate({label, fit(cpu, cpu_w, true), fit(mem, mem_w, true), fit(up, up_w, true)}, context.temp_allocator)
+			line := strings.concatenate({label, fit(pid, pid_w, true), fit(user, user_w), fit(cpu, cpu_w, true), fit(mem, mem_w, true), fit(up, up_w, true)}, context.temp_allocator)
 			put(app, yy, 0, line, cols, nc.A_REVERSE | nc.A_BOLD)
 			continue
 		}
 		put(app, yy, 0, label, name_w)
+		x := name_w
+		put(app, yy, x, fit(pid, pid_w, true), pid_w, nc.A_DIM)
+		x += pid_w
+		put(app, yy, x, fit(user, user_w), user_w, p.uid == app.my_uid ? 0 : nc.A_DIM) // other users dim
+		x += user_w
 		cpu_attr := t.cpu_pct[r.idx] < 0 ? nc.A_DIM : attr_of(app, cpu_pair(t.cpu_pct[r.idx]))
-		put(app, yy, name_w, fit(cpu, cpu_w, true), cpu_w, cpu_attr)
-		put(app, yy, name_w + cpu_w, fit(mem, mem_w, true), mem_w, mem == "-" ? nc.A_DIM : 0)
-		put(app, yy, name_w + cpu_w + mem_w, fit(up, up_w, true), up_w, nc.A_DIM)
+		put(app, yy, x, fit(cpu, cpu_w, true), cpu_w, cpu_attr)
+		put(app, yy, x + cpu_w, fit(mem, mem_w, true), mem_w, mem == "-" ? nc.A_DIM : 0)
+		put(app, yy, x + cpu_w + mem_w, fit(up, up_w, true), up_w, nc.A_DIM)
 	}
 
 	if !has_detail {
@@ -243,7 +262,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 			tree = fmt.tprintf("%s %s %d of %d unread", tree, d, u, all.n)
 		}
 	}
-	text := fmt.tprintf("pid %d %s up %s%s %s %d %s %s ppid %d", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), tree, d, k, k == 1 ? "child" : "children", d, p.ppid)
+	text := fmt.tprintf("pid %d %s up %s%s %s %d %s %s ppid %d %s user %s", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), tree, d, k, k == 1 ? "child" : "children", d, p.ppid, d, user_name(&app.users, p.uid))
 	switch {
 	case p.ps:
 		text = fmt.tprintf("%s %s via ps: MEM is RSS, CPU over 5 s", text, d)

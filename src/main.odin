@@ -143,6 +143,9 @@ App :: struct {
 	ps_keys:     [dynamic]ptree.Key,
 	ps_next_ns:  i64, // when the next ps query may start
 	end:         End_State, // live only: K, ending one process
+	users:       User_Names, // owner names by UID, looked up once each
+	my_uid:      u32,
+	insp:        Inspector, // live only: i, details and open files of one process
 	tree:        ptree.Tree,
 	procs_ok:    bool, // the last process read succeeded
 	tree_h:      int, // tree rows shown at the last draw, for page keys
@@ -679,9 +682,11 @@ draw :: proc(app: ^App) {
 	if app.live {
 		if app.searching {
 			draw_prompt(app, rows - 1, cols)
+		} else if app.insp.open {
+			put(app, rows - 1, 0, inspector_footer(app), cols, nc.A_DIM)
 		} else if !draw_end_footer(app, rows - 1, cols) {
 			view := app.tree.flat ? "" : fmt.tprintf("%s fold  ", app.g.fold)
-			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  / search  %sq quit  K end process", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
+			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  i inspect  / search  %sq quit  K end process", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
 		}
 	} else {
 		put(app, 0, 0, fmt.tprintf("DEMO DATA %s fixture, not live", app.g.dot), cols, attr_of(app, .Warn))
@@ -716,6 +721,8 @@ draw :: proc(app: ^App) {
 	}
 	if app.live && app.searching {
 		draw_matches(app, body_y + used, body_h - used, cols)
+	} else if app.live && app.insp.open {
+		draw_inspector(app, body_y + used, body_h - used, cols)
 	} else if app.live {
 		draw_tree(app, body_y + used, body_h - used, cols)
 	} else {
@@ -735,6 +742,10 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		end_key(app, ch) // a K step is open: every key answers it, q included
 		return true
 	}
+	if app.insp.open {
+		inspector_key(app, ch) // q, esc, i: back; no list keys, no K
+		return true
+	}
 	switch ch {
 	case 'q', 'Q':
 		return false
@@ -752,6 +763,8 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		switch ch {
 		case 'K':
 			end_begin(app)
+		case 'i':
+			inspector_open(app)
 		case '/':
 			app.searching = true
 			ptree.search_set(t, &app.search, "")
@@ -939,6 +952,7 @@ main :: proc() {
 		home = os.get_env("HOME", context.allocator),
 	}
 	app.psq.fd = -1
+	app.my_uid = u32(posix.getuid())
 	end_init(&app)
 	app.psq.bin = PS_BIN
 	if bin := os.get_env("ZMON_PS_BIN", context.allocator); strings.has_prefix(bin, "/") {
@@ -996,6 +1010,8 @@ main :: proc() {
 	scan_stop(&scan) // q or a signal mid-scan: cancel, then join the workers
 	ps_destroy(&app.psq) // a running ps query is killed and reaped
 	end_destroy(&app) // and a running app helper
+	inspector_close(&app)
+	user_names_destroy(&app.users)
 	restore_terminal()
 	if quit_signal != .NONE {
 		os.exit(128 + int(quit_signal))
