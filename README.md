@@ -14,6 +14,18 @@ given.
 
 Needs Odin (tested with dev-2026-09) and Homebrew `ncurses` (6.6, keg-only).
 
+Install or update, so `zmon` runs from any folder:
+
+```sh
+~/Documents/projects/personal/zmon/install.sh   # -> ~/.local/bin/zmon
+```
+
+It builds first and replaces the installed copy only after the build and a `-version`
+run succeed, by an atomic rename (a running zmon keeps working; restart it to get the
+new build). No sudo, no shell config changes; it says so if the folder is not on
+`PATH`. `ZMON_INSTALL_DIR=/other/bin` installs elsewhere. The installed binary links
+Homebrew `ncurses`, so keep that installed.
+
 ```sh
 ./build.sh                          # -> build/zmon, linked to $(brew --prefix ncurses)/lib/libncursesw
 ./build/zmon                       # live CPU, memory, and process list
