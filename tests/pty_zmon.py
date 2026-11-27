@@ -1016,9 +1016,11 @@ def ps_fake_checks():
         c = sel_cells()
         log = ps_log(d)
         dt = float(log[1][2]) - float(log[0][2]) if len(log) >= 2 else 0
+        # dt is measured inside the fake ps, after its own start-up (which varies); zmon
+        # measures from its spawn, so allow 12%.
         want = 2.5 / dt * 100 if dt else 0
         record("psfake: second query 5 s later", 4.5 <= dt <= 6.2, f"{dt:.2f} s")
-        record("psfake: CPU = CPU time change / real interval", c is not None and c[1] != "-" and abs(float(c[1]) - want) <= 4, f"{c and c[1]} want {want:.1f}")
+        record("psfake: CPU = CPU time change / real interval", c is not None and c[1] != "-" and abs(float(c[1]) - want) <= max(4, want * 0.12), f"{c and c[1]} want {want:.1f}")
         record("psfake: detail says via ps, MEM is RSS", "via ps: MEM is RSS" in cap())
 
         set_mode(d, "garbage")  # bad output: a failed query; values stay until stale
@@ -1889,6 +1891,248 @@ def inspector_checks():
                 pass
 
 
+NET_C = r"""
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+// zqx-net DIR: loopback only. A TCP listener on 127.0.0.1, a TCP listener on [::1], a
+// client connected to the first (and the accepted side), a UDP socket bound to
+// 127.0.0.1 with no peer, a UDP socket connected to it, and a unix socket pair. Writes
+// "name port" lines to DIR/ports, then DIR/ready. SIGUSR1 closes the TCP client, the
+// accepted side, and the connected UDP socket, then writes DIR/closed.
+static volatile sig_atomic_t u1;
+static void h1(int s) { (void)s; u1 = 1; }
+static int port_of(int fd) {
+    struct sockaddr_storage a;
+    socklen_t n = sizeof a;
+    getsockname(fd, (struct sockaddr *)&a, &n);
+    return a.ss_family == AF_INET ? ntohs(((struct sockaddr_in *)&a)->sin_port) : ntohs(((struct sockaddr_in6 *)&a)->sin6_port);
+}
+int main(int argc, char **argv) {
+    char p[4096];
+    struct sockaddr_in lo = {.sin_len = sizeof lo, .sin_family = AF_INET};
+    lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int l4 = socket(AF_INET, SOCK_STREAM, 0);
+    bind(l4, (struct sockaddr *)&lo, sizeof lo);
+    listen(l4, 4);
+    struct sockaddr_in6 lo6 = {.sin6_len = sizeof lo6, .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    int l6 = socket(AF_INET6, SOCK_STREAM, 0);
+    bind(l6, (struct sockaddr *)&lo6, sizeof lo6);
+    listen(l6, 4);
+    struct sockaddr_in to = lo;
+    to.sin_port = htons(port_of(l4));
+    int cl = socket(AF_INET, SOCK_STREAM, 0);
+    connect(cl, (struct sockaddr *)&to, sizeof to);
+    int ac = accept(l4, 0, 0);
+    int ub = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(ub, (struct sockaddr *)&lo, sizeof lo);
+    struct sockaddr_in uto = lo;
+    uto.sin_port = htons(port_of(ub));
+    int uc = socket(AF_INET, SOCK_DGRAM, 0);
+    connect(uc, (struct sockaddr *)&uto, sizeof uto);
+    int sp[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, sp);
+    snprintf(p, sizeof p, "%s/ports", argv[1]);
+    FILE *f = fopen(p, "w");
+    fprintf(f, "l4 %d\nl6 %d\ncl %d\nub %d\nuc %d\n", port_of(l4), port_of(l6), port_of(cl), port_of(ub), port_of(uc));
+    fprintf(f, "fd_l4 %d\nfd_l6 %d\nfd_cl %d\nfd_ac %d\nfd_ub %d\nfd_uc %d\n", l4, l6, cl, ac, ub, uc);
+    fclose(f);
+    snprintf(p, sizeof p, "%s/ready", argv[1]);
+    close(open(p, O_WRONLY | O_CREAT, 0644));
+    signal(SIGUSR1, h1);
+    for (;;) {
+        pause();
+        if (u1) {
+            u1 = 0;
+            close(cl);
+            close(ac);
+            close(uc);
+            snprintf(p, sizeof p, "%s/closed", argv[1]);
+            close(open(p, O_WRONLY | O_CREAT, 0644));
+        }
+    }
+}
+"""
+
+
+def build_net():
+    d = os.path.join(OUT, "kids")
+    os.makedirs(d, exist_ok=True)
+    src = os.path.join(d, "net.c")
+    with open(src, "w") as f:
+        f.write(NET_C)
+    subprocess.run(["cc", "-o", os.path.join(d, "zqx-net"), src], check=True)
+    return os.path.join(d, "zqx-net")
+
+
+def wait_file(path, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and not os.path.exists(path):
+        time.sleep(0.05)
+    return os.path.exists(path)
+
+
+def net_rows(s):
+    """{(label, text)} rows of the network view at 100 cols (label column 13 wide)."""
+    out = []
+    for l in (s or "").splitlines():
+        m = re.match(r"^((?:tcp|udp|ip)(?:4|6|46) fd\d+) +(.*?)\s*$", l)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def net_checks():
+    """n in the inspector, on a disposable process with loopback sockets only."""
+    fx = build_net()
+    d = os.path.join(OUT, "net")
+    os.makedirs(d, exist_ok=True)
+    pre = f"'{fx}' '{d}' & echo $! > '{OUT}/netfx.pid'\n"
+    pfx = start(100, 40, "net", pre=pre)
+    pids = []
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        pid = read(f"{OUT}/netfx.pid")
+        pids.append(pid)
+        record("net: fixture ready", wait_file(os.path.join(d, "ready")))
+        ports = dict(l.split() for l in text(os.path.join(d, "ports")).splitlines())
+        P = {k: int(v) for k, v in ports.items()}
+        goto_pid(pid)
+        keys("i")
+        wait_for(lambda s: (t := insp_title(s)) is not None and "INSPECT" in t, timeout=3)
+        keys("n")
+        s = wait_for(lambda s: (t := net_title(s)) is not None and "snapshot" in t, timeout=3)
+        save("net-100x40", s if s is not None else cap())
+        t = net_title(s)
+        record("net: n opens the socket snapshot; title counts 2 listening, 2 connected, 2 UDP", t is not None and "· 2 listening · 2 connected · 2 UDP ·" in t, t)
+        rows = dict(net_rows(s))
+        lo4 = f"127.0.0.1:{P['l4']}"
+        record("net: TCP listener on 127.0.0.1, loopback only", rows.get(f"tcp4 fd{P['fd_l4']}") == f"{lo4}  loopback only", rows.get(f"tcp4 fd{P['fd_l4']}"))
+        record("net: TCP listener on [::1], IPv6, loopback only", rows.get(f"tcp6 fd{P['fd_l6']}") == f"[::1]:{P['l6']}  loopback only", rows.get(f"tcp6 fd{P['fd_l6']}"))
+        record("net: client and accepted side ESTABLISHED, numeric, both directions",
+               rows.get(f"tcp4 fd{P['fd_cl']}") == f"ESTABLISHED 127.0.0.1:{P['cl']} -> {lo4}"
+               and rows.get(f"tcp4 fd{P['fd_ac']}") == f"ESTABLISHED {lo4} -> 127.0.0.1:{P['cl']}", str([rows.get(f"tcp4 fd{P[k]}") for k in ("fd_cl", "fd_ac")]))
+        record("net: UDP bound, no peer (not a listener)", rows.get(f"udp4 fd{P['fd_ub']}") == f"127.0.0.1:{P['ub']}  no peer  loopback only", rows.get(f"udp4 fd{P['fd_ub']}"))
+        record("net: connected UDP shows its peer, no TCP state", rows.get(f"udp4 fd{P['fd_uc']}") == f"127.0.0.1:{P['uc']} -> 127.0.0.1:{P['ub']}", rows.get(f"udp4 fd{P['fd_uc']}"))
+        lines = (s or "").splitlines()
+        order = [l.split(" (")[0] for l in lines if re.match(r"^ *(TCP listening|TCP connections|UDP) \(\d+\)", l.strip())]
+        record("net: sections: listening, then connections, then UDP", [o.strip() for o in order] == ["TCP listening", "TCP connections", "UDP"], str(order))
+        record("net: the unix socket pair is counted, not listed", "also 2 local (unix) and 0 other sockets, not listed" in (s or ""))
+        os.kill(pid, signal.SIGUSR1)
+        wait_file(os.path.join(d, "closed"))
+        keys("r")
+        s = wait_for(lambda s: (t := net_title(s)) is not None and "· 2 listening · 0 connected · 1 UDP ·" in t, timeout=3)
+        save("net-after-close", s if s is not None else cap())
+        rows = dict(net_rows(s))
+        record("net: r after closing: connections and connected UDP gone, listeners stay", s is not None and f"tcp4 fd{P['fd_cl']}" not in rows and f"udp4 fd{P['fd_uc']}" not in rows and f"tcp4 fd{P['fd_l4']}" in rows, str(sorted(rows)))
+        keys("Escape")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and "INSPECT" in t, timeout=2)
+        record("net: esc goes back to details", s is not None)
+        keys("q")
+        # No sockets at all, and another user's process.
+        goto_pid(read(pfx + ".ppid"))  # the runner shell: no sockets
+        keys("i", "n")
+        s = wait_for(lambda s: "no sockets" in s or "no TCP or UDP sockets" in s, timeout=3)
+        record("net: a process without IP sockets says so", s is not None)
+        keys("q")
+        goto_pid(1)  # only the words are checked; this screen is not saved
+        keys("i", "n")
+        s = wait_for(lambda s: (t := net_title(s)) is not None and "snapshot" in t, timeout=3)
+        record("net: another user's process: permission denied, not 'no sockets'", s is not None and "permission denied (another user" in s and "no sockets" not in s)
+        keys("q")
+        resize(30, 20)
+        goto_pid(pid)
+        keys("i", "n")
+        s = wait_for(lambda s: net_title(s) is not None and f"tcp4 fd{P['fd_l4']}" in s, timeout=3)  # the title is cut here
+        save("net-30x20", s if s is not None else cap())
+        lines = (s or "").splitlines()
+        li = next((i for i, l in enumerate(lines) if l.startswith(f"tcp4 fd{P['fd_l4']}")), None)
+        record("net: 30 cols: label on its own row, the endpoint below, wrapped", li is not None and lines[li + 1].strip().startswith("127.0.0.1:"), "")
+        keys("q")
+        resize(100, 40)
+        keys("q")
+        code, same = exited(pfx)
+        record("net: q exits 0", code == "0" and same, f"exit={code}")
+    finally:
+        for p in pids:
+            try:
+                os.kill(p, 9)
+            except ProcessLookupError:
+                pass
+
+
+def net_title(s):
+    return next((l for l in (s or "").splitlines() if l.startswith("NETWORK ")), None)
+
+
+def slow_checks():
+    """A read that takes 2.5 s (ZMON_INSPECT_DELAY_MS): the UI keeps working, at most one
+    read runs, a stale result is dropped, and q quits at once."""
+    fx = build_insp()
+    d = os.path.join(OUT, "slow")
+    os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
+    pre = (f"'{fx}' normal '{d}' zqx-first & echo $! > '{OUT}/slow.a'\n"
+           f"'{fx}' normal '{d}' zqx-second & echo $! > '{OUT}/slow.b'\n")
+    pfx = start(100, 40, "slow", env="LANG=en_US.UTF-8 ZMON_INSPECT_DELAY_MS=2500", pre=pre)
+    pids = []
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        a, b = read(f"{OUT}/slow.a"), read(f"{OUT}/slow.b")
+        pids = [a, b]
+        goto_pid(a)
+        keys("i")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and "reading" in t, timeout=1)
+        record("slow: i shows 'reading' at once", s is not None, insp_title(s))
+        t0 = time.monotonic()
+        keys("Escape")
+        s = wait_for(lambda s: insp_title(s) is None and detail(s) is not None, timeout=1)
+        record("slow: esc during the read returns to the list at once", s is not None and time.monotonic() - t0 < 0.6, f"{time.monotonic() - t0:.2f} s")
+        before = detail(cap())
+        keys("j")
+        s = wait_for(lambda s: (x := detail(s)) is not None and before is not None and x[0] != before[0], timeout=1)
+        record("slow: navigation works while the read runs", s is not None)
+        n = threads(pfx)
+        record("slow: one worker thread (main + 1)", n == 2, str(n))
+        goto_pid(b)
+        keys("i")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and "waiting for an earlier read" in t, timeout=1)
+        record("slow: a new read waits for the running one", s is not None, insp_title(s))
+        keys("r", "r", "r")  # refresh presses while waiting: still one read at a time
+        time.sleep(0.3)
+        record("slow: refreshes do not add threads", threads(pfx) == 2, str(threads(pfx)))
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and "snapshot" in t, timeout=8)
+        save("slow-done", s if s is not None else cap())
+        record("slow: the second process's details arrive; the first (stale) read is dropped", s is not None and f"(pid {b})" in insp_title(s)
+               and insp_line(s, "arg 3") == "zqx-second" and "zqx-first" not in s, insp_title(s))
+        time.sleep(0.3)
+        record("slow: the worker is gone when idle", threads(pfx) == 1, str(threads(pfx)))
+        keys("f")
+        s = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("OPEN FILES") and "reading" in t, timeout=1)
+        keys("Escape")
+        s2 = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("INSPECT") and "snapshot" in t, timeout=1)
+        record("slow: esc from a files read shows the details at once", s is not None and s2 is not None)
+        keys("q")
+        keys("i")  # a read for the selected row, then quit during it
+        wait_for(lambda s: (t := insp_title(s)) is not None and "reading" in t, timeout=1)
+        t0 = time.monotonic()
+        keys("q", "q")
+        code, same = exited(pfx, timeout=3)
+        dt = time.monotonic() - t0
+        record("slow: q, q during a read exits 0 at once (the read is left)", code == "0" and same and dt < 1.0, f"exit={code} in {dt:.2f} s")
+    finally:
+        for p in pids:
+            try:
+                os.kill(p, 9)
+            except ProcessLookupError:
+                pass
+
+
 def main():
     setup()
 
@@ -1974,6 +2218,8 @@ def main():
     demo_end_check()
     column_checks()
     inspector_checks()
+    net_checks()
+    slow_checks()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

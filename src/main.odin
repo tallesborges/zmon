@@ -839,7 +839,7 @@ poll_timeout :: proc(app: ^App) -> c.int {
 		left := time.tick_diff(time.tick_now(), app.next_sample)
 		ms = max(0, int(math.ceil(time.duration_milliseconds(left))))
 	}
-	if scan_active(app.scan) || ps_active(&app.psq) || end_active(app) {
+	if scan_active(app.scan) || ps_active(&app.psq) || end_active(app) || insp_busy(app) {
 		ms = ms < 0 ? 100 : min(ms, 100) // also catches the ps timeout and its reaping
 	}
 	return c.int(ms)
@@ -855,6 +855,7 @@ run :: proc(app: ^App, wake_rd: posix.FD) {
 		posix.poll(&fds[0], 3, poll_timeout(app)) // EINTR: fall through
 		service_ps(app) // before sampling, so a finished query feeds this sample
 		service_end(app)
+		service_inspector(app)
 		if app.live && time.tick_diff(app.next_sample, time.tick_now()) >= 0 {
 			take_sample(app)
 			app.next_sample = time.tick_add(app.next_sample, SAMPLE_INTERVAL)
@@ -953,6 +954,11 @@ main :: proc() {
 	}
 	app.psq.fd = -1
 	app.my_uid = u32(posix.getuid())
+	insp_delay: time.Duration
+	if ms, ok := strconv.parse_int(os.get_env("ZMON_INSPECT_DELAY_MS", context.temp_allocator)); ok && ms > 0 {
+		insp_delay = time.Duration(ms) * time.Millisecond // test hook: a slow read
+	}
+	inspector_init(&app, insp_delay)
 	end_init(&app)
 	app.psq.bin = PS_BIN
 	if bin := os.get_env("ZMON_PS_BIN", context.allocator); strings.has_prefix(bin, "/") {
@@ -1010,7 +1016,7 @@ main :: proc() {
 	scan_stop(&scan) // q or a signal mid-scan: cancel, then join the workers
 	ps_destroy(&app.psq) // a running ps query is killed and reaped
 	end_destroy(&app) // and a running app helper
-	inspector_close(&app)
+	inspector_quit(&app)
 	user_names_destroy(&app.users)
 	restore_terminal()
 	if quit_signal != .NONE {

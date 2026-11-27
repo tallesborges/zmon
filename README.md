@@ -124,20 +124,28 @@ act as commands.
 `i` in the live list or tree shows one process in place of the list: its executable
 path, each argument on its own line (`arg 0`, `arg 1`, ...), working directory, parent,
 owner, PID, thread count (and how many are running), and cumulative CPU time (user +
-system since it started; not its age and not CPU %). `f` shows its open files. The
-selection stays where it was; `esc` goes back.
+system since it started; not its age and not CPU %). `f` shows its open files, `n` its
+network sockets. The selection stays where it was; `esc` goes back.
 
-| Key | Details | Open files |
-|-----|---------|------------|
-| `f` | show open files | - |
-| `r` | read the details again | read the open files again |
+| Key | Details | Open files / Network |
+|-----|---------|----------------------|
+| `f` | show open files | show open files |
+| `n` | show network | show network |
+| `r` | read again | read again |
 | `up`/`down`, `j`/`k`, `pgup`/`pgdn`, `g`/`G` | scroll | scroll |
 | `esc` | back to the list | back to the details |
 | `q`, `i` | back to the list | back to the list |
 
-- On demand, for that one process: read when you press `i`, `f`, or `r`, never for the
-  whole list and never in the background. The title says how old the snapshot is
-  (`snapshot 12s ago`); `r` reads it again. Nothing is written to disk.
+- On demand, for that one process: read when you press `i`, `f`, `n`, or `r`, never for
+  the whole list and never on a timer. The title says how old the snapshot is
+  (`snapshot 12s ago`) or that it is being read (`reading 1s...`); `r` reads it again.
+  Nothing is written to disk.
+- The reads run on one worker thread, so a call that stalls (say, on a hung network
+  volume) never blocks the UI: keys, `esc`, and `q` keep working. One read runs at a
+  time; a request made meanwhile waits (`waiting for an earlier read`), one per view.
+  A result is used only if it is still wanted (the inspector is open, on the same
+  process, with no newer request for that view); otherwise it is zeroed and dropped. A
+  read that never returns is left behind at quit; the process exit ends it.
 - Each snapshot is checked against the process's PID and start time before and after
   it is read. If it exited or its PID is now another process, nothing is shown
   (`it has exited; nothing read`). If it exits while the inspector is open, the title
@@ -153,6 +161,16 @@ selection stays where it was; `esc` goes back.
 - Open is not in use: a file can be open and idle. The `disk I/O` line is the whole
   process's disk reads and writes between two snapshots (`r` again to measure); macOS
   has no per-file counter.
+- Network: the socket fds from the same fd list, then `PROC_PIDFDSOCKETINFO` for each:
+  local OS state only. Nothing is sent, opened, scanned, or resolved (no DNS); addresses
+  stay numeric. Three groups: `TCP listening` (with `loopback only` or `all
+  interfaces`), `TCP connections` (state and both endpoints, `ESTABLISHED
+  127.0.0.1:51320 -> 127.0.0.1:51318`), and `UDP` (bound, with its peer only when it is
+  connected, else `no peer`; never counted as listening or as a session). IPv4 and IPv6
+  (`tcp4`, `tcp6`, `tcp46` for an IPv6 socket that also takes IPv4; `[::1]:port`). Unix
+  and other sockets are counted, not listed. `no sockets`, `no TCP or UDP sockets`,
+  `permission denied`, `N of M sockets could not be read`, and the 1,024-fd cap are
+  told apart.
 - Threads and CPU time: `PROC_PIDTASKINFO`. Another user's process refuses it: threads
   show `unavailable: permission denied (another user's process)`, never 0, and CPU time
   comes from the last ps fallback sample of that same process, with its age (`via ps,
@@ -474,6 +492,11 @@ and an unreadable group as `-`. With the real `/bin/ps`: launchd (root) getting 
 RSS within 2 queries, its RSS within 10% of `/bin/ps`, WindowServer via ps, zmon itself
 staying native, and PID 0 staying `-` and `no access`.
 
+`inspect` tests also cover addresses (IPv4, IPv6 short forms, v4-mapped, loopback and
+wildcard scopes), TCP state names, the network grouping (listeners, connections, UDP
+with and without a peer, dual-stack, unix counts, unread sockets), and its empty, denied,
+and capped cases.
+
 `inspect` tests: arguments parsed without the environment that follows them, 64-argument
 and short-buffer cases, bad buffers, text cleaning (escape sequences, C1, bidirectional
 controls, invalid UTF-8, never splitting a character), line and byte caps, zeroed text
@@ -495,6 +518,18 @@ CPU time via ps; its details are not saved), the 24-column layout, and `i` as se
 text. Columns: PID and USER on every visible row matching `ps`, `root` for launchd, the
 WindowServer user, and which columns remain at 100, 60, 40, 30, and 24 columns and in
 the tree at 60.
+
+Network, on a disposable process with loopback sockets only (TCP listeners on 127.0.0.1
+and `[::1]`, a client connected to the first and the accepted side, a UDP socket bound
+with no peer, a UDP socket connected to it, and a unix socket pair): the title counts,
+each row against the ports the fixture reports, the section order, the unix pair counted
+and not listed, `r` after the fixture closes its connections (they and the connected UDP
+gone, listeners kept), `esc` to details, a process with no IP sockets, another user's
+process denied (not `no sockets`), and the 30-column layout. Slow reads, with
+`ZMON_INSPECT_DELAY_MS=2500` (a test hook that makes each read wait): `reading` at once,
+`esc` and navigation during the read, one worker thread, a new read waiting, refreshes
+not adding threads, the stale first read dropped and the second process shown, the
+worker gone when idle, `esc` from a files read, and `q` during a read exiting at once.
 
 `endproc` tests: each check (gone, zombie, PID reused, PID 0 and 1, zmon, its ancestors,
 each of the three UIDs, unreadable path, system path) and the system path list.
@@ -521,8 +556,8 @@ Python walk. It checks progress, 4 workers, navigation during a scan (on `--demo
 the `x cancel` hint, `c` not cancelling, `x` cancelling with frozen partial counts,
 restart, and `q`/`ctrl-c` mid-scan. `taskpolicy -a`
 matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZMON_BIN`
-to test another build. Test hook: `ZMON_PS_BIN=/abs/path` runs that program instead of
-`/bin/ps`.
+to test another build. Test hooks: `ZMON_PS_BIN=/abs/path` runs that program instead of
+`/bin/ps`; `ZMON_INSPECT_DELAY_MS=N` makes each inspector read wait N ms.
 
 ## Notes
 
@@ -540,10 +575,12 @@ to test another build. Test hook: `ZMON_PS_BIN=/abs/path` runs that program inst
 - Homebrew ncurses reads terminfo from `~/.terminfo` and its own share dir, not
   `/usr/share/terminfo`.
 
-- Inspector limits: a snapshot is a few system calls on the main thread, bounded by the
-  caps (1,100 open files took about 10 ms from key to screen). A path on a hung network
-  volume could still make one of them slow. Thread names, per-thread CPU, and files of
-  another user's processes are not shown.
+- Inspector limits: a read that stalls holds the one worker, so later reads wait behind
+  it until it returns (the UI stays usable, and the title says it is waiting). Thread
+  names, per-thread CPU, and the files and sockets of another user's processes are not
+  shown. A socket's traffic is not shown: open is not in use there either. The
+  wildcard (`all interfaces`) case is tested with synthetic data only, so the tests never
+  listen beyond loopback.
 - End-process limits: macOS has no handle for a process, so a PID can be reused between
   the last check and the signal (a window of microseconds after a fresh `sysctl`
   reading). An app that is busy may take a while to answer its quit request; zmon waits
