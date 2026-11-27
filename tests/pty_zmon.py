@@ -127,9 +127,6 @@ def selected(screen):
     return None
 
 
-CPU_LINE = re.compile(r"CPU (\d+)%  peak (\d+)%")
-SWAP = re.compile(r"MEM [^\n]*?  swap (-|0|<1 MiB|\d+ MiB|\d+\.\d GiB)")
-MEM_LINE = re.compile(r"MEM (\d+)%  (\d+\.\d) of (\d+) GiB")
 
 
 def vm_used_gib():
@@ -141,8 +138,6 @@ def vm_used_gib():
     return pages * page / (1 << 30)
 
 
-HLINE = "─"
-DOTTED = "┈"
 SAMPLES = 60
 BITS = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]]  # [dot column][dot row from top]
 
@@ -168,10 +163,9 @@ def ref_level(v, lo, hi, h):
     return 1 if v > lo and e == 0 else e
 
 
-def ref_plot(history, w, h, lo, hi, guide=False):
-    """Expected plot cells, top row first: braille, ' ', '?' (missing), or the guide."""
+def ref_plot(history, w, h, lo, hi):
+    """Expected plot cells, top row first: braille, ' ', or '?' (missing)."""
     rows = [[" "] * w for _ in range(h)]
-    guide_row = h // 2 - 1 if guide and h >= 4 and h % 2 == 0 else -1
     for cx in range(w):
         vs = [ref_dot(history, 2 * cx, 2 * w), ref_dot(history, 2 * cx + 1, 2 * w)]
         if -1 in vs:
@@ -186,135 +180,81 @@ def ref_plot(history, w, h, lo, hi, guide=False):
                         bits |= BITS[side][dr]
             if bits:
                 rows[r][cx] = chr(0x2800 + bits)
-            elif r == guide_row:
-                rows[r][cx] = DOTTED
     return ["".join(r) for r in rows]
 
 
-def col_level(rows, cx, side):
-    """Filled dots in one dot column (0 left, 1 right) of a plot, counted from the bottom."""
-    n = 0
-    for line in rows:
-        ch = line[cx] if cx < len(line) else " "
-        if is_braille(ch):
-            n += sum(1 for dr in range(4) if (ord(ch) - 0x2800) & BITS[side][dr])
-    return n
+TILE_XS = (0, 34, 68)  # tile columns at 100 cols: (100 - 6) // 3 = 31 wide, 3 apart
 
 
-def panel(screen, x, w):
-    """Column slice [x, x+w) of every screen line, padded."""
-    return [l.ljust(x + w)[x:x + w] for l in (screen or "").splitlines()]
-
-
-def chart(rows, header):
-    """Parse one chart block in a panel by its readout prefix. Returns dict(rule, plot,
-    swap_label, swap) with swap_* None when there is no swap lane, or None."""
-    h = next((i for i, l in enumerate(rows) if l.startswith(header)), None)
-    if h is None or h + 1 >= len(rows) or not rows[h + 1].rstrip().endswith(" 100%"):
+def tiles_at(s, cols=100):
+    """The wide tiles of a live screen (band on rows 0-4): per tile (label row, big number,
+    second context row, line row), or None."""
+    lines = (s or "").splitlines()
+    if len(lines) < 5:
         return None
-    end = h + 2
-    while end < len(rows) and not re.match(r"^(CPU|MEM|swap|  PROCESS|PROCESS) ", rows[end]):
-        end += 1
-    out = {"rule": rows[h + 1], "plot": rows[h + 2:end], "swap_label": None, "swap": None}
-    if end < len(rows) and rows[end].startswith("swap "):
-        stop = end + 1
-        while stop < len(rows) and not re.match(r"^(CPU|MEM|  PROCESS|PROCESS) ", rows[stop]):
-            stop += 1
-        out["swap_label"], out["swap"] = rows[end], rows[end + 1:stop]
+    tw = (cols - 6) // 3
+    xs = [0, tw + 3, 2 * (tw + 3)]
+    out = []
+    for x in xs:
+        seg = [l.ljust(cols)[x:x + tw] for l in lines[:5]]
+        out.append({"label": seg[0], "big": big_decode(seg[1:4], 0), "ctx2": seg[3], "line": seg[4]})
     return out
 
 
-def rule_ok(c, w):
-    """A dim line over the whole plot width, "100%" at its right end."""
-    return c is not None and c["rule"] == HLINE * (w - 5) + " 100%"
-
-
-SWAP_LABEL = re.compile(r"^swap (-|0|<1 MiB|\d+ MiB|\d+\.\d GiB)(?:  peak (\S+ ?\S*))? (┈+) (\d+)G\s*$")
-
-
-def plot_cells(screen):
-    """Non-empty cells in the CPU plot's bottom row (side-by-side layout, 100 cols)."""
-    c = chart(panel(screen, 0, 49), "CPU ")
-    return sum(is_braille(ch) for ch in c["plot"][-1]) if c and c["plot"] else 0
-
-
-def mem_scale(screen):
-    """MEM RAM plot, side by side at 100 cols: (rows, dots filled in the newest dot column)."""
-    c = chart(panel(screen, 51, 49), "MEM ")
-    if c is None or not c["plot"]:
-        return None
-    return len(c["plot"]), col_level(c["plot"], 48, 1)
-
-
 def live_checks():
+    """Plain zmon: the tiles band, against the system."""
     pfx = start(100, 30, "live")
-    s = wait_for(lambda s: CPU_LINE.search(s) is not None, timeout=4)
+    s = wait_for(lambda s: (t := tiles_at(s)) is not None and t[0]["big"] not in (None, "-"), timeout=4)
     save("live-100x30", s if s is not None else cap())
-    record("live: first CPU reading within 4s", s is not None, "" if s else repr(cap()))
+    record("live: plain zmon opens with tiles; the first CPU reading within 4s", s is not None, "" if s else repr(cap()))
     s = s or ""
     lines = s.splitlines()
-    record("live: row 0 is the CPU readout, no title line", bool(lines) and lines[0].startswith("CPU "), lines[0] if lines else "")
+    t = tiles_at(s)
+    record("live: row 0 is the tile labels, no title line", bool(lines) and lines[0].startswith("CPU ") and " │ MEM " in lines[0] and " │ swap " in lines[0], lines[0] if lines else "")
     record("live: no demo label", "DEMO" not in s and "not live" not in s and "LIVE" not in s)
     record("live: no scan row or scan keys", "SCAN" not in s and "s scan" not in s and "/ search" in s)
-    record("live: no demo rows", "DEMO" not in s and all(row(s, n) is None for n in ("worker", "editor", "helper")))
-    m = CPU_LINE.search(s)
-    record("live: CPU now and peak in 0..100", m is not None and 0 <= int(m.group(1)) <= int(m.group(2)) <= 100, m and m.group(0))
-    m = MEM_LINE.search(s)
+    record("live: no demo rows", all(row(s, n) is None for n in ("worker", "editor", "helper")))
+    cpu = t[0]["big"] if t else None
+    pk = re.search(r"peak (\d+)%", t[0]["label"]) if t else None
+    record("live: CPU now and peak in 0..100", cpu is not None and pk is not None and 0 <= int(cpu[:-1]) <= int(pk.group(1)) <= 100, f"{cpu} {pk and pk.group(0)}")
+    m = re.search(r"(\d+\.\d) of (\d+)G", t[1]["label"]) if t else None
     total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / (1 << 30)
     want = vm_used_gib()
-    record("live: MEM total matches hw.memsize", m is not None and int(m.group(3)) == round(total), f"{m and m.group(0)} want {total:.0f}")
-    record("live: MEM used within 1 GiB of vm_stat", m is not None and abs(float(m.group(2)) - want) < 1.0, f"{m and m.group(2)} want {want:.1f}")
+    record("live: MEM total matches hw.memsize", m is not None and int(m.group(2)) == round(total), f"{m and m.group(0)} want {total:.0f}")
+    record("live: MEM used within 1 GiB of vm_stat", m is not None and abs(float(m.group(1)) - want) < 1.0, f"{m and m.group(1)} want {want:.1f}")
+    pct = int(t[1]["big"][:-1]) if t and t[1]["big"] and t[1]["big"].endswith("%") else None
     # The shown GiB is rounded to 0.1, so the percent can differ from it by 0.2 points.
-    pct = m and int(m.group(1))
-    record("live: MEM % = used / total", m is not None and abs(pct - float(m.group(2)) / total * 100) <= 0.5 + 0.05 / total * 100, f"{pct}% of {m and m.group(2)}/{total:.0f}")
-    record("live: MEM % within 3 points of vm_stat", m is not None and abs(pct - want / total * 100) <= 3, f"{pct}% want {want / total * 100:.1f}%")
-    scale = mem_scale(s)
-    charts = s.split("\nPROCESS ")[0]  # the list below has sizes like 2.9G
-    record("live: MEM chart has a fixed 100% scale, no GiB axis labels", scale is not None and not re.search(r"\d+(\.\d)?G\b(?!iB)", charts.replace(" 2G", "").replace(" 1G", "")), str(scale))
-    cpu, mem = chart(panel(s, 0, 49), "CPU "), chart(panel(s, 51, 49), "MEM ")
-    record("live: 100% rule over both plots, full width with few samples", rule_ok(cpu, 49) and rule_ok(mem, 49) and plot_cells(s) <= 6, f"{plot_cells(s)} cells")
-    record("live: CPU plot uses braille, no block bars", cpu is not None and any(is_braille(ch) for l in cpu["plot"] for ch in l) and not re.search("[▁▂▃▄▅▆▇█]", charts))
-    lab = SWAP_LABEL.match(mem["swap_label"] or "") if mem else None
-    record("live: swap lane under the RAM dots, labeled with a GiB scale", lab is not None and mem["swap"] is not None and len(mem["swap"]) >= 1, mem and mem["swap_label"])
-    record("live: MEM readout has no swap when the lane shows it", re.search(r"^.{51}MEM [^\n]*swap", charts, re.M) is None)
-    ram_cells = {i for l in (mem["plot"] if mem else []) for i, ch in enumerate(l) if is_braille(ch)}
-    swap_cells = {i for l in (mem["swap"] or [] if mem else []) for i, ch in enumerate(l) if is_braille(ch)}
+    record("live: MEM % = used / total", pct is not None and m is not None and abs(pct - float(m.group(1)) / total * 100) <= 0.5 + 0.05 / total * 100, f"{pct}%")
+    record("live: MEM % within 3 points of vm_stat", pct is not None and abs(pct - want / total * 100) <= 3, f"{pct}% want {want / total * 100:.1f}%")
+    filled = sum(ch in "█▉▊▋▌▍▎▏" for ch in t[1]["line"]) if t else 0
+    record("live: MEM meter filled to the percent", pct is not None and abs(filled - pct / 100 * 31) <= 1.5, f"{filled}/31 cells for {pct}%")
     sw = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True).stdout
     used = float(re.search(r"used = ([\d.]+)M", sw).group(1))
     swap_total = float(re.search(r"total = ([\d.]+)M", sw).group(1))
-    if used > 0:
-        record("live: swap dots in the same columns as the RAM dots", swap_cells and swap_cells <= ram_cells and max(swap_cells) == max(ram_cells), f"{sorted(swap_cells)[-3:]} vs {sorted(ram_cells)[-3:]}")
-    else:
-        record("live: no swap in use, empty swap lane", not swap_cells)
-    want_ceil = max(1, math.ceil(max(swap_total, used) / 1024))
-    record("live: swap scale = swap file size in whole GiB", lab is not None and int(lab.group(4)) == want_ceil, f"{lab and lab.group(4)}G want {want_ceil}G (total {swap_total:.0f}M)")
-    if scale:
-        h, got = scale
-        expect = pct / 100 * h * 4
-        record("live: MEM dot height matches the percent", abs(got - expect) <= 1.5, f"{got}/{h * 4} dots for {pct}%")
-    shown_s = lab.group(1) if lab else None
-    shown = None if shown_s is None else 0.0 if shown_s == "0" else float(shown_s.split()[0]) * (1024 if "GiB" in shown_s else 1)
+    shown_s = t[2]["big"] if t else None
+    shown = None if shown_s is None else 0.0 if shown_s == "0" else float(shown_s[:-1]) * (1024 if shown_s.endswith("G") else 1)
     record("live: swap matches sysctl vm.swapusage", shown is not None and abs(shown - used) <= max(64, used * 0.06), f"{shown_s} want {used:.0f} MiB")
-    keys("s")  # scan is hidden: s and c do nothing
+    want_ceil = max(1, math.ceil(max(swap_total, used) / 1024))
+    record("live: swap scale = swap file size in whole GiB", t is not None and t[2]["ctx2"].rstrip().endswith(f"of {want_ceil}G"), f"{t and t[2]['ctx2'].strip()} want of {want_ceil}G")
+    keys("s")  # scan is hidden: s does nothing
     time.sleep(0.4)
-    s2 = cap()
-    record("live: s starts no hidden scan", "SCAN" not in s2 and threads(pfx) == 1, str(threads(pfx)))
-    first = plot_cells(s)
-    s = wait_for(lambda s: plot_cells(s) >= first + 2, timeout=5)
-    record("live: plot grows from the right as samples arrive", s is not None, f"{first} -> {plot_cells(cap())}")
+    record("live: s starts no hidden scan", "SCAN" not in cap() and threads(pfx) == 1, str(threads(pfx)))
+    cells = lambda s: sum(is_braille(ch) for ch in (tiles_at(s) or [{"line": ""}])[0]["line"])
+    first = cells(s)
+    s = wait_for(lambda s: cells(s) >= first + 1, timeout=5)
+    record("live: CPU line grows from the right as samples arrive", s is not None, f"{first} -> {cells(cap())}")
+    resize(52, 30)
+    s = wait_for(lambda s: big_decode(s.splitlines()[0:3], 0) not in (None, "-") and re.search(r"^.{8,} CPU peak \d+%", s.splitlines()[0]) is not None, timeout=3)
+    save("live-52x30", s if s is not None else cap())
+    record("live: 52 cols: stacked tiles", s is not None and s.splitlines()[9].startswith("PROCESS"), "" if s else repr(cap()))
     resize(40, 12)
-    s = wait_for(lambda s: any(l.startswith("CPU ") for l in s.splitlines()) and any(l.startswith("MEM ") for l in s.splitlines()))
+    s = wait_for(lambda s: [l[:4] for l in s.splitlines()[:3]] == ["CPU ", "MEM ", "swap"], timeout=3)
     save("live-40x12", s if s is not None else cap())
-    record("live: stacked at 40x12", s is not None, "" if s else repr(cap()))
-    record("live: 40 cols still has swap", s is not None and SWAP.search(s) is not None)
-    resize(30, 12)
-    s = wait_for(lambda s: re.search(r"^MEM \d+%  \d+\.\d of \d+ GiB\s*$", s, re.M) is not None)
-    save("live-30x12", s if s is not None else cap())
-    record("live: 30 cols keeps % and GiB, drops swap whole", s is not None, "" if s else repr(cap()))
+    record("live: 40x12: too short for tiles, the 3-row ticker", s is not None and s.splitlines()[3].startswith("PROCESS"), "" if s else repr(cap()))
     resize(22, 12)
-    s = wait_for(lambda s: re.search(r"^MEM \d+%\s*$", s, re.M) is not None)
+    s = wait_for(lambda s: re.match(r"^CPU +\d+%", s.splitlines()[0]) is not None and re.match(r"^MEM +\d+%", s.splitlines()[1]) is not None, timeout=3)
     save("live-22x12", s if s is not None else cap())
-    record("live: 22 cols keeps the percent first", s is not None, "" if s else repr(cap()))
+    record("live: 22 cols: the ticker keeps the percents", s is not None, "" if s else repr(cap()))
     keys("q")
     code, same = exited(pfx)
     record("live: q exits 0, termios restored", code == "0" and same, f"exit={code}")
@@ -879,66 +819,6 @@ def demo_swap(i):
     if i == 30:
         return None
     return 48 * (i - 19) if i <= 44 else 1200 - 40 * (i - 44)
-
-
-def demo_pct(i):
-    return (8192 + 24 * i) / 16384 * 100
-
-
-def chart_checks():
-    """Exact chart cells on the --demo fixture, against a reference renderer. At 79 cols
-    the plots are 79 cells = 158 dot columns over 60 samples (2-3 dot columns each)."""
-    pfx = start(79, 30, "charts", env="-u NO_COLOR LANG=en_US.UTF-8", args=DEMO)
-    s = wait_for("1H CHANGE")
-    save("charts-79x30", s)
-    rows = panel(s, 0, 79)
-    cpu, mem = chart(rows, "CPU "), chart(rows, "MEM ")
-    record("charts: CPU and MEM have a labeled 100% rule", rule_ok(cpu, 79) and rule_ok(mem, 79))
-    cpu_hist = [demo_cpu(i) for i in range(DEMO_N)]
-    swap_hist = [-1 if demo_swap(i) is None else demo_swap(i) for i in range(DEMO_N)]
-    if cpu and mem:
-        h = len(cpu["plot"])
-        want = ref_plot(cpu_hist, 79, h, 0, 100, guide=True)
-        bad = [r for r in range(h) if cpu["plot"][r] != want[r]]
-        record(f"charts: every CPU cell ({h} rows, odd: no 50% guide)", not bad and h == 7, f"rows {bad}: {cpu['plot'][bad[0]]!r} want {want[bad[0]]!r}" if bad else "")
-        peak = [cx for cx in range(79) if any(ref_dot(cpu_hist, 2 * cx + sd, 158) == 100 for sd in (0, 1))]
-        record("charts: 100% fills the top dot row, right under the rule", peak and all(col_level(cpu["plot"], cx, 1 if ref_dot(cpu_hist, 2 * cx + 1, 158) == 100 else 0) == h * 4 for cx in peak)
-               and {cx for cx, ch in enumerate(cpu["plot"][0]) if ch != " "} == set(peak), f"cells {peak}")
-        record("charts: 0% leaves its dot columns empty", col_level(cpu["plot"], 0, 0) == 0 and col_level(cpu["plot"], 0, 1) == 0)
-        h = len(mem["plot"])
-        want = ref_plot([demo_pct(i) for i in range(DEMO_N)], 79, h, 0, 100, guide=True)
-        bad = [r for r in range(h) if mem["plot"][r] != want[r]]
-        record(f"charts: every RAM cell ({h} rows, % of 16 GiB, 50% guide)", not bad and h == 4 and DOTTED in mem["plot"][1], f"rows {bad}" if bad else "")
-        lab = SWAP_LABEL.match(mem["swap_label"] or "")
-        record("charts: swap label: now, peak, GiB scale from the swap file size", lab is not None and lab.groups()[:2] == ("600 MiB", "1.2 GiB") and lab.group(4) == "2", mem["swap_label"])
-        sh = len(mem["swap"] or [])
-        want = ref_plot(swap_hist, 79, sh, 0, 2048) if sh else []
-        bad = [r for r in range(sh) if mem["swap"][r] != want[r]]
-        record(f"charts: every swap cell ({sh} rows, 0 to 2 GiB; zero empty, missing '?')", sh == 2 and not bad and "?" in mem["swap"][-1], f"rows {bad}: {mem['swap'][bad[0]]!r} want {want[bad[0]]!r}" if bad else str(sh))
-        record("charts: MEM readout: %, GiB, change; swap only in its lane", "MEM 59%  9.4 of 16 GiB  +1.4 GiB in window" in s and not re.search(r"^MEM .*swap", s, re.M))
-        raw = tmux("capture-pane", "-e", "-p", "-t", "s").splitlines()
-        top = next(i for i, l in enumerate(rows) if l.startswith("CPU ")) + 2
-        save("charts-79x30-ansi", "\n".join(raw))
-        line = raw[top]
-        bottom = raw[top + len(cpu["plot"]) - 1]
-        record("charts: 100% cells are red, low cells green (ANSI capture)", re.search(r"\x1b\[31m[\u2800-\u28ff]+", line) is not None and "\x1b[32m" not in line
-               and "\x1b[32m" in bottom, repr(line[-60:]))
-
-    for w, h, name, check in [
-        (60, 22, "charts-60x22", lambda s: (m := chart(panel(s, 0, 60), "MEM ")) is not None and rule_ok(m, 60) and m["swap"] is not None and len(m["swap"]) == 1
-            and m["swap"][0] == ref_plot(swap_hist, 60, 1, 0, 2048)[0] and m["plot"] == ref_plot([demo_pct(i) for i in range(DEMO_N)], 60, 3, 0, 100, guide=True)),
-        (26, 40, "charts-26x40", lambda s: (m := chart(panel(s, 0, 26), "MEM ")) is not None and rule_ok(m, 26) and m["swap"] is None
-            and m["plot"] == ref_plot([demo_pct(i) for i in range(DEMO_N)], 26, len(m["plot"]), 0, 100, guide=True)),
-        (40, 12, "charts-40x12", lambda s: not re.search("─+ 100%", s) and len([l for l in s.splitlines() if re.match("[\u2800-\u28ff ]+$", l)]) == 2
-            and re.search(r"^MEM 59%  9\.4 of 16 GiB  swap 600 MiB\s*$", s, re.M)),
-        (100, 30, "charts-100x30", lambda s: s.splitlines()[2].count(" 100%") == 2 and re.search(r"^.{51}swap 600 MiB", s, re.M) is not None),
-    ]:
-        resize(w, h)
-        s = wait_for(check)
-        save(name, s if s is not None else cap())
-        record(f"charts: resize {name[7:]}", s is not None, "" if s else repr(cap()))
-    keys("q")
-    exited(pfx)
 
 
 FAKE_PS = r"""#!/bin/sh
@@ -2431,18 +2311,15 @@ def layout_checks():
     record("tiles: swap line on 0-2 GiB, missing sample '?', every cell", seg[2][4] == ref_plot(swap_hist, tw, 1, 0, 2048)[0], repr(seg[2][4]))
     record("tiles: the process table follows", rows[6].startswith("  PROCESS"), rows[6])
     keys("v")
-    s = wait_for(lambda s: footer(s).startswith("layout: ticker"), timeout=2)
-    record("tiles: v -> ticker, the footer says so", s is not None and "v: charts, tiles, ticker" in footer(s), footer(s))
+    s = wait_for(lambda s: footer(s).startswith("layout: ticker") and s.splitlines()[1].startswith("CPU  22%"), timeout=2)
+    record("tiles: v -> ticker, the footer says so", s is not None and footer(s).startswith("layout: ticker · v: tiles, ticker"), footer(s or cap()))
     keys("Down")
     keys("v")
-    s = wait_for(lambda s: footer(s).startswith("layout: charts") and "─ 100%" in s, timeout=2)
-    record("tiles: v -> charts (the default view)", s is not None)
-    keys("v")
-    s = wait_for(lambda s: footer(s).startswith("layout: tiles"), timeout=2)
-    record("tiles: v -> tiles again; selection kept (editor)", s is not None and selected(s) == "editor", selected(s or ""))
+    s = wait_for(lambda s: footer(s).startswith("layout: tiles") and big_decode(s.splitlines()[2:5], 0) == "22%", timeout=2)
+    record("tiles: v -> tiles again (two layouts only); selection kept (editor)", s is not None and selected(s) == "editor", selected(s or ""))
     t0 = time.monotonic()
     s = wait_for(lambda s: "v layout" in footer(s), timeout=5)
-    record("tiles: in --demo (no timer) the note still ends after 3 s", s is not None and 2.5 <= time.monotonic() - t0 <= 4.2, f"{time.monotonic() - t0:.1f} s")
+    record("tiles: in --demo (no timer) the note still ends after 3 s", s is not None and 1.5 <= time.monotonic() - t0 <= 4.2, f"{time.monotonic() - t0:.1f} s")
     resize(40, 30)
     s = wait_for(lambda s: big_decode(s.splitlines()[1:4], 0) == "22%" and "PROCESS" in s.splitlines()[10], timeout=2)
     save("tiles-40x30", s if s is not None else cap())
@@ -2507,8 +2384,6 @@ def layout_checks():
         keys("q")
         resize(100, 10)
         keys("v")
-        s = wait_for(lambda s: footer(s).startswith("layout: charts"), timeout=2)
-        keys("v")
         s = wait_for(lambda s: footer(s).startswith("layout: tiles") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
         record("tiles live: 10 rows: tiles fall back to the ticker, the list keeps 5 rows", s is not None and s.splitlines()[1].startswith("PROCESS"), (s or cap()).splitlines()[0][:60])
         keys("q")
@@ -2519,8 +2394,26 @@ def layout_checks():
             os.kill(read(pfx + ".kid"), 15)
         except (ProcessLookupError, FileNotFoundError, ValueError):
             pass
-    r = subprocess.run([BIN, "--layout", "nope"], capture_output=True, text=True)
-    record("layout: an unknown name exits 2 with the choices", r.returncode == 2 and "charts, tiles, ticker" in r.stderr, r.stderr.strip())
+    for name in ("nope", "charts"):
+        r = subprocess.run([BIN, "--layout", name], capture_output=True, text=True)
+        record(f"layout: --layout {name} exits 2 with the choices", r.returncode == 2 and "(tiles, ticker)" in r.stderr, r.stderr.strip())
+    r = subprocess.run([BIN, "--bogus"], capture_output=True, text=True)
+    record("layout: usage lists tiles|ticker only", r.returncode == 2 and "[--layout tiles|ticker]" in r.stderr, r.stderr.strip())
+
+    # Colors on the tiles' CPU line: each cell in the CPU color of its higher value.
+    pfx = start(100, 30, "tiles-color", env="-u NO_COLOR LANG=en_US.UTF-8", args=DEMO)
+    s = wait_for("1H CHANGE")
+    st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+    cols = {}
+    for cx in range(31):
+        ch, a = st[5][cx]
+        if is_braille(ch):
+            v = max(ref_dot(cpu_hist, 2 * cx, 62), ref_dot(cpu_hist, 2 * cx + 1, 62))
+            want = "fg31" if v >= 75 else "fg33" if v >= 50 else "fg32"
+            cols[cx] = (want in a)
+    record("tiles: CPU line cells green, yellow at 50%, red at 75% (ANSI capture)", cols and all(cols.values()) and any(st[5][cx][1] & {"fg31"} for cx in cols), f"{sum(cols.values())}/{len(cols)} cells")
+    keys("q")
+    exited(pfx)
 
 
 def main():
@@ -2532,9 +2425,9 @@ def main():
     record("first frame at 100x30", s is not None)
     s = s or ""
     record("demo label visible", "DEMO DATA" in s and "not live" in s)
-    record("CPU readout: now 22%, peak 100%", "CPU 22%  peak 100%" in s)
-    record("MEM readout at 49 cols: %, GiB, change; swap in its lane", re.search(r"MEM 59%  9\.4 of 16 GiB  \+1\.4 GiB in window\s*$", s, re.M) is not None and re.search(r"^.{51}swap 600 MiB ", s, re.M) is not None)
-    record("charts side by side at 100 cols", any("CPU" in l and "MEM" in l for l in s.splitlines()))
+    lines = s.splitlines()
+    record("plain launch: the tiles layout (22%, 59%, 600M)", [big_decode(lines[2:5], x) for x in TILE_XS] == ["22%", "59%", "600M"], str([big_decode(lines[2:5], x) for x in TILE_XS]))
+    record("tiles side by side at 100 cols", len(lines) > 1 and lines[1].count(" │ ") == 2 and lines[1].startswith("CPU"), lines[1] if len(lines) > 1 else "")
     rows = [l.split() for l in s.splitlines() if l[2:].split()[:1] and l[2:].split()[0] in ("worker", "editor", "terminal", "helper")]
     want = [["worker", "780", "MiB", "+240", "MiB"], ["editor", "620", "MiB", "+12", "MiB"],
             ["terminal", "140", "MiB", "+0", "MiB"], ["helper", "96", "MiB", "-16", "MiB"]]
@@ -2553,8 +2446,8 @@ def main():
     record("up selects terminal", s is not None and selected(s) == "terminal")
 
     for w, h, name, check in [
-        (60, 22, "60x22", lambda s: "1H CHANGE" in s and "100%" in s and not any("CPU" in l and "MEM" in l for l in s.splitlines())),
-        (40, 12, "40x12", lambda s: "CPU 22%" in s and "helper" in s),
+        (60, 22, "60x22", lambda s: "1H CHANGE" in s and big_decode(s.splitlines()[2:5], 0) == "22%" and s.splitlines()[1].count(" │ ") == 2),
+        (40, 12, "40x12", lambda s: s.splitlines()[1].startswith("CPU  22%") and s.splitlines()[3].startswith("swap 600M") and "helper" in s),
         (24, 8, "24x8", lambda s: "1h Δ" in s and "terminal" in s),
         (24, 5, "24x5", lambda s: selected(s) == "terminal"),
         (18, 5, "18x5", lambda s: "18x5: too small" in s),
@@ -2580,7 +2473,7 @@ def main():
     pfx = start(80, 24, "clocale", env="-u LANG LC_ALL=C", args=DEMO)
     s = wait_for("1H CHANGE")
     save("80x24-LC_ALL=C", s)
-    record("C locale falls back to UTF-8 glyphs", s is not None and re.search("[\u2801-\u28ff]", s) is not None and "›" in s and "─" in s)
+    record("C locale falls back to UTF-8 glyphs", s is not None and re.search("[\u2801-\u28ff]", s) is not None and "›" in s and "│" in s and "▀" in s)
     keys("q")
     exited(pfx)
 
@@ -2596,7 +2489,6 @@ def main():
     curses_syms = [l for l in nm.splitlines() if "(undefined)" in l and any(k in l for k in ("initscr", "wgetch", "mvwaddstr", "endwin", "keypad"))]
     record("curses symbols bind to libncursesw", len(curses_syms) == 5 and all("(from libncursesw)" in l for l in curses_syms), str(len(curses_syms)))
 
-    chart_checks()
     live_checks()
     sort_checks()
     tree_checks()

@@ -7,13 +7,14 @@ import "core:strings"
 
 import nc "../curses"
 
-// Prototype top-band layouts, opt-in (--layout tiles|ticker, or v to cycle). The default
-// stays the charts. Both read the same histories as the charts (CPU, RAM, swap; 60 s at
-// 1 s), so switching keeps everything else as it is.
+// The top band: CPU, memory, and swap over the last 60 s (1 s samples), in one of two
+// layouts. tiles is the default; --layout ticker starts with the other, and v switches.
+// Both read the same histories, so switching keeps everything else as it is.
 //
 //   tiles (J): three tiles, CPU, MEM, swap, each with a large number (a 3x5 dot font in
 //     half blocks, 3 rows), its context, and one row under it: the CPU and swap history
-//     as a braille line on a gray track, the MEM share as a meter. 5 rows; below 54
+//     as a braille line on a gray track, the MEM share as a meter, swap on its own GiB
+//     scale (see swap_ceiling_gib). 5 rows; below 54
 //     columns the tiles stack, 3 rows each.
 //   ticker (K): everything on one line (two below 96 columns, three below 50), like a
 //     status bar, so the process list gets the rows back.
@@ -21,13 +22,11 @@ import nc "../curses"
 // If the pane is too short for a layout, the next smaller form is used.
 
 Layout :: enum {
-	Charts,
 	Tiles,
 	Ticker,
 }
 
 LAYOUT_NAMES := [Layout]string {
-	.Charts = "charts",
 	.Tiles  = "tiles",
 	.Ticker = "ticker",
 }
@@ -38,7 +37,7 @@ layout_of :: proc(name: string) -> (Layout, bool) {
 			return l, true
 		}
 	}
-	return .Charts, false
+	return .Tiles, false
 }
 
 TILES_WIDE_MIN :: 54

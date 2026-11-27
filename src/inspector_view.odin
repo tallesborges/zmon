@@ -11,7 +11,7 @@ import "../inspect"
 import "../ptree"
 
 // The inspector's screen, layout B1: a title row; three header rows in fixed columns
-// (dim right-aligned labels, bright values; CPU and memory in the chart colors); a tab
+// (dim right-aligned labels, bright values; CPU and memory in the band's colors); a tab
 // row (Details, Files, Network) that stays on every view; then the view's body. The
 // header's cpu, mem, and up are live, from the process list each second; everything
 // else comes from the snapshot whose age the title shows.

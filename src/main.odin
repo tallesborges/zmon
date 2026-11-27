@@ -27,10 +27,6 @@ FIONREAD :: 0x4004667f
 
 MIN_COLS :: 20
 MIN_ROWS :: 3
-SIDE_BY_SIDE_MIN :: 80
-CHART_MAX_H :: 8
-SWAP_LANE_MIN_W :: 30 // narrower MEM charts show swap only in the readout
-SWAP_LANE_MIN_H :: 5 // rule + 2 RAM rows + swap label + 1 swap row
 NAME_MAX_W :: 32 // keeps the numbers near the names on wide panes
 SAMPLES :: 60
 SAMPLE_INTERVAL :: time.Second
@@ -93,7 +89,6 @@ Glyphs :: struct {
 	closed: string,
 	up:     string, // "in parent < grandparent" in the search detail line
 	hline:  string, // 100% rule
-	dotted: string, // swap lane label row
 	times:   string, // group count, "zsh ×7"
 	down:    string, // active sort, "MEM ↓"
 	atleast: string, // partial group total
@@ -110,7 +105,6 @@ UNICODE_GLYPHS :: Glyphs {
 	closed = "▸",
 	up     = "‹",
 	hline  = "─",
-	dotted = "┈",
 	times   = "×",
 	down    = "↓",
 	atleast = "≥",
@@ -127,7 +121,6 @@ ASCII_GLYPHS :: Glyphs {
 	closed = "+",
 	up     = "<",
 	hline  = "-",
-	dotted = ".",
 	times   = "x",
 	down    = "v",
 	atleast = ">",
@@ -171,7 +164,7 @@ App :: struct {
 	end:         End_State, // live only: K, ending one process
 	users:       User_Names, // owner names by UID, looked up once each
 	my_uid:      u32,
-	layout:      Layout, // the top band: charts (default), tiles, or ticker
+	layout:      Layout, // the top band: tiles (default) or ticker
 	layout_note: i64, // show "layout: ..." in the footer until this time
 	track:       bool, // a gray track color is available (256 colors)
 	insp:        Inspector, // live only: i, details and open files of one process
@@ -356,7 +349,7 @@ braille_glyph :: proc(app: ^App, bits: u8) -> string {
 // otherwise each cell gets level(the higher of its two values). A cell with a missing
 // sample shows a dim "?" on the bottom row. With guide, an even h >= 4 gets a dim dotted
 // line in the empty cells of the row whose bottom edge is the middle (50%).
-draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair: Pair, level: proc(v: f64) -> Pair = nil, guide := false, track := false) {
+draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair: Pair, level: proc(v: f64) -> Pair = nil, track := false) {
 	if w <= 0 || h <= 0 {
 		return
 	}
@@ -366,7 +359,6 @@ draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair:
 			put(app, y + r, x, blank, w, attr_of(app, .Track))
 		}
 	}
-	guide_row := guide && app.g.braille && h >= 4 && h % 2 == 0 ? h / 2 - 1 : -1
 	d := 2 * w
 	for cx in 0 ..< w {
 		vs := [2]f64{dot_value(data, 2 * cx, d), dot_value(data, 2 * cx + 1, d)}
@@ -395,160 +387,15 @@ draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair:
 			}
 			if bits != 0 {
 				put(app, y + r, x + cx, braille_glyph(app, bits), 1, attr)
-			} else if r == guide_row {
-				put(app, y + r, x + cx, app.g.dotted, 1, nc.A_DIM)
 			}
 		}
 	}
 }
 
-// A dim line across the plot width with a label at its right end: "──── 100%".
-draw_rule :: proc(app: ^App, y, x, w: int, fill, label: string, attr: c.int = nc.A_DIM) {
-	n := w - len(label) - 1
-	if n <= 0 {
-		put(app, y, x, label, w, nc.A_DIM)
-		return
-	}
-	put(app, y, x, strings.repeat(fill, n, context.temp_allocator), n, attr)
-	put(app, y, x + n + 1, label, len(label), nc.A_DIM)
-}
-
-// Percent plot: a "100%" rule above the dots (h >= 3), so a value at 100% fills the top
-// dot row and never covers the rule. Below 3 rows, dots only.
-draw_pct_plot :: proc(app: ^App, y, x, w, h: int, data: []f64, pair: Pair, level: proc(v: f64) -> Pair = nil) {
-	if h >= 3 {
-		draw_rule(app, y, x, w, app.g.hline, "100%")
-		draw_braille(app, y + 1, x, w, h - 1, data, 0, 100, pair, level, guide = true)
-	} else {
-		draw_braille(app, y, x, w, h, data, 0, 100, pair, level)
-	}
-}
-
-// Swap lane scale: whole GiB, at least 1, covering the swap files' size and the window
-// peak. Swap has no fixed total, so this is a scale, not a percent.
+// Swap scale: whole GiB, at least 1, covering the swap files' size and the window peak.
+// Swap has no fixed total, so this is a scale, not a percent.
 swap_ceiling_gib :: proc(total, peak: f64) -> int {
 	return max(1, int(math.ceil(max(total, peak, 0) / 1024)))
-}
-
-// "swap 600 MiB  peak 1.2 GiB ┈┈┈┈ 2G": the label row above the swap dots. The peak is
-// dropped first when the row is short; the scale label always stays.
-draw_swap_label :: proc(app: ^App, y, x, w: int, now, peak: f64, ceil_gib: int) {
-	right := fmt.tprintf("%dG", ceil_gib)
-	left := fmt.tprintf(" %s", fmt_swap(now))
-	if pk := fmt.tprintf("  peak %s", fmt_swap(peak)); 4 + strings.rune_count(left) + strings.rune_count(pk) + 5 + len(right) <= w {
-		left = strings.concatenate({left, pk}, context.temp_allocator)
-	}
-	put(app, y, x, "swap", w, nc.A_BOLD | attr_of(app, .Swap))
-	put(app, y, x + 4, left, w - 4)
-	used := 4 + strings.rune_count(left) + 1
-	if used < x + w {
-		draw_rule(app, y, x + used, w - used, app.g.dotted, right)
-	}
-}
-
-Chart :: enum {
-	Cpu,
-	Mem,
-}
-
-draw_chart_block :: proc(app: ^App, which: Chart, y, x, w, h: int) {
-	if which == .Cpu {
-		data := samples(&app.cpu)
-		if len(data) == 0 {
-			put(app, y, x, "CPU", w, nc.A_BOLD)
-			put(app, y, x + 4, "sampling...", w - 4, nc.A_DIM)
-			return
-		}
-		now, peak := data[len(data) - 1], 0.0
-		for v in data {
-			peak = max(peak, v)
-		}
-		put(app, y, x, "CPU", w, nc.A_BOLD | attr_of(app, cpu_pair(now)))
-		put(app, y, x + 4, fmt.tprintf("%.0f%%  peak %.0f%%", now, peak), w - 4)
-		draw_pct_plot(app, y + 1, x, w, h, data, .Ok, cpu_pair)
-		return
-	}
-	data := samples(&app.ram)
-	if len(data) == 0 {
-		put(app, y, x, "MEM", w, nc.A_BOLD)
-		put(app, y, x + 4, "unavailable", w - 4, nc.A_DIM)
-		return
-	}
-	swap := samples(&app.swap)
-	lane := w >= SWAP_LANE_MIN_W && h >= SWAP_LANE_MIN_H && len(swap) == len(data)
-	draw_mem_readout(app, y, x, w, data, swap, with_swap = !lane)
-	// Share of physical RAM on a fixed 0-100% scale, like CPU. Swap is disk, not part of
-	// that share, so it gets its own labeled lane and GiB scale under the RAM dots.
-	pct := make([]f64, len(data), context.temp_allocator)
-	for v, i in data {
-		pct[i] = mem_pct(v, app.mem_total)
-	}
-	if !lane {
-		draw_pct_plot(app, y + 1, x, w, h, pct, .Mem)
-		return
-	}
-	swap_rows := h >= 7 ? 2 : 1
-	ram_rows := h - 2 - swap_rows
-	draw_rule(app, y + 1, x, w, app.g.hline, "100%")
-	draw_braille(app, y + 2, x, w, ram_rows, pct, 0, 100, .Mem, guide = true)
-	peak := -1.0
-	for v in swap {
-		peak = max(peak, v)
-	}
-	ceil_gib := swap_ceiling_gib(app.swap_total, peak)
-	ly := y + 2 + ram_rows
-	draw_swap_label(app, ly, x, w, swap[len(swap) - 1], peak, ceil_gib)
-	draw_braille(app, ly + 1, x, w, swap_rows, swap, 0, f64(ceil_gib) * 1024, .Swap)
-}
-
-// MEM readout in priority order: RAM %, GiB used of total, swap (with its window peak,
-// else alone; only with_swap, when there is no swap lane), RAM change in the window.
-// Each part is drawn whole; the first that does not fit ends the line.
-draw_mem_readout :: proc(app: ^App, y, x, w: int, ram, swap: []f64, with_swap: bool) {
-	put(app, y, x, "MEM", w, nc.A_BOLD | attr_of(app, .Mem))
-	now := ram[len(ram) - 1]
-	first := -1.0
-	for v in ram {
-		if v >= 0 {
-			first = v
-			break
-		}
-	}
-	swap_now, swap_peak := -1.0, -1.0
-	if len(swap) > 0 {
-		swap_now = swap[len(swap) - 1]
-		for v in swap {
-			swap_peak = max(swap_peak, v)
-		}
-	}
-	Part :: struct {
-		long, short: string,
-		attr:        c.int,
-	}
-	parts := [4]Part {
-		{now < 0 ? "-" : fmt.tprintf("%.0f%%", mem_pct(now, app.mem_total)), "", 0},
-		{now < 0 ? "" : fmt.tprintf("  %.1f of %.0f GiB", now / 1024, app.mem_total / 1024), "", 0},
-		{},
-		{now >= 0 && first >= 0 ? fmt.tprintf("  %+.1f GiB in window", (now - first) / 1024) : "", "", 0},
-	}
-	if with_swap {
-		parts[2] = {swap_peak >= 0 ? fmt.tprintf("  swap %s  peak %s", fmt_swap(swap_now), fmt_swap(swap_peak)) : "", fmt.tprintf("  swap %s", fmt_swap(swap_now)), attr_of(app, .Swap)}
-	}
-	room, used := w - 4, 0
-	for p, i in parts {
-		text := p.long != "" ? p.long : p.short
-		if text == "" {
-			continue
-		}
-		if i > 0 && used + strings.rune_count(text) > room {
-			text = p.short
-			if text == "" || used + strings.rune_count(text) > room {
-				break
-			}
-		}
-		put(app, y, x + 4 + used, text, room - used, p.attr)
-		used += strings.rune_count(text)
-	}
 }
 
 // Used share of physical RAM, 0..100; negative (not read) stays negative.
@@ -557,21 +404,6 @@ mem_pct :: proc(used, total: f64) -> f64 {
 		return -1
 	}
 	return total > 0 ? clamp(100 * used / total, 0, 100) : 0
-}
-
-// Swap in use, in MiB: "-" when not read, "0" when none is used.
-fmt_swap :: proc(mib: f64) -> string {
-	switch {
-	case mib < 0:
-		return "-"
-	case mib == 0:
-		return "0"
-	case mib < 1:
-		return "<1 MiB"
-	case mib < 999.5:
-		return fmt.tprintf("%.0f MiB", mib)
-	}
-	return fmt.tprintf("%.1f GiB", mib / 1024)
 }
 
 draw_table :: proc(app: ^App, y, h, cols: int) {
@@ -711,7 +543,7 @@ draw :: proc(app: ^App) {
 		return
 	}
 
-	// Live starts with the charts on row 0. Demo keeps one label line, so fixture data
+	// Live starts with the top band on row 0. Demo keeps one label line, so fixture data
 	// is never mistaken for live data.
 	scan_keys := app.scan_on ? "s scan  x cancel  " : ""
 	body_y, body_h := 0, rows - 1
@@ -738,28 +570,10 @@ draw :: proc(app: ^App) {
 		body_y += 1
 		body_h -= 1
 	}
-	side := cols >= SIDE_BY_SIDE_MIN
-	blocks := side ? 1 : 2
-	// Demo: the full process table comes first; the charts get what is left. Live: the
-	// charts get at most a third of the body and the process tree the rest. With room for
-	// titles only, the charts collapse to their one-line readouts.
-	room := app.live ? body_h / 3 : body_h - (1 + len(app.procs))
-	used := 0
-	if app.layout != .Charts {
-		band_room := app.live ? body_h - BAND_LIST_MIN : body_h - (1 + len(app.procs))
-		used = draw_band(app, body_y, band_room, cols)
-	} else if room >= blocks {
-		h := min(room / blocks - 1, CHART_MAX_H)
-		if side {
-			lw := (cols - 2) / 2
-			draw_chart_block(app, .Cpu, body_y, 0, lw, h)
-			draw_chart_block(app, .Mem, body_y, lw + 2, cols - lw - 2, h)
-		} else {
-			draw_chart_block(app, .Cpu, body_y, 0, cols, h)
-			draw_chart_block(app, .Mem, body_y + 1 + h, 0, cols, h)
-		}
-		used = blocks * (1 + h)
-	}
+	// The top band (tiles or ticker) takes what the list leaves: live, the list keeps
+	// BAND_LIST_MIN rows; demo, the whole table.
+	band_room := app.live ? body_h - BAND_LIST_MIN : body_h - (1 + len(app.procs))
+	used := draw_band(app, body_y, band_room, cols)
 	if app.live && app.searching {
 		draw_matches(app, body_y + used, body_h - used, cols)
 	} else if app.live && app.insp.open {
@@ -771,14 +585,14 @@ draw :: proc(app: ^App) {
 	}
 }
 
-USAGE :: "usage: zmon [--demo] [--layout charts|tiles|ticker] [--scan | --scan-root PATH] [-version]"
+USAGE :: "usage: zmon [--demo] [--layout tiles|ticker] [--scan | --scan-root PATH] [-version]"
 
-// "layout: tiles · v: charts, tiles, ticker" in the footer for 3 s after v.
+// "layout: ticker · v: tiles, ticker" in the footer for 3 s after v.
 draw_layout_note :: proc(app: ^App, y, cols: int) -> bool {
 	if mono_ns(app) > app.layout_note {
 		return false
 	}
-	put(app, y, 0, fmt.tprintf("layout: %s %s v: charts, tiles, ticker", LAYOUT_NAMES[app.layout], app.g.dot), cols, nc.A_BOLD)
+	put(app, y, 0, fmt.tprintf("layout: %s %s v: tiles, ticker", LAYOUT_NAMES[app.layout], app.g.dot), cols, nc.A_BOLD)
 	return true
 }
 
@@ -951,7 +765,7 @@ main :: proc() {
 	}
 	root_arg := "."
 	demo, scan_on := false, false
-	layout := Layout.Charts
+	layout := Layout.Tiles
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
@@ -975,7 +789,7 @@ main :: proc() {
 			}
 			l, ok := layout_of(name)
 			if !ok {
-				fmt.eprintfln("zmon: unknown layout %q (charts, tiles, ticker)", name)
+				fmt.eprintfln("zmon: unknown layout %q (tiles, ticker)", name)
 				os.exit(2)
 			}
 			layout = l

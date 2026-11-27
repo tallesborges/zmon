@@ -3,7 +3,7 @@
 A one-screen system monitor for a terminal pane (made for a zmux split). Odin + Homebrew
 ncurses (wide-character `libncursesw`). macOS only.
 
-By default it shows live macOS CPU and memory charts and a live, read-only, searchable
+By default it shows live macOS CPU, memory, and swap as tiles and a live, read-only, searchable
 process list (sorted by memory, highest first) that `t` turns into a process tree, with
 no title line. `--demo` shows a fixed fixture with a flat process
 table and a `DEMO DATA` label, used by the screen tests. A read-only, cancellable
@@ -30,7 +30,7 @@ Homebrew `ncurses`, so keep that installed.
 ./build.sh                          # -> build/zmon, linked to $(brew --prefix ncurses)/lib/libncursesw
 ./build/zmon                       # live CPU, memory, and process list
 ./build/zmon --demo                # deterministic fixture, labeled DEMO DATA
-./build/zmon --layout tiles        # prototype top band: big numbers (also ticker, charts)
+./build/zmon --layout ticker       # top band on one line (tiles is the default)
 ./build/zmon --scan                # also show the folder scan, root = current directory
 ./build/zmon --scan-root ~/Downloads   # scan another root (also --scan-root=PATH)
 ./build/zmon -version              # "zmon 0.1.0 (ncurses 6.6.20251230)"
@@ -56,7 +56,7 @@ Processes (live):
 | `/` | search |
 | `K` | end the selected process (see End a process) |
 | `i` | inspect the selected process (see Inspector) |
-| `v` | next top-band layout: charts, tiles, ticker (see Layouts) |
+| `v` | switch the top band between tiles and ticker (see Layouts) |
 
 Search (`/`): the footer becomes the prompt and the tree area lists the matches. While
 it is open, every printable key is query text, so `q`, `s`, `c`, `j`, and `k` never
@@ -78,8 +78,8 @@ act as commands.
 
 | Part | Live mode (default) | `--demo` |
 |------|---------------------|----------|
-| CPU chart and readout | live: whole-system busy share, 1 s samples, 60 s window | fixture |
-| MEM chart and readout | live: "Memory Used" as % of `hw.memsize`, GiB, swap history | fixture, % of a 16 GiB total |
+| CPU | live: whole-system busy share, 1 s samples, 60 s window | fixture |
+| MEM and swap | live: "Memory Used" as % of `hw.memsize`, GiB, swap history | fixture, % of a 16 GiB total |
 | Process tree | live, refreshed every 1 s | not shown (flat fixture table instead) |
 | Folder scan | hidden; `--scan` shows it | hidden; `--scan` shows it |
 
@@ -87,63 +87,43 @@ act as commands.
   readings, so the first value appears after 1 s.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
   compressor pages) x page size, from `host_statistics64(HOST_VM_INFO64)`. File cache
-  does not count. The readout is `MEM 71%  22.6 of 32 GiB  +0.1 GiB in window`; the
-  chart plots the percent on a fixed 0-100% scale, like CPU.
+  does not count. Shown as a percent of `hw.memsize` and as GiB used of total.
 - Swap: system-wide swap in use from `sysctl vm.swapusage`, read in process with each
-  RAM sample (no child command). `swap 0` means none in use, `swap -` that it could not
-  be read. Swap is disk, so it is not part of the RAM percent and has no percent of its
-  own. `peak` is the highest swap in the 60 s window.
-- Plots are braille dots. A cell is 2 dot columns by 4 dot rows, so a plot w cells
-  wide and h rows tall has 2*w dot columns over the 60 s window and h*4 levels. The
-  window always spans the full width (a sample covers 1 or more dot columns; in a plot
-  narrower than 30 cells a dot column is the max of its samples, so a spike stays
-  visible). The newest sample is at the right edge; before 60 s of history, the left
-  part is empty. Values fill from the bottom; a value above 0 shows at least one dot.
-  A cell with a sample that could not be read shows a dim `?`.
-- 100% rule: CPU and MEM have a dim `──── 100%` line above the plot, over the whole
-  width, also before the history fills it. The dots use the rows below it, so a value at
-  100% fills the top dot row and the rule stays visible. Shown when a chart has at least
-  3 rows. When the plot has an even number of rows (4 or more), a dim `┈┈┈` in the
-  empty cells of the row just above the middle marks 50%.
-- Swap lane: under the RAM dots, a label row `swap 1.0 GiB  peak 1.0 GiB ┈┈┈ 2G` and 1
-  row of swap dots (2 when the chart has 7 rows or more), in the same dot columns as
-  the RAM samples of the same second. The scale is 0 to the right label, in whole GiB:
-  the size of the swap files now (`vm.swapusage` total), or the window peak if higher,
-  at least 1 GiB. It is a scale for the dots, not a percent. No swap in use leaves the
-  lane empty, with `swap 0` in the label. Shown when the MEM chart is at least 30
-  columns wide and 5 rows tall; otherwise swap is in the MEM readout.
-- Narrow panes: the MEM readout parts come in this order, each one whole or not at
-  all: percent, GiB used of total, swap with its peak (else swap alone; only when there
-  is no swap lane), change in the window.
-- Colors: CPU dots and readout are green, yellow at 50% or more, red at 75% or more
-  (each cell by its higher value). RAM is blue, swap magenta. List CPU cells use the
-  same colors.
+  RAM sample (no child command). `0` means none in use, `-` that it could not be read.
+  Swap is disk, so it is not part of the RAM percent and has no percent of its own; its
+  line uses a scale in whole GiB: the size of the swap files now (`vm.swapusage`
+  total), or the window peak if higher, at least 1 GiB (`of 2G`).
+- Lines are braille dots: a cell is 2 dot columns by 4 dot rows, so a line w cells wide
+  has 2*w dot columns over the 60 s window. The newest sample is at the right edge;
+  before 60 s of history, the left part is empty. A value above 0 shows at least one
+  dot; a sample that could not be read shows a dim `?`.
+- Colors: CPU is green, yellow at 50% or more, red at 75% or more (each cell by its
+  higher value). Memory is blue, swap magenta. List CPU cells use the same colors.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
 
-## Layouts (prototype)
+## Layouts
 
-The top band has three layouts. `charts` (the braille charts above) is the default;
-`tiles` and `ticker` are prototypes to try on real data. `--layout tiles`,
-`--layout ticker` (or `--layout=NAME`) start with one; `v` moves to the next (charts,
-tiles, ticker, charts) at any time in the list, tree, or `--demo`, and the footer says
-which one for 3 s. Nothing else changes: the histories, selection, sort, search, the
-inspector, and `K` stay as they are. `v` is query text in search and does nothing in the
-inspector. The choice is not saved; a new zmon starts with `charts` unless the flag says
-otherwise.
+The top band has two layouts: `tiles` (the default) and `ticker`. `--layout ticker` (or
+`--layout=ticker`) starts with the ticker; `v` switches between the two at any time in
+the list, tree, or `--demo`, and the footer says which one for 3 s. Nothing else
+changes: the histories, selection, sort, search, the inspector, and `K` stay as they
+are. `v` is query text in search and does nothing in the inspector. The choice is not
+saved.
 
 - tiles: three tiles, CPU, MEM, swap, each with a large number (a 3x5 dot font in half
   blocks, 3 rows), its context (`peak 81%`, `9.4 of 16G` and `+1.4G/60s`, `peak 1.2G`
   and `of 2G`, or `none in 60 s`), and one row under it: the CPU history as a braille
-  line (0-100%, colored like the CPU chart), the MEM share as a meter whose end is 100%,
-  and the swap history on the same GiB scale as the swap lane. 5 rows. Below 54
-  columns the tiles stack, 3 rows each (9 rows), with the number on the left.
+  line (0-100%), the MEM share as a meter whose end is 100%, and the swap history on its
+  GiB scale. 5 rows. Below 54 columns the tiles stack, 3 rows each (9 rows), with the
+  number on the left.
 - ticker: everything on one line, like a status bar: `CPU 22% ⣀⣄⣶ pk 81% │ MEM 59%
   ███··· 9.4/16G │ swap 600M ⣀⣤`. Two rows below 96 columns, three below 50.
 - The lines and meters sit on a gray track (xterm-256 color 236) when the terminal has
   256 colors; otherwise the meter's empty part is dim dots. Unknown values are `-`.
-- If the pane is too short for tiles (the list keeps at least 5 rows), the ticker is
-  used; if it is too short for the ticker, the band is left out.
+- If the pane is too short for tiles (live, the list keeps at least 5 rows; demo, the
+  whole table), the ticker is used; if it is too short for the ticker, the band is left
+  out.
 
 ## Inspector
 
@@ -166,7 +146,7 @@ COMMAND  6 args, as typed
 - Header, 3 rows in fixed columns, labels dim and right-aligned, values bright: `cwd`
   (or `app` when the path is in an app bundle, the outermost `.app`), `parent` with its
   PID, `user` (`(you)` for yours); `cpu`, `mem`, `up`, which are live from the process
-  list each second (CPU in the CPU chart's color, memory in the MEM chart's blue; `R`
+  list each second (CPU in its band color, memory in the band's blue; `R`
   before RSS from the ps fallback, as in the list); and from 80 columns the snapshot's
   `threads` and `cputime` (`via ps` when it comes from the ps fallback). A value too long
   for its column ends with `…`. Below 80 columns threads and CPU time are only in
@@ -400,7 +380,7 @@ other key cancel, and nothing is sent.
 Demo fixture (same values as the Bubble Tea playground):
 
 - 60 samples, `i = 0..59`. CPU % = `12 + (7*i) % 31`, plus 40 at `i = 40..44`; 0 at
-  `i = 0` and 100 at `i = 42` (the chart endpoints). RAM MiB = `8192 + 24*i` of 16 GiB.
+  `i = 0` and 100 at `i = 42` (the line's endpoints). RAM MiB = `8192 + 24*i` of 16 GiB.
   Swap files: 2 GiB.
   Swap MiB: 0 below `i = 20`, `48*(i-19)` up to the 1200 peak at `i = 44`, then down
   by 40 per sample to 600; not read at `i = 30`.
@@ -428,12 +408,7 @@ Demo fixture (same values as the Bubble Tea playground):
 
 ## Layout
 
-- 80 columns or more: CPU and MEM charts side by side. Below 80: stacked.
-- With `--layout tiles` or `ticker`, see Layouts; the rest of this list is about charts.
-- Charts are at most 8 rows. Live: they get at most a third of the body; the tree gets
-  the rest. Demo: they get the rows left after the full process table.
-- With room for one line each, the charts collapse to the readout line only
-  (`CPU 22%  peak 81%`).
+- The top band: see Layouts.
 - Below 40 columns the list and the tree drop UP. Below 60 it indents 1 column per level, not 2.
 - Below 34 columns the demo table uses short headers (`MiB`, `1h Δ`) and drops units.
 - Below 20x3 the screen shows `WxH: too small`.
@@ -487,24 +462,15 @@ siblings holding until the rerank.
 
 `pty_zmon.py` checks, on `--demo`: the fixture values, selection, resize (100x30 to
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
-and that the curses symbols bind to Homebrew `libncursesw` 6.6. On the live screen: CPU
-on row 0 (no title line), no demo data, no scan row, `s` starts no hidden scan thread,
-CPU in 0..100, MEM total equal to `hw.memsize`, MEM used within 1 GiB of an independent
-`vm_stat` reading, MEM % equal to used / total and within 3 points of `vm_stat`, the
-MEM chart's fixed 100% scale and its newest dot column height for that percent, braille
-and no block bars, swap in the lane label equal to `sysctl vm.swapusage` and not in the
-readout, the lane scale equal to the swap file size in whole GiB, the swap dots in the
-same columns as the RAM dots, the plot growing from the right, the stacked layout, and
-the narrow MEM readout (swap kept at 40 columns, dropped whole at 30, percent only at
-22), and the 100% rule over both plots at full width with only a few samples. Chart
-cells, on `--demo` at 79 columns (158 dot columns over 60 samples), against a reference
-renderer in the test: every CPU, RAM, and swap cell (including the 50% guide, a zero
-swap as empty, and the missing swap sample as `?`), 100% filling the top dot row right
-under the rule and only there, 0% as empty dot columns, the swap label (`600 MiB`, peak
-`1.2 GiB`, scale `2G` from the fixture's 2 GiB swap files), the readout without swap, the
-100% cells red and the low cells green in an ANSI capture, and resize to 60x22 (every
-RAM and swap cell), 26x40 (rule, no lane, every RAM cell), 40x12 (one dot row per
-chart, no rule, swap in the readout), and 100x30. Sort and view, with
+and that the curses symbols bind to Homebrew `libncursesw` 6.6; plain `--demo` showing
+the tiles (`22%`, `59%`, `600M`) and the ticker fallback at 40x12. On the live screen
+(plain `zmon`): the tiles on row 0 (no title line), no demo data, no scan row, `s`
+starting no hidden scan thread, CPU and its peak in 0..100, MEM total equal to
+`hw.memsize`, MEM used within 1 GiB of an independent `vm_stat` reading, MEM % equal to
+used / total and within 3 points of `vm_stat`, the meter filled to the percent, swap
+equal to `sysctl vm.swapusage`, its scale equal to the swap file size in whole GiB, the
+CPU line growing from the right, the stacked tiles at 52 columns, and the ticker at
+40x12 and 22 columns. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
 MEM column non-increasing with `-` last right after `m`, the top row selected (checked
 by its reverse video), `c` giving `CPU ↓` with a non-increasing CPU column at once and
@@ -573,7 +539,7 @@ title (name, PID, snapshot age), each argument (spaces kept, an escape sequence 
 `?` and not reaching the terminal, a 1,504-character one cut with `1504 ch`, and in full
 with `w`), the argument count, PATH, CWD, THREADS 3, CPU TIME matching `ps`, the
 header's identity, live, and snapshot columns, and in an ANSI capture: dim labels,
-bright values, the CPU value bold in a chart color, memory bold blue, the current tab in
+bright values, the CPU value bold in a CPU color, memory bold blue, the current tab in
 reverse video, and the other tabs' keys cyan; the environment not shown, the list keys
 doing nothing. Files: the known file `rw`, the tab count, the kind bar and legend, the
 disk I/O line, `r` after the fixture closes a file and opens another, the 4 MiB write,
@@ -605,12 +571,13 @@ worker gone when idle, `esc` from a files read, and `q` during a read exiting at
 Layouts, in `pty_zmon.py`: on `--demo` at 100 columns, the 3 tiles and separators,
 titles and context, the big numbers decoded with a copy of the font (`22%`, `59%`,
 `600M`), the second context, every CPU and swap line cell against the reference
-renderer and the MEM meter; `v` through ticker, charts, and tiles with the footer note
-and the selection kept, and the note ending after 3 s; the stacked tiles at 40 columns;
-the ticker at 100, 70, and 40 columns (1, 2, 3 rows). Live: the tile numbers against
+renderer and the MEM meter; `v` to the ticker and back to the tiles (two layouts only)
+with the footer note and the selection kept, and the note ending after 3 s; the stacked
+tiles at 40 columns; the ticker at 100, 70, and 40 columns (1, 2, 3 rows); the CPU line's
+cells green, yellow, and red by value in an ANSI capture. Live: the tile numbers against
 `vm_stat` and `vm.swapusage`, `v` keeping the selected process, the `v layout` hint, `v`
-as search text, `v` doing nothing in the inspector, the ticker fallback at 10 rows, and
-an unknown `--layout` exiting 2.
+as search text, `v` doing nothing in the inspector, the ticker fallback at 10 rows,
+`--layout nope` and `--layout charts` exiting 2, and the usage naming `tiles|ticker`.
 
 `endproc` tests: each check (gone, zombie, PID reused, PID 0 and 1, zmon, its ancestors,
 each of the three UIDs, unreadable path, system path) and the system path list.
