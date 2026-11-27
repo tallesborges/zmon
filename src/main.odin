@@ -47,6 +47,35 @@ Pair :: enum c.short {
 	Hot_T,
 	Mem_T,
 	Swap_T,
+	// The process list: a faint gray for idle values, a dimmer blue for memory bars, and
+	// all of them on the selection band (256 colors; else the band is not drawn).
+	Faint,
+	Bar,
+	Sel,
+	Ok_S,
+	Warn_S,
+	Hot_S,
+	Mem_S,
+	Faint_S,
+}
+
+// Pair p on the selection band.
+on_sel :: proc(p: Pair) -> Pair {
+	#partial switch p {
+	case .None:
+		return .Sel
+	case .Ok:
+		return .Ok_S
+	case .Warn:
+		return .Warn_S
+	case .Hot:
+		return .Hot_S
+	case .Mem, .Bar:
+		return .Mem_S
+	case .Faint:
+		return .Faint_S
+	}
+	return p
 }
 
 // Pair p on the gray track.
@@ -88,6 +117,7 @@ Glyphs :: struct {
 	open:   string, // expanded tree node
 	closed: string,
 	up:     string, // "in parent < grandparent" in the search detail line
+	cursor: string, // the selected row's mark in the process list gutter
 	hline:  string, // 100% rule
 	times:   string, // group count, "zsh ×7"
 	down:    string, // active sort, "MEM ↓"
@@ -104,6 +134,7 @@ UNICODE_GLYPHS :: Glyphs {
 	open   = "▾",
 	closed = "▸",
 	up     = "‹",
+	cursor = "▌",
 	hline  = "─",
 	times   = "×",
 	down    = "↓",
@@ -120,6 +151,7 @@ ASCII_GLYPHS :: Glyphs {
 	open   = "-",
 	closed = "+",
 	up     = "<",
+	cursor = ">",
 	hline  = "-",
 	times   = "x",
 	down    = "v",
@@ -166,7 +198,7 @@ App :: struct {
 	my_uid:      u32,
 	layout:      Layout, // the top band: tiles (default) or ticker
 	layout_note: i64, // show "layout: ..." in the footer until this time
-	track:       bool, // a gray track color is available (256 colors)
+	track:       bool, // 256 colors: the gray track, the selection band, faint gray
 	insp:        Inspector, // live only: i, details and open files of one process
 	tree:        ptree.Tree,
 	procs_ok:    bool, // the last process read succeeded
@@ -443,7 +475,7 @@ draw_table :: proc(app: ^App, y, h, cols: int) {
 		ry := row_y + i
 		if idx == app.sel {
 			line := strings.concatenate({fit(app.g.marker, 2), fit(p.name, name_w), fit(mem, mem_w, true), fit(chg, chg_w, true)}, context.temp_allocator)
-			put(app, ry, 0, line, cols, nc.A_REVERSE | nc.A_BOLD)
+			put(app, ry, 0, line, cols, sel_line_attr(app))
 			continue
 		}
 		put(app, ry, 2, fit(p.name, name_w), name_w)
@@ -907,6 +939,18 @@ main :: proc() {
 		nc.init_pair(c.short(Pair.Hot_T), nc.COLOR_RED, track_bg)
 		nc.init_pair(c.short(Pair.Mem_T), nc.COLOR_BLUE, track_bg)
 		nc.init_pair(c.short(Pair.Swap_T), nc.COLOR_MAGENTA, track_bg)
+		faint, bar, band := c.short(-1), c.short(nc.COLOR_BLUE), c.short(-1)
+		if app.track {
+			faint, bar, band = 240, 67, 237 // xterm-256 grays and a muted blue
+		}
+		nc.init_pair(c.short(Pair.Faint), faint, -1)
+		nc.init_pair(c.short(Pair.Bar), bar, -1)
+		nc.init_pair(c.short(Pair.Sel), -1, band)
+		nc.init_pair(c.short(Pair.Ok_S), nc.COLOR_GREEN, band)
+		nc.init_pair(c.short(Pair.Warn_S), nc.COLOR_YELLOW, band)
+		nc.init_pair(c.short(Pair.Hot_S), nc.COLOR_RED, band)
+		nc.init_pair(c.short(Pair.Mem_S), nc.COLOR_BLUE, band)
+		nc.init_pair(c.short(Pair.Faint_S), faint, band)
 		app.colors = true
 	}
 

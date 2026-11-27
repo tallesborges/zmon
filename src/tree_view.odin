@@ -10,6 +10,11 @@ import "../fallback"
 import "../ptree"
 
 TREE_WIDE_MIN :: 40 // narrower panes drop the UP column; the detail line still has it
+GUTTER_W :: 1 // the selected row's cursor mark
+BAR_W :: 9 // a memory bar: 1 gap + 8 cells
+BAR_W_WIDE :: 13 // from BAR_WIDE_MIN columns: 1 gap + 12 cells
+BAR_WIDE_MIN :: 90
+BAR_NAME_MIN :: 14 // bars only while the name keeps this many columns
 PID_W :: 6 // " 99999"
 USER_W :: 9 // " " + 8 characters of the user name
 
@@ -176,7 +181,8 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	if !t.flat {
 		mem_w, mem_name = wide ? 11 : 8, wide ? "TREE MEM" : "TREE"
 	}
-	name_w := cols - cpu_w - mem_w - up_w
+	// A 1-column gutter holds the cursor mark of the selected row.
+	name_w := cols - GUTTER_W - cpu_w - mem_w - up_w
 	// PID and USER after the name, while the name keeps room: USER goes first when the
 	// pane narrows, then PID. Both are also on the detail line.
 	pid_w, user_w := 0, 0
@@ -187,21 +193,47 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		}
 	}
 	name_w -= pid_w + user_w
+	// Memory bars after MEM, only when the name keeps room: the numbers go before bars.
+	bar_w := 0
+	if want := cols >= BAR_WIDE_MIN ? BAR_W_WIDE : BAR_W; name_w - want >= BAR_NAME_MIN {
+		bar_w = want
+	}
+	name_w -= bar_w
 	row_y := y
 	if has_header {
 		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
 		mem_h := t.sort == .Mem ? fmt.tprintf("%s %s", mem_name, app.g.down) : mem_name
-		hdr := strings.concatenate({fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
+		hdr := strings.concatenate({" ", fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit("", bar_w), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
 		put(app, row_y, 0, hdr, cols, nc.A_BOLD)
 		row_y += 1
 	}
 
 	step := cols >= 60 ? 2 : 1 // indent per tree level
 	ptree.scroll(t, visible)
-	for i in 0 ..< min(visible, len(t.rows) - t.top) {
+	shown := min(visible, len(t.rows) - t.top)
+	scale := 0.0
+	if bar_w > 0 {
+		for i in 0 ..< shown {
+			if v, _, ok := bar_value(t, t.rows[t.top + i]); ok {
+				scale = max(scale, v)
+			}
+		}
+	}
+	for i in 0 ..< shown {
 		ri := t.top + i
 		r := t.rows[ri]
 		p := &t.procs[r.idx]
+		sel := ri == t.sel_row
+		yy := row_y + i
+		cell :: proc(app: ^App, p: Pair, sel: bool, flags: c.int = 0) -> c.int {
+			return attr_of(app, sel ? on_sel(p) : p) | flags | (sel ? nc.A_BOLD : 0)
+		}
+		if sel {
+			// A quiet band (256 colors) and the cursor mark in the gutter, so the row
+			// stays clear without color too.
+			put(app, yy, 0, strings.repeat(" ", cols, context.temp_allocator), cols, attr_of(app, .Sel))
+			put(app, yy, 0, app.g.cursor, 1, attr_of(app, .Mem_S) | nc.A_BOLD)
+		}
 		label: string
 		if t.flat {
 			label = fit(ptree.name(p), name_w)
@@ -213,27 +245,44 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 			indent := strings.repeat(" ", min(r.depth * step, name_w / 2), context.temp_allocator)
 			label = fit(strings.concatenate({indent, marker, " ", ptree.name(p)}, context.temp_allocator), name_w)
 		}
-		cpu := fmt_cpu(t.cpu_pct[r.idx])
-		mem := t.flat ? fmt_proc_mem(p) : fmt_tree_mem(app, t.sub[r.idx])
-		up := up_w > 0 ? fmt_age(t.now_us - p.key.start_us) : ""
-		pid := pid_w > 0 ? fmt.tprintf("%d", p.key.pid) : ""
-		user := user_w > 0 ? strings.concatenate({" ", user_name(&app.users, p.uid)}, context.temp_allocator) : ""
-		yy := row_y + i
-		if ri == t.sel_row {
-			line := strings.concatenate({label, fit(pid, pid_w, true), fit(user, user_w), fit(cpu, cpu_w, true), fit(mem, mem_w, true), fit(up, up_w, true)}, context.temp_allocator)
-			put(app, yy, 0, line, cols, nc.A_REVERSE | nc.A_BOLD)
-			continue
+		x := GUTTER_W
+		put(app, yy, x, label, name_w, cell(app, .None, sel))
+		x += name_w
+		if pid_w > 0 {
+			put(app, yy, x, fit(fmt.tprintf("%d", p.key.pid), pid_w, true), pid_w, cell(app, .None, sel, nc.A_DIM))
+			x += pid_w
 		}
-		put(app, yy, 0, label, name_w)
-		x := name_w
-		put(app, yy, x, fit(pid, pid_w, true), pid_w, nc.A_DIM)
-		x += pid_w
-		put(app, yy, x, fit(user, user_w), user_w, p.uid == app.my_uid ? 0 : nc.A_DIM) // other users dim
-		x += user_w
-		cpu_attr := t.cpu_pct[r.idx] < 0 ? nc.A_DIM : attr_of(app, cpu_pair(t.cpu_pct[r.idx]))
-		put(app, yy, x, fit(cpu, cpu_w, true), cpu_w, cpu_attr)
-		put(app, yy, x + cpu_w, fit(mem, mem_w, true), mem_w, mem == "-" ? nc.A_DIM : 0)
-		put(app, yy, x + cpu_w + mem_w, fit(up, up_w, true), up_w, nc.A_DIM)
+		if user_w > 0 {
+			user := strings.concatenate({" ", user_name(&app.users, p.uid)}, context.temp_allocator)
+			put(app, yy, x, fit(user, user_w), user_w, cell(app, .None, sel, p.uid == app.my_uid ? 0 : nc.A_DIM)) // other users dim
+			x += user_w
+		}
+		// CPU: color only when a process works. A measured idle 0.0 is faint; unknown is
+		// "-", dim.
+		pct := t.cpu_pct[r.idx]
+		cpu_pr, cpu_flags := cpu_pair(pct), c.int(0)
+		switch {
+		case pct < 0:
+			cpu_pr, cpu_flags = .None, nc.A_DIM
+		case pct < 0.05:
+			cpu_pr = .Faint
+			if !app.track {
+				cpu_pr, cpu_flags = .None, nc.A_DIM
+			}
+		}
+		put(app, yy, x, fit(fmt_cpu(pct), cpu_w, true), cpu_w, cell(app, cpu_pr, sel, cpu_flags))
+		x += cpu_w
+		draw_mem_cell(app, yy, x, mem_w, t, r, sel)
+		x += mem_w
+		if bar_w > 0 {
+			if v, rss, ok := bar_value(t, r); ok && scale > 0 {
+				draw_mem_bar(app, yy, x + 1, bar_w - 1, v / scale, rss, sel)
+			}
+			x += bar_w
+		}
+		if up_w > 0 {
+			put(app, yy, x, fit(fmt_age(t.now_us - p.key.start_us), up_w, true), up_w, cell(app, .None, sel, nc.A_DIM))
+		}
 	}
 
 	if !has_detail {
@@ -394,7 +443,7 @@ draw_matches :: proc(app: ^App, y, h, cols: int) {
 			fit(mem_w > 0 ? mem : "", mem_w, true),
 			fit(up_w > 0 ? up : "", up_w, true),
 		}, context.temp_allocator)
-		put(app, row_y + i, 0, line, cols, r == s.row ? nc.A_REVERSE | nc.A_BOLD : 0)
+		put(app, row_y + i, 0, line, cols, r == s.row ? sel_line_attr(app) : 0)
 	}
 	if has_detail {
 		draw_match_detail(app, y + h - 1, cols)
@@ -478,5 +527,78 @@ handle_search_key :: proc(app: ^App, ch: c.int) {
 		ptree.search_move(t, s, max(1, app.tree_h))
 	case 0x20 ..= 0xff:
 		ptree.search_type(t, s, u8(ch))
+	}
+}
+
+// The selected row of a list drawn as one string (demo table, search matches): the band
+// and bold with 256 colors, else reverse video.
+sel_line_attr :: proc(app: ^App) -> c.int {
+	if app.track {
+		return attr_of(app, .Sel) | nc.A_BOLD
+	}
+	return nc.A_REVERSE | nc.A_BOLD
+}
+
+// The value a row's memory bar shows: the list, the process's memory; the tree, its tree
+// memory (footprint, or RSS when no member has a footprint). rss: the value is RSS. The
+// tree's two top levels (kernel_task, launchd) get no bar, so the scale stays useful.
+bar_value :: proc(t: ^ptree.Tree, r: ptree.Row) -> (v: f64, rss: bool, ok: bool) {
+	if t.flat {
+		p := &t.procs[r.idx]
+		return f64(p.mem), p.ps, p.mem > 0
+	}
+	if r.depth < 2 {
+		return 0, false, false
+	}
+	tot := t.sub[r.idx]
+	v = ptree.tree_value(tot)
+	return v, tot.mem_n == 0 && tot.rss_n > 0, v > 0
+}
+
+// The MEM cell, right-aligned: "312M", "≥2.4G", or "R 230M" with a dim R (RSS from the
+// ps fallback, not footprint).
+draw_mem_cell :: proc(app: ^App, y, x, w: int, t: ^ptree.Tree, r: ptree.Row, sel: bool) {
+	p := &t.procs[r.idx]
+	text := t.flat ? fmt_proc_mem(p) : fmt_tree_mem(app, t.sub[r.idx])
+	base := attr_of(app, sel ? Pair.Sel : Pair.None) | (sel ? nc.A_BOLD : 0)
+	if text == "-" {
+		put(app, y, x, fit(text, w, true), w, base | nc.A_DIM)
+		return
+	}
+	if strings.has_prefix(text, "R ") {
+		v := text[2:]
+		n := strings.rune_count(v)
+		put(app, y, x, fit("R", w - n - 1, true), w - n - 1, attr_of(app, sel ? Pair.Sel : Pair.None) | nc.A_DIM)
+		put(app, y, x + w - n - 1, fit(v, n + 1, true), n + 1, base)
+		return
+	}
+	put(app, y, x, fit(text, w, true), w, base)
+}
+
+// A bar of frac of w cells in eighths. Footprint in blue (brighter on the selected row),
+// RSS dim gray, so the two are not read as the same measure.
+draw_mem_bar :: proc(app: ^App, y, x, w: int, frac: f64, rss, sel: bool) {
+	if w <= 0 {
+		return
+	}
+	left := [9]string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"}
+	pr := rss ? Pair.None : (sel ? Pair.Mem : Pair.Bar)
+	attr := attr_of(app, sel ? on_sel(pr) : pr) | (rss ? nc.A_DIM : 0)
+	e := int(clamp(frac, 0, 1) * f64(w * 8) + 0.5)
+	if frac > 0 && e == 0 {
+		e = 1
+	}
+	for k in 0 ..< w {
+		q := clamp(e - k * 8, 0, 8)
+		if q == 0 {
+			break
+		}
+		g := left[q]
+		if !app.g.braille {
+			g = q >= 4 ? "#" : ""
+		}
+		if g != "" {
+			put(app, y, x + k, g, 1, attr)
+		}
 	}
 }

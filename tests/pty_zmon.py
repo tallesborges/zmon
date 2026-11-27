@@ -246,11 +246,11 @@ def live_checks():
     resize(52, 30)
     s = wait_for(lambda s: big_decode(s.splitlines()[0:3], 0) not in (None, "-") and re.search(r"^.{8,} CPU peak \d+%", s.splitlines()[0]) is not None, timeout=3)
     save("live-52x30", s if s is not None else cap())
-    record("live: 52 cols: stacked tiles", s is not None and s.splitlines()[9].startswith("PROCESS"), "" if s else repr(cap()))
+    record("live: 52 cols: stacked tiles", s is not None and s.splitlines()[9].startswith(" PROCESS"), "" if s else repr(cap()))
     resize(40, 12)
     s = wait_for(lambda s: [l[:4] for l in s.splitlines()[:3]] == ["CPU ", "MEM ", "swap"], timeout=3)
     save("live-40x12", s if s is not None else cap())
-    record("live: 40x12: too short for tiles, the 3-row ticker", s is not None and s.splitlines()[3].startswith("PROCESS"), "" if s else repr(cap()))
+    record("live: 40x12: too short for tiles, the 3-row ticker", s is not None and s.splitlines()[3].startswith(" PROCESS"), "" if s else repr(cap()))
     resize(22, 12)
     s = wait_for(lambda s: re.match(r"^CPU +\d+%", s.splitlines()[0]) is not None and re.match(r"^MEM +\d+%", s.splitlines()[1]) is not None, timeout=3)
     save("live-22x12", s if s is not None else cap())
@@ -279,9 +279,21 @@ def detail(screen):
     return None
 
 
+CURSOR = "▌"
+BAR_RUN = re.compile(r" [█▉▊▋▌▍▎▏#]+(?= |$)")
+
+
+def norm(line):
+    """A process-list row without its gutter (col 0: the cursor mark or a space) and
+    without its memory bar, so the cells parse as before."""
+    if line[:1] in (" ", CURSOR, ">"):
+        line = line[1:]
+    return BAR_RUN.sub("", line)
+
+
 def row(screen, name):
     """Cells of the first tree row named `name`: (indent, cpu, mem, up)."""
-    for line in (screen or "").splitlines()[2:]:
+    for line in map(norm, (screen or "").splitlines()[2:]):
         # PID and USER sit between the name and CPU when the pane is wide enough.
         m = re.match(r"^( *)[▾▸ ] (\S+)(?: +(\d+) +([A-Za-z_][\w.-]*))? +(\S+) +((?:R )?\S+)(?: +(\S+))?\s*$", line)
         if m and m.group(2) == name:
@@ -298,15 +310,15 @@ def goto_pid(pid):
     return wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == pid)
 
 
-SGR_REVERSE = re.compile(r"\x1b\[(?:[0-9;]*;)?7m")
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def cap_marked():
-    """(plain lines, index of the reverse-video line or None), from one capture."""
-    raw = tmux("capture-pane", "-e", "-p", "-t", "s").splitlines()
-    sel = next((i for i, l in enumerate(raw) if SGR_REVERSE.search(l)), None)
-    return [SGR.sub("", l) for l in raw], sel
+    """(plain lines, index of the selected process row or None), from one capture: the
+    row with the cursor mark in its gutter."""
+    lines = cap().splitlines()
+    sel = next((i for i, l in enumerate(lines) if l.startswith(CURSOR)), None)
+    return lines, sel
 
 
 def to_bytes(v):
@@ -317,7 +329,7 @@ def to_bytes(v):
 def list_rows(lines):
     """(name, cpu, mem) of each flat-list row (100 cols: name, CPU, MEM, UP), from the
     line after the header to the detail line."""
-    h = next((i for i, l in enumerate(lines) if l.startswith("PROCESS ")), None)
+    h = next((i for i, l in enumerate(lines) if l.startswith(" PROCESS ")), None)
     if h is None:
         return None, []
     has_pid, has_user = " PID " in lines[h], " USER " in lines[h]
@@ -325,7 +337,7 @@ def list_rows(lines):
     for l in lines[h + 1:]:
         if l.startswith("pid "):
             break
-        parts = l.split()
+        parts = norm(l).split()
         if len(parts) >= 5 and parts[-3] == "R":  # RSS from the ps fallback: "R 232M"
             parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
         if len(parts) >= 4 + has_pid + has_user:
@@ -437,7 +449,7 @@ def sort_checks():
         record("sort: t shows the tree, same process, ancestors expanded", s is not None and d is not None and d[0] == kid and len(line) - len(line.lstrip()) > 0, str(d))
         keys("m")
         s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
-        lines = (s or "").splitlines()
+        lines = [norm(l) for l in (s or "").splitlines()]
         zi = next((i for i, l in enumerate(lines) if l == tree_line(s, "zmon")), -1)
         ki = next((i for i, l in enumerate(lines) if l == tree_line(s, "sleep")), -1)
         record("sort: tree siblings by MEM (zmon before its smaller sibling sleep)", s is not None and 0 <= zi < ki and detail(s)[0] == kid, f"zmon row {zi}, sleep row {ki}")
@@ -617,7 +629,7 @@ def other_users_dup():
 
 
 def tree_line(screen, name):
-    for line in (screen or "").splitlines():
+    for line in map(norm, (screen or "").splitlines()):
         if re.match(rf"^ *[▾▸ ] {re.escape(name)} ", line):
             return line
     return None
@@ -869,7 +881,7 @@ def sel_cells():
     lines, sel = cap_marked()
     if sel is None:
         return None
-    parts = lines[sel].split()
+    parts = norm(lines[sel]).split()
     if len(parts) >= 5 and parts[-3] == "R":
         parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
     return (" ".join(parts[:-3]), parts[-3], parts[-2], parts[-1]) if len(parts) >= 4 else None
@@ -1053,7 +1065,7 @@ def tree_detail(screen):
 def fam_lines(screen):
     """(indent, marker, tree mem) of each zqx-fam row, top to bottom."""
     out = []
-    for line in (screen or "").splitlines():
+    for line in map(norm, (screen or "").splitlines()):
         m = re.match(r"^( *)([▾▸ ]) zqx-fam(?: +\d+ +[A-Za-z_][\w.-]*)? +(\S+) +((?:R )?\S+) +\S+\s*$", line)
         if m:
             out.append((len(m.group(1)), m.group(2), m.group(4)))
@@ -1484,14 +1496,14 @@ def column_checks():
             record("cols: WindowServer shows its system user", w and w[0][4] == ps_user(int(ws[0]))[:8] and w[0][4] != ps_user(kid)[:8], str(w[:1] and w[0][3:]))
         for wd, want_pid, want_user in ((60, True, True), (40, True, False), (30, True, False), (24, False, False)):
             resize(wd, 30)
-            s = wait_for(lambda s: (hl := next((l for l in s.splitlines() if l.startswith("PROCESS")), None)) is not None and len(hl) <= wd
+            s = wait_for(lambda s: (hl := next((l for l in s.splitlines() if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd
                          and (" PID" in hl) == want_pid and (" USER" in hl) == want_user, timeout=2)
-            hl = next((l for l in (s or cap()).splitlines() if l.startswith("PROCESS")), "")
+            hl = next((l for l in (s or cap()).splitlines() if l.startswith(" PROCESS")), "")
             record(f"cols: {wd} cols: PID {'kept' if want_pid else 'dropped'}, USER {'kept' if want_user else 'dropped'}", s is not None, hl)
         resize(60, 30)
         keys("t")
         s = wait_for(lambda s: re.search(r"PROCESS +PID +USER +CPU% +TREE(?: MEM)? ↓", s) is not None, timeout=2)
-        record("cols: tree at 60 cols keeps PID and USER", s is not None, next((l for l in cap().splitlines() if l.startswith("PROCESS")), ""))
+        record("cols: tree at 60 cols keeps PID and USER", s is not None, next((l for l in cap().splitlines() if l.startswith(" PROCESS")), ""))
         keys("q")
         exited(pfx)
     finally:
@@ -1710,7 +1722,8 @@ SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 
 def styled(raw):
     """Screen rows as lists of (char, attrs): attrs is a frozenset of 'bold', 'dim',
-    'rev', and 'fg<N>', following tmux's SGR output across rows."""
+    'rev', 'fg<N>' (8 colors), 'fg:<N>' and 'bg:<N>' (256 colors), following tmux's SGR
+    output across rows."""
     st = set()
     rows = []
     for line in raw.splitlines():
@@ -1738,8 +1751,14 @@ def styled(raw):
                     st = {a for a in st if not a.startswith("fg")} | {f"fg{c}"}
                 elif c == 39:
                     st = {a for a in st if not a.startswith("fg")}
-                elif c == 38 and k + 2 < len(codes):
+                elif c in (38, 48) and k + 2 < len(codes) and codes[k + 1] == 5:
+                    kind = "fg" if c == 38 else "bg"
+                    st = {a for a in st if not a.startswith(kind)} | {f"{kind}:{codes[k + 2]}"}
                     k += 2
+                elif 40 <= c <= 47:
+                    st = {a for a in st if not a.startswith("bg")} | {f"bg{c}"}
+                elif c == 49:
+                    st = {a for a in st if not a.startswith("bg")}
                 k += 1
             pos = m.end()
         for ch in line[pos:]:
@@ -2364,7 +2383,7 @@ def layout_checks():
         goto_pid(kid)
         keys("v")
         s = wait_for(lambda s: footer(s).startswith("layout: ticker") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
-        record("tiles live: v -> ticker (1 row at 100 cols)", s is not None and s.splitlines()[1].startswith("PROCESS"), "")
+        record("tiles live: v -> ticker (1 row at 100 cols)", s is not None and s.splitlines()[1].startswith(" PROCESS"), "")
         s = wait_for(lambda s: "v layout" in footer(s), timeout=4)  # the note goes after 3 s
         d = detail(cap())
         record("tiles live: selection kept through v (by identity)", d is not None and d[0] == kid, str(d))
@@ -2385,7 +2404,7 @@ def layout_checks():
         resize(100, 10)
         keys("v")
         s = wait_for(lambda s: footer(s).startswith("layout: tiles") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
-        record("tiles live: 10 rows: tiles fall back to the ticker, the list keeps 5 rows", s is not None and s.splitlines()[1].startswith("PROCESS"), (s or cap()).splitlines()[0][:60])
+        record("tiles live: 10 rows: tiles fall back to the ticker, the list keeps 5 rows", s is not None and s.splitlines()[1].startswith(" PROCESS"), (s or cap()).splitlines()[0][:60])
         keys("q")
         code, same = exited(pfx)
         record("tiles live: q exits 0", code == "0" and same, f"exit={code}")
@@ -2414,6 +2433,154 @@ def layout_checks():
     record("tiles: CPU line cells green, yellow at 50%, red at 75% (ANSI capture)", cols and all(cols.values()) and any(st[5][cx][1] & {"fg31"} for cx in cols), f"{sum(cols.values())}/{len(cols)} cells")
     keys("q")
     exited(pfx)
+
+
+BAR_CHARS = "█▉▊▋▌▍▎▏"
+EIGHTH = {"█": 8, "▉": 7, "▊": 6, "▋": 5, "▌": 4, "▍": 3, "▎": 2, "▏": 1}
+
+
+def bar_of(line, start, width):
+    """Eighths filled in a bar of `width` cells starting at column `start`."""
+    return sum(EIGHTH.get(ch, 0) for ch in line.ljust(start + width)[start:start + width])
+
+
+def list_layout(header, cols):
+    """Column starts of a list header with a gutter: name at 1, then PID, USER, CPU, MEM,
+    the bar, UP (the widths zmon uses)."""
+    wide = cols >= 40
+    cpu_w, mem_w, up_w = (6, 7, 6) if wide else (5, 7, 0)
+    if "TREE" in header:
+        mem_w = 11 if wide else 8
+    name_w = cols - 1 - cpu_w - mem_w - up_w
+    pid_w = 6 if name_w - 6 >= 12 else 0
+    user_w = 9 if pid_w and name_w - 6 - 9 >= 14 else 0
+    name_w -= pid_w + user_w
+    want = 13 if cols >= 90 else 9
+    bar_w = want if name_w - want >= 14 else 0
+    name_w -= bar_w
+    x_mem = 1 + name_w + pid_w + user_w + cpu_w
+    return {"cpu": x_mem - cpu_w, "cpu_w": cpu_w, "mem": x_mem, "mem_w": mem_w, "bar": x_mem + mem_w + 1, "bar_w": bar_w - 1 if bar_w else 0}
+
+
+def polish_checks():
+    """The process list: the selection band and cursor, faint idle CPU, and memory bars."""
+    pfx = start(104, 30, "polish", env="-u NO_COLOR LANG=en_US.UTF-8", kid=True)
+    try:
+        wait_for(lambda s: detail(s) is not None and re.search(r"^.{60,}\d+\.\d ", s, re.M) is not None, timeout=5)
+        time.sleep(1.2)
+        lines, sel = cap_marked()
+        save("polish-list-104", "\n".join(lines))
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        h = next(i for i, l in enumerate(lines) if l.startswith(" PROCESS "))
+        L = list_layout(lines[h], 104)
+        body = [i for i in range(h + 1, len(lines)) if lines[i].strip() and not lines[i].startswith("pid ")][:20]
+        record("polish: one row has the cursor mark ▌ in the gutter", sel == h + 1 and sum(lines[i].startswith(CURSOR) for i in body) == 1, f"row {sel}")
+        sel_cells_st = [a for ch, a in st[sel][1:104]]
+        record("polish: the selected row is a quiet band (256-color gray 237), not reverse video", all("bg:237" in a for a in sel_cells_st) and not any("rev" in a for a in sel_cells_st), "")
+        name_attrs = attrs_at(st, sel, 1, 10) or set()
+        record("polish: selected text bold on the band", "bold" in name_attrs and "dim" not in name_attrs, str(name_attrs))
+        others = [a for i in body if i != sel for ch, a in st[i] if ch != " "]
+        record("polish: other rows have no band and no reverse", not any("bg:237" in a or "rev" in a for a in others), "")
+        record("polish: header aligned with the names (gutter)", lines[h].startswith(" PROCESS") and all(lines[i][0] in " " + CURSOR for i in body), lines[h][:12])
+        # CPU: colored when busy, faint at 0.0, dim "-" when unknown.
+        busy = idle = 0
+        for i in body:
+            v = lines[i][L["cpu"]:L["cpu"] + L["cpu_w"]].strip()
+            a = attrs_at(st, i, L["cpu"], L["cpu"] + L["cpu_w"]) or set()
+            if i == sel:
+                continue
+            if v == "0.0":
+                idle += 1
+                if "fg:240" not in a:
+                    record("polish: an idle 0.0 CPU cell is faint gray", False, f"{v} {a}")
+                    break
+            elif v not in ("-", "") and float(v) >= 0.1:
+                busy += 1
+                if not a & {"fg31", "fg32", "fg33"}:
+                    record("polish: a busy CPU cell is colored", False, f"{v} {a}")
+                    break
+        else:
+            record("polish: idle 0.0 faint gray, busy CPU colored", idle > 0 and busy > 0, f"{idle} idle, {busy} busy")
+        # Memory bars: relative to the largest row on screen, footprint blue, RSS gray.
+        vals = []
+        for i in body:
+            m = lines[i][L["mem"]:L["mem"] + L["mem_w"]].strip()
+            vals.append((i, m, to_bytes(m), bar_of(lines[i], L["bar"], L["bar_w"])))
+        top = max(v for _, _, v, _ in vals if v)
+        bad = [(m, e) for _, m, v, e in vals if v and abs(e - v / top * L["bar_w"] * 8) > L["bar_w"] * 8 * 0.05 + 1]
+        record(f"polish: each bar is MEM / the largest MEM on screen ({L['bar_w']} cells)", L["bar_w"] == 12 and not bad and any(e == 96 for *_, e in vals), str(bad[:3]))
+        rss = [i for i, m, *_ in vals if m.startswith("R ")]
+        foot = [i for i, m, *_ in vals if not m.startswith("R ") and m != "-" and i != sel]
+        rss_ok = all("fg:67" not in (attrs_at(st, i, L["bar"], L["bar"] + L["bar_w"]) or {"fg:67"}) and "dim" in (attrs_at(st, i, L["bar"], L["bar"] + L["bar_w"]) or set()) for i in rss)
+        foot_ok = all("fg:67" in (attrs_at(st, i, L["bar"], L["bar"] + L["bar_w"]) or set()) for i in foot)
+        record("polish: footprint bars muted blue, RSS (R) bars dim gray", foot and foot_ok and rss_ok, f"{len(foot)} footprint, {len(rss)} RSS")
+        rmark = [lines[i][L["mem"]:L["mem"] + L["mem_w"]] for i in rss]
+        record("polish: the R of RSS stays in the MEM cell, dim", all(re.fullmatch(r" *R +\S+", c) for c in rmark) and all("dim" in (attrs_at(st, i, L["mem"], L["mem"] + L["mem_w"] - len(lines[i][L["mem"]:L["mem"] + L["mem_w"]].split()[-1]) - 1) or set()) for i in rss), str(rmark[:2]))
+        # An RSS row (another user's process, read by ps): its bar dim gray, its R dim.
+        ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
+        if ws:
+            goto_pid(int(ws[0]))
+            s = wait_for(lambda s: (c := sel_cells()) is not None and c[2].startswith("R "), timeout=12)
+            lines, wsel = cap_marked()
+            st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+            ba = attrs_at(st, wsel, L["bar"], L["bar"] + L["bar_w"]) or set()
+            record("polish: an RSS row's bar is dim gray, not blue", s is not None and bar_of(lines[wsel], L["bar"], L["bar_w"]) > 0 and "dim" in ba and not ba & {"fg34", "fg:67"}, str(ba))
+            keys("g")
+            wait_for(lambda s: next((i for i, l in enumerate(s.splitlines()) if l.startswith(CURSOR)), None) == sel, timeout=2)
+        # Navigation moves the cursor mark by one row; the band follows.
+        keys("j")
+        s = wait_for(lambda s: (x := next((i for i, l in enumerate(s.splitlines()) if l.startswith(CURSOR)), None)) == sel + 1, timeout=2)
+        record("polish: j moves the cursor mark down one row", s is not None)
+        keys("k")
+        wait_for(lambda s: next((i for i, l in enumerate(s.splitlines()) if l.startswith(CURSOR)), None) == sel, timeout=2)
+        # Tree: tree memory bars; kernel_task and launchd get none.
+        keys("t", "g")
+        s = wait_for(lambda s: (x := tree_line(s, "kernel_task")) is not None, timeout=2)
+        lines = s.splitlines()
+        save("polish-tree-104", s)
+        h = next(i for i, l in enumerate(lines) if l.startswith(" PROCESS "))
+        L = list_layout(lines[h], 104)
+        rows_t = [(i, norm(lines[i])) for i in range(h + 1, len(lines)) if lines[i].strip() and not lines[i].startswith("pid ")]
+        top2 = [i for i, l in rows_t if re.match(r"^ *[▾▸ ] (kernel_task|launchd) ", l)]
+        record("polish: tree: no bar for kernel_task and launchd", len(top2) == 2 and all(bar_of(lines[i], L["bar"], L["bar_w"]) == 0 for i in top2), "")
+        deep = [i for i, l in rows_t if i not in top2 and to_bytes(lines[i][L["mem"]:L["mem"] + L["mem_w"]].strip().lstrip("≥").replace("R ", "")) or 0]
+        record("polish: tree: deeper rows have bars on the tree memory scale", deep and any(bar_of(lines[i], L["bar"], L["bar_w"]) == 96 for i in deep), str(len(deep)))
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        kt = top2[0]
+        record("polish: unknown CPU ('-') is dim, not the faint idle gray", lines[kt][L["cpu"]:L["cpu"] + L["cpu_w"]].strip() == "-" and "fg:240" not in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or {"fg:240"})
+               and "dim" in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or set()), "")
+        keys("t")
+        # Widths: bars only while the numbers keep room.
+        for wd, bar_w, pid in ((64, 8, True), (40, 0, True), (30, 0, False)):
+            resize(wd, 30)
+            s = wait_for(lambda s: (hl := next((l for l in s.splitlines() if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd and (" PID" in hl) == pid
+                         and "MEM ↓" in hl and (" USER" in hl) == (wd >= 60), timeout=3)
+            lines = (s or cap()).splitlines()
+            save(f"polish-list-{wd}", "\n".join(lines))
+            hi = next((i for i, l in enumerate(lines) if l.startswith(" PROCESS")), None)
+            L = list_layout(lines[hi], wd) if hi is not None else {"bar_w": -1}
+            got = max((bar_of(lines[i], L["bar"], L["bar_w"]) for i in range(hi + 1, hi + 6)), default=0) if hi is not None and L["bar_w"] else 0
+            record(f"polish: {wd} cols: bars {bar_w} cells{' (max full)' if bar_w else ' (none)'}, PID {'kept' if pid else 'dropped'}, numbers kept",
+                   s is not None and L["bar_w"] == bar_w and (got == bar_w * 8 if bar_w else not any(ch in BAR_CHARS for l in lines[hi + 1:hi + 6] for ch in l[1:])) and re.search(r"MEM ↓", lines[hi]) is not None, lines[hi] if hi is not None else "")
+        keys("q")
+        exited(pfx)
+
+        # Without color: the cursor mark and bold carry the selection.
+        pfx = start(104, 30, "polish-nocolor", env="LANG=en_US.UTF-8 NO_COLOR=1")
+        wait_for(lambda s: detail(s) is not None, timeout=5)
+        raw = tmux("capture-pane", "-e", "-p", "-t", "s")
+        st = styled(raw)
+        lines, sel = cap_marked()
+        save("polish-nocolor", "\n".join(lines))
+        record("polish: NO_COLOR: the cursor mark, bold text, no color or reverse", sel is not None and "bold" in (attrs_at(st, sel, 1, 10) or set())
+               and not any(a & {"rev"} or any(x.startswith(("fg", "bg")) for x in a) for row in st for _, a in row), "")
+        keys("q")
+        exited(pfx)
+    finally:
+        try:
+            os.kill(read(pfx + ".kid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
 
 
 def main():
@@ -2504,6 +2671,7 @@ def main():
     net_checks()
     slow_checks()
     layout_checks()
+    polish_checks()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

@@ -303,6 +303,29 @@ other key cancel, and nothing is sent.
   where it can.
 - Search `enter` selects the process in the current view: in the list it moves to its
   row; in the tree its ancestors expand.
+- Rows: a 1-column gutter, the name, PID and USER, CPU%, MEM, a memory bar, UP:
+
+  ```
+   PROCESS                         PID USER      CPU%  MEM ↓                 UP
+  ▌Brave Origin Helper (Aperitif) 1005 someone     14   1.2G ████████████    3h
+   OrbStack Helper                1139 someone    0.4   676M ██████▌         3h
+   WindowServer                    408 _windows    47 R 230M ██▎             6d
+  ```
+
+- Selection: a quiet band (256-color gray 237) across the row, bold text, and a blue
+  `▌` in the gutter (`>` without UTF-8). Without 256 colors there is no band; with
+  `NO_COLOR` no color at all; the gutter mark and bold still show the row.
+- CPU: colored only when a process works (green, yellow at 50%, red at 75%). A measured
+  idle `0.0` is faint gray (256-color 240; dim without 256 colors); an unknown `-` is
+  dim, so the two stay apart.
+- Memory bar: the row's MEM over the largest MEM on screen, in eighths (12 cells from 90
+  columns, else 8). Footprint in a muted blue (brighter on the selected row), RSS from
+  the ps fallback in dim gray, so the two measures are not read as one; the `R` before
+  an RSS value is dim. In the tree the bar is the tree memory (footprint, or RSS when no
+  member has a footprint; a `≥` partial total still gets its bar), and `kernel_task`
+  and `launchd` get none, so the scale stays useful. Bars come after the numbers: they
+  are left out first when the pane narrows (about 60 columns and below), before PID and
+  USER.
 - PID and USER (the effective owner; names looked up once per UID with `getpwuid_r`,
   the number when there is no name; cut to 8 characters, other users dimmed) follow the
   name. As the pane narrows, USER goes first (below about 60 columns in the list), then
@@ -410,6 +433,7 @@ Demo fixture (same values as the Bubble Tea playground):
 
 - The top band: see Layouts.
 - Below 40 columns the list and the tree drop UP. Below 60 it indents 1 column per level, not 2.
+- Memory bars from about 60 columns (12 cells from 90); see Processes.
 - Below 34 columns the demo table uses short headers (`MiB`, `1h Δ`) and drops units.
 - Below 20x3 the screen shows `WxH: too small`.
 
@@ -473,7 +497,7 @@ CPU line growing from the right, the stacked tiles at 52 columns, and the ticker
 40x12 and 22 columns. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
 MEM column non-increasing with `-` last right after `m`, the top row selected (checked
-by its reverse video), `c` giving `CPU ↓` with a non-increasing CPU column at once and
+by its gutter mark), `c` giving `CPU ↓` with a non-increasing CPU column at once and
 no scan, and with a CPU burner (`yes`) started then (new, so placed by its first value
 at the bottom): the order held over 2 refreshes with the burner not on top, `j` every
 1.2 s holding the rerank past 5 s, the selection kept through the rerank, the burner
@@ -578,6 +602,17 @@ cells green, yellow, and red by value in an ANSI capture. Live: the tile numbers
 `vm_stat` and `vm.swapusage`, `v` keeping the selected process, the `v layout` hint, `v`
 as search text, `v` doing nothing in the inspector, the ticker fallback at 10 rows,
 `--layout nope` and `--layout charts` exiting 2, and the usage naming `tiles|ticker`.
+
+Process list polish, in `pty_zmon.py`, live at 104 columns: one row with the `▌` mark,
+the selected row a gray-237 band with bold text and no reverse video, no band on the
+other rows, the header aligned with the names; idle `0.0` CPU faint gray (240) and busy
+values colored; every bar equal to MEM over the largest MEM on screen (within 5% plus
+one eighth) and the largest one full; footprint bars muted blue (67), an RSS row
+(WindowServer, read by ps) dim gray with a dim `R`; `j` and `k` moving the mark; in the
+tree, no bar for `kernel_task` and `launchd`, bars on the tree memory scale, and the
+unknown `-` dim, not faint; at 64 columns 8-cell bars with PID and USER, at 40 PID and
+no bars, at 30 neither; with `NO_COLOR`, the mark and bold with no color or reverse
+anywhere. The other checks read rows without the gutter and the bar.
 
 `endproc` tests: each check (gone, zombie, PID reused, PID 0 and 1, zmon, its ancestors,
 each of the three UIDs, unreadable path, system path) and the system path list.
