@@ -147,19 +147,54 @@ otherwise.
 
 ## Inspector
 
-`i` in the live list or tree shows one process in place of the list: its executable
-path, each argument on its own line (`arg 0`, `arg 1`, ...), working directory, parent,
-owner, PID, thread count (and how many are running), and cumulative CPU time (user +
-system since it started; not its age and not CPU %). `f` shows its open files, `n` its
-network sockets. The selection stays where it was; `esc` goes back.
+`i` in the live list or tree shows one process in place of the list. Layout (B1):
 
-| Key | Details | Open files / Network |
-|-----|---------|----------------------|
-| `f` | show open files | show open files |
-| `n` | show network | show network |
+```
+zqx-insp  pid 64956                                                       snapshot 3s ago
+   cwd  ~/projects/example                 cpu  0.4%     threads  3  0 running
+parent  bash  pid 64930                    mem  312M     cputime  0.30 s
+  user  someone (you)                       up  2d 04h
+── Details ─ f Files 5 ─ n Network 0 ──────────────────────────────────────────────────
+COMMAND  6 args, as typed
+  0 zqx-insp  (the path below)
+  ...
+```
+
+- Title: the name (bold), its PID, and on the right the snapshot's age (`snapshot 3s
+  ago`; `3s ago` below 72 columns), `reading 1s...`, or `waiting for an earlier read`;
+  `exited ·` first when the process has left the list.
+- Header, 3 rows in fixed columns, labels dim and right-aligned, values bright: `cwd`
+  (or `app` when the path is in an app bundle, the outermost `.app`), `parent` with its
+  PID, `user` (`(you)` for yours); `cpu`, `mem`, `up`, which are live from the process
+  list each second (CPU in the CPU chart's color, memory in the MEM chart's blue; `R`
+  before RSS from the ps fallback, as in the list); and from 80 columns the snapshot's
+  `threads` and `cputime` (`via ps` when it comes from the ps fallback). A value too long
+  for its column ends with `…`. Below 80 columns threads and CPU time are only in
+  Details.
+- Tab row, on every view: the current one in reverse video, the others with their key
+  in cyan (`esc` for Details, `f`, `n`), Files and Network with their counts once read.
+- Details: `COMMAND` with the argument count, one argument per row (argument 0 as the
+  executable's name when it is the path), a long argument cut with `…` and its length
+  (`1504 ch`); `PATH`, wrapped at `/`, spaces, and commas; `CWD`; `THREADS` and how many
+  are running; `CPU TIME` with user and system. `~` stands for your home folder.
+- Files: a bar of the descriptor kinds (files blue, sockets cyan, pipes magenta, other
+  dim) and its legend, the `disk I/O` line, then `FD MODE TYPE NAME` rows; a name too
+  long for the row keeps its start and end with `…` between (`w` shows it in full); a
+  path in an app bundle starts at the app's name.
+- Network: counts (`2 listening   4 connected   1 UDP   2 unix, not listed`), then a
+  table `PROTO FD STATE LOCAL REMOTE / SCOPE` (no FD column below 72 columns):
+  listeners first, then TCP connections, then UDP. `ESTABLISHED` green, `LISTEN` cyan,
+  other TCP states yellow; `all interfaces` yellow, `loopback only` dim.
+- `↓ N more` at the bottom right when the view goes on.
+
+| Key | Details | Files / Network |
+|-----|---------|-----------------|
+| `f` | Files | Files |
+| `n` | Network | Network |
 | `r` | read again | read again |
+| `w` | wrap long values in full, or cut them again | same |
 | `up`/`down`, `j`/`k`, `pgup`/`pgdn`, `g`/`G` | scroll | scroll |
-| `esc` | back to the list | back to the details |
+| `esc` | back to the list | back to Details |
 | `q`, `i` | back to the list | back to the list |
 
 - On demand, for that one process: read when you press `i`, `f`, `n`, or `r`, never for
@@ -175,12 +210,13 @@ network sockets. The selection stays where it was; `esc` goes back.
 - Each snapshot is checked against the process's PID and start time before and after
   it is read. If it exited or its PID is now another process, nothing is shown
   (`it has exited; nothing read`). If it exits while the inspector is open, the title
-  says `has exited since` and the old snapshot stays until `r`.
+  says `exited`, the live values show `-`, and the old snapshot stays until `r`.
 - Arguments: from `sysctl(KERN_PROCARGS2)`. The environment, which that call returns
   after the arguments, is never parsed or shown; the buffer is zeroed and freed. At most
-  64 arguments (`showing 64 of 83 arguments`) and 1,024 bytes each (`[cut]`).
+  64 arguments (`showing 64 of 83 arguments`) and 1,024 bytes each (`[first 1024
+  bytes]` with `w`).
 - Text is cleaned for the terminal: control characters (including escape sequences),
-  invalid UTF-8, and bidirectional controls show as `?`. Long values wrap.
+  invalid UTF-8, and bidirectional controls show as `?`.
 - Open files: `PROC_PIDLISTFDS`, then the path and mode (`r`, `w`, `rw`) of each file;
   sockets, pipes, and other kinds by type. At most 1,024 (`first 1024 shown; more are
   not listed`). `no open files` and `permission denied` are different results.
@@ -189,13 +225,12 @@ network sockets. The selection stays where it was; `esc` goes back.
   has no per-file counter.
 - Network: the socket fds from the same fd list, then `PROC_PIDFDSOCKETINFO` for each:
   local OS state only. Nothing is sent, opened, scanned, or resolved (no DNS); addresses
-  stay numeric. Three groups: `TCP listening` (with `loopback only` or `all
-  interfaces`), `TCP connections` (state and both endpoints, `ESTABLISHED
-  127.0.0.1:51320 -> 127.0.0.1:51318`), and `UDP` (bound, with its peer only when it is
-  connected, else `no peer`; never counted as listening or as a session). IPv4 and IPv6
-  (`tcp4`, `tcp6`, `tcp46` for an IPv6 socket that also takes IPv4; `[::1]:port`). Unix
-  and other sockets are counted, not listed. `no sockets`, `no TCP or UDP sockets`,
-  `permission denied`, `N of M sockets could not be read`, and the 1,024-fd cap are
+  stay numeric. Listeners show their scope (`loopback only` or `all interfaces`), TCP
+  connections their state and remote end, UDP sockets a `-` state and their peer only
+  when connected (else `no peer`; never counted as listening or as a connection). IPv4
+  and IPv6 (`tcp4`, `tcp6`, `tcp46` for an IPv6 socket that also takes IPv4;
+  `[::1]:port`). Unix and other sockets are counted, not listed. `no sockets`, `no TCP
+  or UDP sockets`, `permission denied`, `N could not be read`, and the 1,024-fd cap are
   told apart.
 - Threads and CPU time: `PROC_PIDTASKINFO`. Another user's process refuses it: threads
   show `unavailable: permission denied (another user's process)`, never 0, and CPU time
@@ -203,11 +238,11 @@ network sockets. The selection stays where it was; `esc` goes back.
   3s old`).
 - Another user's process: its path is shown; arguments, working directory, and open
   files show `permission denied (another user's process)`. No sudo.
-- In a narrow pane, a label that would leave too little room goes on its own row, with
-  the value indented below it.
+- Widths: checked at 104, 72, and 52 columns. Below 9 rows the header is left out; the
+  title and tab row stay.
 - `K`, `m`, `c`, `t`, and `/` do nothing while the inspector is open. `i` is query
-  text in search and does nothing in `--demo`. Model: `inspect/` (no OS calls); UI:
-  `src/inspector.odin`.
+  text in search and does nothing in `--demo`. Model: `inspect/` (no OS calls); reads:
+  `src/inspector.odin`; layout: `src/inspector_view.odin`.
 
 ## End a process
 
@@ -520,9 +555,9 @@ RSS within 2 queries, its RSS within 10% of `/bin/ps`, WindowServer via ps, zmon
 staying native, and PID 0 staying `-` and `no access`.
 
 `inspect` tests also cover addresses (IPv4, IPv6 short forms, v4-mapped, loopback and
-wildcard scopes), TCP state names, the network grouping (listeners, connections, UDP
-with and without a peer, dual-stack, unix counts, unread sockets), and its empty, denied,
-and capped cases.
+wildcard scopes), TCP state names, socket order and counts, the snapshot's caps and
+zeroing, and the layout text helpers (cut, middle cut, `~`, app names, soft wrap, the
+kind bar's cells).
 
 `inspect` tests: arguments parsed without the environment that follows them, 64-argument
 and short-buffer cases, bad buffers, text cleaning (escape sequences, C1, bidirectional
@@ -533,26 +568,35 @@ modes, fd types, and the CPU time format.
 Inspector and columns, in `pty_zmon.py`, only on disposable processes for the details
 and files (a tiny C program run with synthetic arguments, a secret environment variable,
 a known working directory, 2 idle threads, about 0.3 s of CPU, a file open `rw` and one
-open `w`; one with no open files; one with 1,100; one with 83 arguments). Checks: name,
-PID, path, each argument (one with spaces, one with an escape sequence shown as `?` and
-not reaching the terminal, one of 1,504 bytes cut at 1,024), the environment not shown,
-cwd, parent, user, PID, 3 threads, CPU time matching `ps`, the list keys doing nothing,
-the open files with modes and their count, `r` showing a closed file gone and a new one
-open, the 4 MiB write in the disk I/O line, `esc` back to details and to the list with
-the same selection, `no open files`, the 1,024 cap, the argument cap, an exit while
-open and `r`/`f` after it, another user's process (denied args, cwd, files, threads;
-CPU time via ps; its details are not saved), the 24-column layout, and `i` as search
-text. Columns: PID and USER on every visible row matching `ps`, `root` for launchd, the
-WindowServer user, and which columns remain at 100, 60, 40, 30, and 24 columns and in
-the tree at 60.
+open `w`; one with no open files; one with 1,100; one with 83 arguments). Details: the
+title (name, PID, snapshot age), each argument (spaces kept, an escape sequence shown as
+`?` and not reaching the terminal, a 1,504-character one cut with `1504 ch`, and in full
+with `w`), the argument count, PATH, CWD, THREADS 3, CPU TIME matching `ps`, the
+header's identity, live, and snapshot columns, and in an ANSI capture: dim labels,
+bright values, the CPU value bold in a chart color, memory bold blue, the current tab in
+reverse video, and the other tabs' keys cyan; the environment not shown, the list keys
+doing nothing. Files: the known file `rw`, the tab count, the kind bar and legend, the
+disk I/O line, `r` after the fixture closes a file and opens another, the 4 MiB write,
+`esc` back to Details and to the list with the same selection, `no open files`, the
+1,024 cap with `↓ N more`, the argument cap, an exit while open (`exited`, live values
+`-`) and `r`/`f` after it, another user's process (denied COMMAND, CWD, files, threads;
+CPU time via ps; header `threads -` and `cputime … via ps`; its screens are not saved),
+and `i` as search text. Widths: at 104, 72, and 52 columns (each checked only once the
+screen is drawn at that width), the header columns (identity at 0, live at 42 or 38,
+snapshot at 56 only from 80), values 2 after their labels and cut with `…`, the title's
+age form, the tab row, the arguments, PATH in full, the bar and middle-cut file names,
+and an empty network view. Columns: PID and USER on every visible row matching `ps`,
+`root` for launchd, the WindowServer user, and which columns remain at 100, 60, 40, 30,
+and 24 columns and in the tree at 60.
 
 Network, on a disposable process with loopback sockets only (TCP listeners on 127.0.0.1
 and `[::1]`, a client connected to the first and the accepted side, a UDP socket bound
-with no peer, a UDP socket connected to it, and a unix socket pair): the title counts,
-each row against the ports the fixture reports, the section order, the unix pair counted
-and not listed, `r` after the fixture closes its connections (they and the connected UDP
-gone, listeners kept), `esc` to details, a process with no IP sockets, another user's
-process denied (not `no sockets`), and the 30-column layout. Slow reads, with
+with no peer, a UDP socket connected to it, and a unix socket pair): the tab count and
+summary, each row against the ports the fixture reports, the order, ESTABLISHED green
+and LISTEN cyan, `r` after the fixture closes its connections (they and the connected
+UDP gone, listeners kept), `esc` to Details, a process with no IP sockets, another
+user's process denied (not `no sockets`), and the 52-column table without the FD
+column. Slow reads, with
 `ZMON_INSPECT_DELAY_MS=2500` (a test hook that makes each read wait): `reading` at once,
 `esc` and navigation during the read, one worker thread, a new read waiting, refreshes
 not adding threads, the stale first read dropped and the second process shown, the
@@ -612,7 +656,10 @@ to test another build. Test hooks: `ZMON_PS_BIN=/abs/path` runs that program ins
 - Homebrew ncurses reads terminfo from `~/.terminfo` and its own share dir, not
   `/usr/share/terminfo`.
 
-- Inspector limits: a read that stalls holds the one worker, so later reads wait behind
+- Inspector limits: the header's live values (cpu, mem, up) and the snapshot values
+  below them have different ages; the title's age is the snapshot's. Wide characters
+  (for example CJK) in a value can misalign a row. A read that stalls holds the one
+  worker, so later reads wait behind
   it until it returns (the UI stays usable, and the title says it is waiting). Thread
   names, per-thread CPU, and the files and sockets of another user's processes are not
   shown. A socket's traffic is not shown: open is not in use there either. The

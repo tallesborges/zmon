@@ -1696,40 +1696,191 @@ def build_insp():
     return os.path.join(d, "zqx-insp")
 
 
-def insp_title(s):
+TABS = re.compile(r"^── (esc )?Details ─ (f )?Files( \d+)? ─ (n )?Network( \d+)?")
+TITLE_RIGHT = re.compile(r"(snapshot \d+s ago|\d+s ago|reading \d+s\.\.\.|reading\.\.\.|waiting for an earlier read \(\d+s\))\s*$")
+
+
+def insp(s):
+    """The inspector on a screen: view, counts, title parts, header, body, footer; or None."""
     lines = (s or "").splitlines()
-    return next((l for l in lines if l.startswith("INSPECT ") or l.startswith("OPEN FILES ")), None)
+    ti = next((i for i, l in enumerate(lines) if TABS.match(l)), None)
+    if ti is None:
+        return None
+    m = TABS.match(lines[ti])
+    view = "details" if m.group(1) is None else "files" if m.group(2) is None else "network"
+    has_hdr = ti >= 4 and re.search(r"  pid \d+", lines[ti - 4]) is not None
+    hi = ti - 4 if has_hdr else ti - 1
+    title = lines[hi] if hi >= 0 else ""
+    tm = re.match(r"^(.*?)  pid (\d+)", title)
+    rm = TITLE_RIGHT.search(title)
+    body = lines[ti + 1:-1]
+    if body:  # the "↓ N more" mark sits at the right end of the last body row
+        body[-1] = re.sub(r" [↓v] \d+ more\s*$", "", body[-1])
+    return {
+        "view": view, "files": int(m.group(3)) if m.group(3) else None, "net": int(m.group(5)) if m.group(5) else None,
+        "title": title, "name": tm.group(1) if tm else None, "pid": int(tm.group(2)) if tm else None,
+        "right": rm.group(1) if rm else "", "exited": "exited ·" in title,
+        "header": lines[hi + 1:ti] if has_hdr else [], "tabs": lines[ti], "tabs_y": ti, "body": body,
+        "footer": lines[-1] if lines else "", "more": re.search(r"[↓v] (\d+) more", lines[-2] if len(lines) > 1 else ""),
+    }
 
 
-def insp_line(s, label):
-    """Text of the inspector line with this label (first row only)."""
-    for l in (s or "").splitlines():
-        if l.startswith(label + " ") and len(l) > 8:
-            return l[8:].rstrip() if not label[0].isdigit() else l
+def insp_title(s):
+    i = insp(s)
+    return i["title"] if i else None
+
+
+def header_fields(i, cols):
+    """{label: value} from the 3 header rows, by column (B1: id, live, and from 80 cols snapshot)."""
+    out = {}
+    id_w = min(42, cols - 14)
+    for l in i["header"]:
+        l = l.ljust(cols)
+        for a, b in ((0, id_w - 1), (id_w, id_w + 14), (id_w + 14, id_w + 38)):
+            m = re.match(r"^\s*([a-z]+)  (.*?)\s*$", l[a:b])
+            if m:
+                out[m.group(1)] = m.group(2)
+    return out
+
+
+def d_args(i):
+    """[(index, text)] of the COMMAND rows (continuation rows of a wrapped argument join)."""
+    out, on = [], False
+    for l in i["body"]:
+        if l.startswith("COMMAND"):
+            on = True
+            continue
+        if not on:
+            continue
+        if l.strip() == "":
+            break
+        if len(l) > 4 and l[:3].strip().isdigit() and l[3] == " ":
+            out.append([int(l[:3]), l[4:].rstrip()])
+        elif out and l.startswith("    ") and not l.strip().startswith("showing"):
+            out[-1][1] += l[4:].rstrip()
+    return [tuple(a) for a in out]
+
+
+def d_field(i, label):
+    for l in i["body"]:
+        if l.startswith(label + " "):
+            return l[len(label) + 1:].strip()
     return None
+
+
+def d_path(i):
+    body = i["body"]
+    k = next((n for n, l in enumerate(body) if l == "PATH"), None)
+    if k is None:
+        return None
+    parts = []
+    for l in body[k + 1:]:
+        if not l.startswith("    "):
+            break
+        parts.append(l[4:].rstrip())
+    return "".join(parts)
 
 
 FD_TYPES = ("file", "socket", "pipe", "kqueue", "other", "shm", "sem", "fsevt", "chan", "nexus", "netpol")
 
 
-def file_rows(s):
-    """(fd, mode, type, name) of the open-files rows (100 cols: the label column is 15
-    wide; a long name continues on rows that start with 15 spaces)."""
-    out = []
-    for l in (s or "").splitlines():
-        m = re.match(r"^ {0,3}(\d+) (\S*) *(\S+) (.*?)\s*$", l)
-        if m and m.group(3) in FD_TYPES or (m and m.group(2) in FD_TYPES):
-            fd, mode, typ, name = m.groups()
-            if mode in FD_TYPES:
-                mode, typ, name = "", mode, (typ + " " + name).strip()
-            out.append([int(fd), mode, typ, name])
-        elif out and l.startswith(" " * 15) and l.strip():
-            out[-1][3] += l.strip()
+def file_rows(i):
+    """(fd, mode, type, name) rows under "  FD MODE TYPE   NAME" (17-column lead)."""
+    if not i:
+        return []
+    out, on = [], False
+    for l in i["body"]:
+        if l.startswith("  FD MODE TYPE"):
+            on = True
+            continue
+        if not on:
+            continue
+        if l[:4].strip().isdigit() and l[10:17].strip() in FD_TYPES:
+            out.append([int(l[:4]), l[5:9].strip(), l[10:17].strip(), l[17:].rstrip()])
+        elif out and l.startswith(" " * 17) and l.strip():
+            out[-1][3] += l[17:].rstrip()
     return [tuple(r) for r in out]
 
 
+def net_rows(i):
+    """{fd: (proto, state, local, far)} from the network table (wide: with an FD column)."""
+    out, on = {}, False
+    if not i:
+        return out
+    for l in i["body"]:
+        if l.startswith("PROTO"):
+            on = True
+            wide = " FD " in l
+            continue
+        if not on or not l.strip():
+            continue
+        if wide:
+            m = re.match(r"^(\S+) +fd(\d+) +(\S+) +(\S+) +(.*?)\s*$", l)
+            if m:
+                out[int(m.group(2))] = (m.group(1), m.group(3), m.group(4), m.group(5))
+        else:
+            m = re.match(r"^(\S+) +(\S+) +(\S+) +(.*?)\s*$", l)
+            if m:
+                out[len(out)] = (m.group(1), m.group(2), m.group(3), m.group(4))
+    return out
+
+
+SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
+
+
+def styled(raw):
+    """Screen rows as lists of (char, attrs): attrs is a frozenset of 'bold', 'dim',
+    'rev', and 'fg<N>', following tmux's SGR output across rows."""
+    st = set()
+    rows = []
+    for line in raw.splitlines():
+        row, pos = [], 0
+        for m in SGR_RE.finditer(line):
+            for ch in line[pos:m.start()]:
+                row.append((ch, frozenset(st)))
+            codes = [int(x) if x else 0 for x in m.group(1).split(";")] if m.group(1) else [0]
+            k = 0
+            while k < len(codes):
+                c = codes[k]
+                if c == 0:
+                    st = set()
+                elif c == 1:
+                    st.add("bold")
+                elif c == 2:
+                    st.add("dim")
+                elif c == 7:
+                    st.add("rev")
+                elif c == 22:
+                    st -= {"bold", "dim"}
+                elif c == 27:
+                    st.discard("rev")
+                elif 30 <= c <= 37:
+                    st = {a for a in st if not a.startswith("fg")} | {f"fg{c}"}
+                elif c == 39:
+                    st = {a for a in st if not a.startswith("fg")}
+                elif c == 38 and k + 2 < len(codes):
+                    k += 2
+                k += 1
+            pos = m.end()
+        for ch in line[pos:]:
+            row.append((ch, frozenset(st)))
+        rows.append(row)
+    return rows
+
+
+def attrs_at(rows, y, x0, x1):
+    """The set of attrs shared by the non-space cells in row y, columns [x0, x1)."""
+    cells = [a for ch, a in rows[y][x0:x1] if ch != " "]
+    if not cells:
+        return None
+    common = set(cells[0])
+    for a in cells[1:]:
+        common &= a
+    return common
+
+
 def inspector_checks():
-    """i and f, on disposable processes only (no real process's details are saved)."""
+    """i, f, n, and w, on disposable processes only (no real process's details are saved)."""
     fx = build_insp()
     d = os.path.join(OUT, "insp")
     os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
@@ -1739,7 +1890,7 @@ def inspector_checks():
            f"'{fx}' empty '{d}' & echo $! > '{OUT}/insp.empty'\n"
            f"'{fx}' many '{d}' & echo $! > '{OUT}/insp.many'\n"
            f"'{fx}' args '{d}' {' '.join(['zqx-a'] * 80)} & echo $! > '{OUT}/insp.args'\n")
-    pfx = start(100, 40, "insp", pre=pre)
+    pfx = start(104, 40, "insp", env="-u NO_COLOR LANG=en_US.UTF-8", pre=pre)
     pids = []
     try:
         wait_for(lambda s: detail(s) is not None, timeout=4)
@@ -1751,134 +1902,145 @@ def inspector_checks():
             time.sleep(0.05)  # the fixture has its threads, CPU time, cwd, and files
         goto_pid(normal)
         keys("i")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and f"INSPECT zqx-insp (pid {normal})" in t, timeout=2)
-        save("insp-details", s)
-        record("insp: i opens details with name and PID", s is not None, insp_title(s))
-        record("insp: path is the fixture", (insp_line(s, "path") or "").endswith("/kids/zqx-insp"), "")
-        record("insp: arguments one per line, spaces kept", insp_line(s, "arg 1") == "normal" and insp_line(s, "arg 3") == "zqx two words", f"{insp_line(s, 'arg 3')!r}")
-        record("insp: control characters shown as '?', not sent to the terminal", insp_line(s, "arg 4") == "?[31mzqx-red", repr(insp_line(s, "arg 4")))
-        record("insp: threads: 3 (2 idle threads + main)", (insp_line(s, "threads") or "").startswith("3 ("), insp_line(s, "threads"))
-        m = re.match(r"(\d+)\.(\d\d) s \(user ", insp_line(s, "cputime") or "")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == normal and "snapshot" in i["right"] and d_args(i) and header_fields(i, 104).get("cpu") != "-", timeout=4)
+        save("insp-details-104", s)
+        i = insp(s)
+        record("insp: i opens Details: name, PID, snapshot age, tabs", i is not None and i["view"] == "details" and i["name"] == "zqx-insp" and re.fullmatch(r"snapshot \d+s ago", i["right"]) is not None, i and i["title"])
+        a = dict(d_args(i))
+        record("insp: arguments one per row, spaces kept", a.get(1) == "normal" and a.get(3) == "zqx two words", str(a.get(3)))
+        record("insp: control characters shown as '?', not sent to the terminal", a.get(4) == "?[31mzqx-red", repr(a.get(4)))
+        record("insp: COMMAND counts the arguments", "COMMAND  6 args, as typed" in i["body"], "")
+        record("insp: a 1,504-character argument is cut to the row with its length", re.fullmatch(r"zqx-L+…  1504 ch", a.get(5) or "") is not None and len(i["body"][[n for n, l in enumerate(i["body"]) if l.startswith("  5 ")][0]]) <= 104, (a.get(5) or "")[-12:])
+        record("insp: PATH is the fixture", (d_path(i) or "").endswith("/kids/zqx-insp"), "")
+        record("insp: CWD", (d_field(i, "CWD") or "").endswith("/insp/zqx-cwd"), "")
+        record("insp: THREADS 3, 1 or 0 running", re.fullmatch(r"3  [01] running now", d_field(i, "THREADS") or "") is not None, d_field(i, "THREADS"))
+        m = re.match(r"TIME (\d+)\.(\d\d) s  user [\d.]+ s · system [\d.]+ s", d_field(i, "CPU") or "")
         ps_t = subprocess.run(["ps", "-o", "time=", "-p", str(normal)], capture_output=True, text=True).stdout.strip()
         pm = re.fullmatch(r"(\d+):(\d+)\.(\d+)", ps_t)
         shown = int(m.group(1)) + int(m.group(2)) / 100 if m else None
         want = int(pm.group(1)) * 60 + int(pm.group(2)) + int(pm.group(3)) / 100 if pm else None
-        record("insp: cputime = user + system, about 0.3 s, matches ps", shown is not None and want is not None and shown >= 0.25 and abs(shown - want) <= 0.06, f"{insp_line(s, 'cputime')} vs ps {ps_t}")
-        record("insp: cwd, parent, user, pid", (insp_line(s, "cwd") or "").endswith("/insp/zqx-cwd") and insp_line(s, "parent") == f"bash (pid {runner})"
-               and (insp_line(s, "user") or "").endswith("you)") and insp_line(s, "pid") == str(normal), f"{insp_line(s, 'parent')} {insp_line(s, 'user')}")
-        seen = s
-        keys("G")
-        s = wait_for(lambda s: "[cut]" in s, timeout=2)
-        seen += s or ""
-        record("insp: a 1,504-byte argument is cut at 1,024 bytes, wrapped", s is not None and "LLLL" in s, "")
-        record("insp: the environment is not shown", "ZQX_SECRET" not in seen and "zqx-env-value" not in seen)
+        record("insp: CPU TIME = user + system, about 0.3 s, matches ps", shown is not None and want is not None and shown >= 0.25 and abs(shown - want) <= 0.06, f"{d_field(i, 'CPU')} vs ps {ps_t}")
+        h = header_fields(i, 104)
+        record("insp: header: cwd, parent, user (you)", h.get("cwd", "").startswith(d.replace(os.environ["HOME"], "~")[:20]) or h.get("cwd", "").endswith("…"), str({k: h.get(k) for k in ("cwd", "parent", "user")}))
+        record("insp: header: parent bash with its pid, user is you", h.get("parent") == f"bash  pid {runner}" and (h.get("user") or "").endswith("(you)"), str(h.get("parent")))
+        record("insp: header (104 cols): live cpu/mem/up, snapshot threads/cputime", re.fullmatch(r"[\d.]+%", h.get("cpu", "")) is not None and re.fullmatch(r"\d+[KMG]", h.get("mem", "")) is not None
+               and re.fullmatch(r"\d+s|\d+m \d\ds", h.get("up", "")) is not None and re.fullmatch(r"3  [01] running", h.get("threads", "")) is not None and h.get("cputime", "").endswith(" s"), str(h))
         raw = tmux("capture-pane", "-e", "-p", "-t", "s")
         record("insp: no raw escape from the argument reaches the screen", "\x1b[31mzqx" not in raw)
-        keys("g")
+        rows = styled(raw)
+        hy = i["tabs_y"] - 3
+        lab, val = attrs_at(rows, hy, 0, 6), attrs_at(rows, hy + 1, 8, 12)
+        record("insp: header labels dim and right-aligned, values bright", rows[hy][0][0] == " " and "dim" in (lab or set()) and val is not None and "dim" not in val, f"{''.join(c for c, _ in rows[hy][:12])!r} {lab} {val}")
+        cpu_attrs = attrs_at(rows, hy, 47, 54) or set()
+        record("insp: cpu value bold in the CPU chart color", "bold" in cpu_attrs and cpu_attrs & {"fg31", "fg32", "fg33"}, str(cpu_attrs))
+        mem_attrs = attrs_at(rows, hy + 1, 47, 54) or set()
+        record("insp: mem value bold blue (the MEM chart color)", "bold" in mem_attrs and "fg34" in mem_attrs, str(mem_attrs))
+        tabs = i["tabs"]
+        x = tabs.index(" Details ")
+        record("insp: the current tab is reverse video; the others' keys cyan", "rev" in (attrs_at(rows, i["tabs_y"], x, x + 9) or set())
+               and "fg36" in (attrs_at(rows, i["tabs_y"], tabs.index(" f ") + 1, tabs.index(" f ") + 2) or set()), tabs[:40])
+        record("insp: footer", i["footer"].startswith("esc back  f files  n network  w wrap long values  r refresh"), i["footer"])
+
+        keys("w")
+        s = wait_for(lambda s: (i := insp(s)) is not None and "w cut long values" in i["footer"], timeout=2)
+        i = insp(s)
+        a = dict(d_args(i))
+        record("insp: w wraps long values in full", a.get(5) == "zqx-" + "L" * 1020 + "  [first 1024 bytes]", f"{len(a.get(5) or '')} chars")
+        seen = s
+        keys("G")
+        s = wait_for(lambda s: (i := insp(s)) is not None and d_field(i, "CWD") is not None, timeout=2)
+        seen += s or ""
+        record("insp: the environment is not shown", "ZQX_SECRET" not in seen and "zqx-env-value" not in seen)
+        keys("w", "g")
 
         keys("m", "c", "t", "K", "/")  # list keys do nothing in the inspector
         time.sleep(0.3)
         s = cap()
-        record("insp: m, c, t, K, / do nothing here", insp_title(s) is not None and "INSPECT" in insp_title(s) and "y/N" not in s and prompt(s) is None)
+        record("insp: m, c, t, K, / do nothing here", insp(s) is not None and insp(s)["view"] == "details" and "y/N" not in s and prompt(s) is None)
 
         keys("f")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("OPEN FILES"), timeout=2)
-        save("insp-files", s)
-        rows = file_rows(s)
-        known = [r for r in rows if r[3].endswith("/zqx-known.txt")]
-        record("insp: f lists open files; the known file is open rw", known and known[0][1:3] == ("rw", "file"), str(known[:1] and known[0][:3]))
-        n_open = re.search(r"· (\d+) open ·", insp_title(s) or "")
-        record("insp: title counts the open files", n_open is not None and int(n_open.group(1)) == len(rows), f"{n_open and n_open.group(1)} vs {len(rows)} rows")
-        record("insp: first snapshot: disk I/O needs r again; open is not in use", "r again to measure" in s and "open is not in use" in s)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and file_rows(i), timeout=2)
+        save("insp-files-104", s)
+        i = insp(s)
+        rows_f = file_rows(i)
+        known = [r for r in rows_f if r[3].endswith("/zqx-known.txt")]
+        record("insp: f: Files tab; the known file is open rw", known and known[0][1:3] == ("rw", "file"), str(known[:1] and known[0][:3]))
+        record("insp: the Files tab counts the open files", i["files"] == len(rows_f) == 5, f"{i['files']} vs {len(rows_f)} rows")
+        record("insp: kind bar and legend", set(i["body"][0]) == {"█"} and len(i["body"][0]) == 104 and i["body"][1].strip() == "█ 5 files", i["body"][1])
+        record("insp: first snapshot: disk I/O needs r again; open is not in use", "disk I/O r again to measure · whole process · open is not in use" in i["body"], "")
         os.kill(normal, signal.SIGUSR1)
         os.kill(normal, signal.SIGUSR2)
         time.sleep(1.2)
         keys("r")
-        s = wait_for(lambda s: any(r[3].endswith("/zqx-second.txt") for r in file_rows(s)), timeout=3)
+        s = wait_for(lambda s: any(r[3].endswith("/zqx-second.txt") for r in file_rows(insp(s))), timeout=3)
         save("insp-files-refreshed", s if s is not None else cap())
-        rows = file_rows(s)
-        record("insp: r: the closed file is gone, the new one is open r", s is not None and not any(r[3].endswith("/zqx-known.txt") for r in rows)
-               and [r[1] for r in rows if r[3].endswith("/zqx-second.txt")] == ["r"], "")
-        m = re.search(r"wrote ([\d.]+) (B|KiB|MiB|GiB) in the last", s or "")
+        rows_f = file_rows(insp(s))
+        record("insp: r: the closed file is gone, the new one is open r", s is not None and not any(r[3].endswith("/zqx-known.txt") for r in rows_f)
+               and [r[1] for r in rows_f if r[3].endswith("/zqx-second.txt")] == ["r"], "")
+        m = re.search(r"wrote ([\d.]+) (B|KiB|MiB|GiB) in \d+ s · whole process", s or "")
         wrote = float(m.group(1)) * {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}[m.group(2)] if m else 0
         record("insp: disk I/O since the last snapshot shows the 4 MiB write", wrote >= 4 * (1 << 20) * 0.95, m.group(0) if m else "no I/O line")
 
         keys("Escape")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("INSPECT"), timeout=2)
-        record("insp: esc in files goes back to details", s is not None)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
+        record("insp: esc in Files goes back to Details; the Files count stays on its tab", s is not None and insp(s)["files"] == 5)
         keys("Escape")
-        s = wait_for(lambda s: insp_title(s) is None and detail(s) is not None, timeout=2)
+        s = wait_for(lambda s: insp(s) is None and detail(s) is not None, timeout=2)
         record("insp: esc again: the list, same selection", s is not None and detail(s)[0] == normal, str(detail(s) and detail(s)[0]))
 
         goto_pid(empty)
         keys("i", "f")
-        s = wait_for(lambda s: "no open files" in s, timeout=2)
-        record("insp: a process with no open files: 'no open files', 0 open", s is not None and "· 0 open ·" in (insp_title(s) or ""), insp_title(s))
+        s = wait_for(lambda s: (i := insp(s)) is not None and "no open files" in i["body"], timeout=2)
+        record("insp: no open files: 'no open files', Files 0", s is not None and insp(s)["files"] == 0, "")
         keys("q")
         goto_pid(many)
         t0 = time.monotonic()
         keys("i", "f")
         s = wait_for(lambda s: "more are not listed" in s, timeout=3)
         dt = time.monotonic() - t0
-        record("insp: 1,100 open fds: first 1024 listed, the rest flagged", s is not None and "· 1024 open ·" in (insp_title(s) or ""), f"{dt:.2f} s key to screen")
+        record("insp: 1,100 open fds: first 1024 listed, the rest flagged", s is not None and insp(s)["files"] == 1024 and insp(s)["more"] is not None, f"{dt:.2f} s key to screen")
         keys("q")
         goto_pid(args)
         keys("i")
+        s = wait_for(lambda s: (i := insp(s)) is not None and "COMMAND  83 args, as typed" in i["body"], timeout=2)
+        keys("G")
         s = wait_for(lambda s: "showing 64 of 83 arguments" in s, timeout=2)
-        if s is None:
-            keys("G")
-            s = wait_for(lambda s: "showing 64 of 83 arguments" in s, timeout=2)
         record("insp: 83 arguments: 64 shown, the count given", s is not None)
         keys("q")
 
         goto_pid(doomed)
         keys("i")
-        wait_for(lambda s: (t := insp_title(s)) is not None and f"(pid {doomed})" in t, timeout=2)
+        wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == doomed and d_args(i), timeout=2)
         os.kill(doomed, 9)
-        s = wait_for(lambda s: "has exited since" in s, timeout=3)
-        record("insp: the process exits: the title says so, the snapshot stays", s is not None and insp_line(s, "arg 1") == "normal")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["exited"], timeout=3)
+        record("insp: the process exits: the title says so, the snapshot stays, live values '-'", s is not None and dict(d_args(insp(s))).get(1) == "normal" and header_fields(insp(s), 104).get("cpu") == "-")
         keys("r")
-        s = wait_for(lambda s: "it has exited; nothing read" in s, timeout=2)
-        record("insp: r after the exit: nothing read", s is not None and insp_line(s, "arg 1") is None)
+        s = wait_for(lambda s: (i := insp(s)) is not None and "it has exited; nothing read" in i["body"], timeout=2)
+        record("insp: r after the exit: nothing read", s is not None and not d_args(insp(s)))
         keys("f")
-        s = wait_for(lambda s: "it has exited; nothing read" in s and "OPEN FILES" in (insp_title(s) or ""), timeout=2)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and "it has exited; nothing read" in i["body"], timeout=2)
         record("insp: f after the exit: nothing read", s is not None)
         keys("q")
 
         goto_pid(1)  # another user's process: only check the words; the screen is not saved
         keys("i")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and "(pid 1)" in t, timeout=2)
-        record("insp: another user's process: args and cwd denied", s is not None and insp_line(s, "arg 0") is None
-               and (insp_line(s, "args") or "").startswith("permission denied (another user") and (insp_line(s, "cwd") or "").startswith("permission denied"), "")
-        record("insp: another user's process: threads unavailable (not 0), CPU time via ps with its age", (insp_line(s, "threads") or "").startswith("unavailable: permission denied")
-               and re.match(r"\S.* via ps, \d+s old \(user \+ system", insp_line(s, "cputime") or "") is not None, f"{insp_line(s, 'threads')} | {re.sub(r'^[^ ]+', 'T', insp_line(s, 'cputime') or '')}")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == 1 and "snapshot" in i["right"], timeout=2)
+        i = insp(s)
+        record("insp: another user's process: COMMAND and CWD denied", s is not None and not d_args(i) and "COMMAND  permission denied (another user's process)" in i["body"]
+               and (d_field(i, "CWD") or "").startswith("permission denied"), "")
+        record("insp: another user's process: threads unavailable (not 0), CPU TIME via ps with its age", (d_field(i, "THREADS") or "").startswith("unavailable: permission denied")
+               and re.search(r" via ps, \d+s old · user \+ system", d_field(i, "CPU") or "") is not None, "")
+        h = header_fields(i, 104)
+        record("insp: another user's process: header threads '-', cputime via ps, user not you", h.get("threads") == "-" and h.get("cputime", "").endswith("via ps") and "(you)" not in h.get("user", ""), "")
         keys("f")
-        s = wait_for(lambda s: "OPEN FILES" in (insp_title(s) or ""), timeout=2)
-        record("insp: another user's open files: denied, not 'no open files'", s is not None and "permission denied (another user" in s and "no open files" not in s)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and "snapshot" in i["right"], timeout=2)
+        record("insp: another user's open files: denied, not 'no open files'", s is not None and "permission denied (another user's process)" in insp(s)["body"] and "no open files" not in s)
         keys("q")
-
-        goto_pid(normal)
-        resize(24, 18)
-        keys("i")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and "INSPECT" in t, timeout=2)
-        save("insp-24x18", s)
-        lines = (s or "").splitlines()
-        pi = next((i for i, l in enumerate(lines) if l.startswith("path ")), None)
-        record("insp: 24 cols: details wrap the path", pi is not None and lines[pi + 1].startswith(" " * 8) and lines[pi + 1].strip() != "", "")
-        record("insp: 24 cols: the footer still says esc back", (footer(s) or "").startswith("esc back"))
-        keys("f")
-        s = wait_for(lambda s: "OPEN FILES" in (insp_title(s) or ""), timeout=2)
-        save("insp-files-24x18", s)
-        lines = (s or "").splitlines()
-        hi = next((i for i, l in enumerate(lines) if l.strip().startswith("FD MODE TYPE")), None)
-        record("insp: 24 cols: files stack the fd line over an indented name", hi is not None and lines[hi + 1].startswith("  NAME"), "")
-        keys("q")
-        resize(100, 40)
 
         keys("/")
         type_text("zqxi")
         s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqxi", timeout=2)
-        record("insp: i typed in search is query text", s is not None and insp_title(s) is None)
+        record("insp: i typed in search is query text", s is not None and insp(s) is None)
         keys("Escape")
         keys("q")
         code, same = exited(pfx)
@@ -1889,6 +2051,74 @@ def inspector_checks():
                 os.kill(pid, 9)
             except ProcessLookupError:
                 pass
+
+
+def width_checks():
+    """B1 at 104, 72, and 52 columns on the same disposable process: the header columns,
+    the tab row, and each body."""
+    fx = build_insp()
+    d = os.path.join(OUT, "insp-w")
+    os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
+    pre = f"'{fx}' normal '{d}' --zqx-flag=one 'zqx two words' & echo $! > '{OUT}/inspw-fx.pid'\n"
+    pfx = start(104, 40, "insp-w", pre=pre)
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        pid = read(f"{OUT}/inspw-fx.pid")
+        wait_file(os.path.join(d, "ready"))
+        goto_pid(pid)
+        keys("i")
+        wait_for(lambda s: (i := insp(s)) is not None and d_args(i), timeout=2)
+        def laid_out(s, cols):
+            """Drawn at this width (not old rows cut by the resize): the title's right side
+            and the header's snapshot column follow the width."""
+            i = insp(s)
+            if i is None or not d_args(i) or len(i["tabs"]) != cols:
+                return False
+            wide_ok = i["right"].startswith("snapshot") if cols >= 72 else re.fullmatch(r"\d+s ago", i["right"]) is not None
+            snap_ok = ("threads" in i["header"][0]) == (cols >= 80)
+            return wide_ok and snap_ok
+        for cols in (104, 72, 52):
+            resize(cols, 40)
+            s = wait_for(lambda s: laid_out(s, cols), timeout=3)
+            save(f"insp-details-{cols}", s if s is not None else cap())
+            i = insp(s)
+            id_w = min(42, cols - 14)
+            hdr = [l.ljust(cols) for l in i["header"]]
+            labels_ok = [l[:6] for l in hdr] == ["   cwd", "parent", "  user"] and [l[id_w:id_w + 3] for l in hdr] == ["cpu", "mem", " up"]
+            snap_ok = ([l[id_w + 14:id_w + 21] for l in hdr[:2]] == ["threads", "cputime"]) if cols >= 80 else all(l[id_w + 14:].strip() == "" for l in hdr)
+            record(f"insp {cols}: header columns: id at 0, live at {id_w}, snapshot {'at ' + str(id_w + 14) if cols >= 80 else 'left out'}", labels_ok and snap_ok, " | ".join(l.rstrip() for l in hdr))
+            record(f"insp {cols}: values start 2 after the labels; long ones end with …", all(l[6:8] == "  " and l[8] != " " for l in hdr) and all(len(l.rstrip()) <= cols for l in hdr)
+                   and (hdr[0][:id_w - 1].rstrip().endswith("…") or len(hdr[0][:id_w - 1].rstrip()) < id_w - 1), "")
+            right = "snapshot" if cols >= 72 else ""
+            record(f"insp {cols}: title right side {'snapshot Ns ago' if right else 'Ns ago'}", (i["right"].startswith("snapshot") if right else re.fullmatch(r"\d+s ago", i["right"]) is not None), i["right"])
+            record(f"insp {cols}: tab row spans the pane", re.match(r"^── Details ─ f Files( \d+)? ─ n Network( \d+)? ─", i["tabs"]) is not None and len(i["tabs"]) == cols and i["tabs"].endswith("─"), i["tabs"][:40])
+            a = dict(d_args(i))
+            rows_ok = all(len(l) <= cols for l in i["body"])
+            record(f"insp {cols}: arguments fit, flags whole", a.get(3) == "--zqx-flag=one" and a.get(4) == "zqx two words" and rows_ok, str(a))
+            p = d_path(i)
+            record(f"insp {cols}: PATH wraps soft, in full", p is not None and p.endswith("/kids/zqx-insp") and os.path.realpath(p) == os.path.realpath(fx), "")
+            keys("f")
+            s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and file_rows(i), timeout=2)
+            save(f"insp-files-{cols}", s if s is not None else cap())
+            i = insp(s)
+            fr = file_rows(i)
+            names_ok = all(len(r[3]) <= cols - 17 for r in fr) and any("…" in r[3] for r in fr if len(r[3]) == cols - 18) or all(len(r[3]) <= cols - 18 for r in fr)
+            record(f"insp {cols}: files: bar is the pane wide, names middle-cut to fit", len(i["body"][0]) == cols and names_ok, str([r[3][-20:] for r in fr][3:5]))
+            keys("n")
+            s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and "snapshot" in i["right"] or (i := insp(s)) is not None and i["view"] == "network" and re.fullmatch(r"\d+s ago", i["right"]), timeout=2)
+            save(f"insp-net-{cols}", s if s is not None else cap())
+            i = insp(s)
+            record(f"insp {cols}: network: no sockets for this process", i is not None and i["body"][0] == "no sockets" and i["net"] == 0, i and i["body"][0])
+            keys("Escape")
+            wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
+        keys("q")
+        keys("q")
+        exited(pfx)
+    finally:
+        try:
+            os.kill(read(f"{OUT}/inspw-fx.pid"), 9)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
 
 
 NET_C = r"""
@@ -1978,23 +2208,13 @@ def wait_file(path, timeout=5.0):
     return os.path.exists(path)
 
 
-def net_rows(s):
-    """{(label, text)} rows of the network view at 100 cols (label column 13 wide)."""
-    out = []
-    for l in (s or "").splitlines():
-        m = re.match(r"^((?:tcp|udp|ip)(?:4|6|46) fd\d+) +(.*?)\s*$", l)
-        if m:
-            out.append((m.group(1), m.group(2)))
-    return out
-
-
 def net_checks():
     """n in the inspector, on a disposable process with loopback sockets only."""
     fx = build_net()
     d = os.path.join(OUT, "net")
     os.makedirs(d, exist_ok=True)
     pre = f"'{fx}' '{d}' & echo $! > '{OUT}/netfx.pid'\n"
-    pfx = start(100, 40, "net", pre=pre)
+    pfx = start(104, 40, "net", env="-u NO_COLOR LANG=en_US.UTF-8", pre=pre)
     pids = []
     try:
         wait_for(lambda s: detail(s) is not None, timeout=4)
@@ -2005,57 +2225,59 @@ def net_checks():
         P = {k: int(v) for k, v in ports.items()}
         goto_pid(pid)
         keys("i")
-        wait_for(lambda s: (t := insp_title(s)) is not None and "INSPECT" in t, timeout=3)
+        wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=3)
         keys("n")
-        s = wait_for(lambda s: (t := net_title(s)) is not None and "snapshot" in t, timeout=3)
-        save("net-100x40", s if s is not None else cap())
-        t = net_title(s)
-        record("net: n opens the socket snapshot; title counts 2 listening, 2 connected, 2 UDP", t is not None and "· 2 listening · 2 connected · 2 UDP ·" in t, t)
-        rows = dict(net_rows(s))
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and "snapshot" in i["right"], timeout=3)
+        save("net-104x40", s if s is not None else cap())
+        i = insp(s)
+        record("net: n opens the Network tab; it counts 6 sockets", i is not None and i["net"] == 6, i and i["tabs"][:50])
+        record("net: summary: 2 listening, 2 connected, 2 UDP, 2 unix not listed", i is not None and i["body"][0] == "2 listening   2 connected   2 UDP   2 unix, not listed", i and i["body"][0])
+        rows = net_rows(i)
         lo4 = f"127.0.0.1:{P['l4']}"
-        record("net: TCP listener on 127.0.0.1, loopback only", rows.get(f"tcp4 fd{P['fd_l4']}") == f"{lo4}  loopback only", rows.get(f"tcp4 fd{P['fd_l4']}"))
-        record("net: TCP listener on [::1], IPv6, loopback only", rows.get(f"tcp6 fd{P['fd_l6']}") == f"[::1]:{P['l6']}  loopback only", rows.get(f"tcp6 fd{P['fd_l6']}"))
+        record("net: TCP listener on 127.0.0.1, LISTEN, loopback only", rows.get(P["fd_l4"]) == ("tcp4", "LISTEN", lo4, "loopback only"), str(rows.get(P["fd_l4"])))
+        record("net: TCP listener on [::1], IPv6, loopback only", rows.get(P["fd_l6"]) == ("tcp6", "LISTEN", f"[::1]:{P['l6']}", "loopback only"), str(rows.get(P["fd_l6"])))
         record("net: client and accepted side ESTABLISHED, numeric, both directions",
-               rows.get(f"tcp4 fd{P['fd_cl']}") == f"ESTABLISHED 127.0.0.1:{P['cl']} -> {lo4}"
-               and rows.get(f"tcp4 fd{P['fd_ac']}") == f"ESTABLISHED {lo4} -> 127.0.0.1:{P['cl']}", str([rows.get(f"tcp4 fd{P[k]}") for k in ("fd_cl", "fd_ac")]))
-        record("net: UDP bound, no peer (not a listener)", rows.get(f"udp4 fd{P['fd_ub']}") == f"127.0.0.1:{P['ub']}  no peer  loopback only", rows.get(f"udp4 fd{P['fd_ub']}"))
-        record("net: connected UDP shows its peer, no TCP state", rows.get(f"udp4 fd{P['fd_uc']}") == f"127.0.0.1:{P['uc']} -> 127.0.0.1:{P['ub']}", rows.get(f"udp4 fd{P['fd_uc']}"))
-        lines = (s or "").splitlines()
-        order = [l.split(" (")[0] for l in lines if re.match(r"^ *(TCP listening|TCP connections|UDP) \(\d+\)", l.strip())]
-        record("net: sections: listening, then connections, then UDP", [o.strip() for o in order] == ["TCP listening", "TCP connections", "UDP"], str(order))
-        record("net: the unix socket pair is counted, not listed", "also 2 local (unix) and 0 other sockets, not listed" in (s or ""))
+               rows.get(P["fd_cl"]) == ("tcp4", "ESTABLISHED", f"127.0.0.1:{P['cl']}", lo4) and rows.get(P["fd_ac"]) == ("tcp4", "ESTABLISHED", lo4, f"127.0.0.1:{P['cl']}"), str([rows.get(P[k]) for k in ("fd_cl", "fd_ac")]))
+        record("net: UDP bound: state '-', no peer (not a listener)", rows.get(P["fd_ub"]) == ("udp4", "-", f"127.0.0.1:{P['ub']}", "no peer"), str(rows.get(P["fd_ub"])))
+        record("net: connected UDP shows its peer, no TCP state", rows.get(P["fd_uc"]) == ("udp4", "-", f"127.0.0.1:{P['uc']}", f"127.0.0.1:{P['ub']}"), str(rows.get(P["fd_uc"])))
+        order = list(rows)
+        record("net: order: listening, then connections, then UDP", order == [P["fd_l4"], P["fd_l6"], P["fd_cl"], P["fd_ac"], P["fd_ub"], P["fd_uc"]], str(order))
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        y = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^tcp4 +fd{P['fd_cl']} ", l))
+        lyn = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^tcp4 +fd{P['fd_l4']} ", l))
+        record("net: ESTABLISHED green, LISTEN cyan", "fg32" in (attrs_at(st, y, 13, 24) or set()) and "fg36" in (attrs_at(st, lyn, 13, 19) or set()), "")
         os.kill(pid, signal.SIGUSR1)
         wait_file(os.path.join(d, "closed"))
         keys("r")
-        s = wait_for(lambda s: (t := net_title(s)) is not None and "· 2 listening · 0 connected · 1 UDP ·" in t, timeout=3)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["net"] == 3, timeout=3)
         save("net-after-close", s if s is not None else cap())
-        rows = dict(net_rows(s))
-        record("net: r after closing: connections and connected UDP gone, listeners stay", s is not None and f"tcp4 fd{P['fd_cl']}" not in rows and f"udp4 fd{P['fd_uc']}" not in rows and f"tcp4 fd{P['fd_l4']}" in rows, str(sorted(rows)))
+        rows = net_rows(insp(s))
+        record("net: r after closing: connections and connected UDP gone, listeners stay", s is not None and P["fd_cl"] not in rows and P["fd_uc"] not in rows and P["fd_l4"] in rows, str(sorted(rows)))
         keys("Escape")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and "INSPECT" in t, timeout=2)
-        record("net: esc goes back to details", s is not None)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
+        record("net: esc goes back to Details", s is not None)
         keys("q")
-        # No sockets at all, and another user's process.
         goto_pid(read(pfx + ".ppid"))  # the runner shell: no sockets
         keys("i", "n")
-        s = wait_for(lambda s: "no sockets" in s or "no TCP or UDP sockets" in s, timeout=3)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and i["body"] and i["body"][0] in ("no sockets", "no TCP or UDP sockets"), timeout=3)
         record("net: a process without IP sockets says so", s is not None)
         keys("q")
         goto_pid(1)  # only the words are checked; this screen is not saved
         keys("i", "n")
-        s = wait_for(lambda s: (t := net_title(s)) is not None and "snapshot" in t, timeout=3)
-        record("net: another user's process: permission denied, not 'no sockets'", s is not None and "permission denied (another user" in s and "no sockets" not in s)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and "snapshot" in i["right"], timeout=3)
+        record("net: another user's process: permission denied, not 'no sockets'", s is not None and "permission denied (another user's process)" in insp(s)["body"] and "no sockets" not in insp(s)["body"])
         keys("q")
-        resize(30, 20)
+        resize(52, 30)
         goto_pid(pid)
         keys("i", "n")
-        s = wait_for(lambda s: net_title(s) is not None and f"tcp4 fd{P['fd_l4']}" in s, timeout=3)  # the title is cut here
-        save("net-30x20", s if s is not None else cap())
-        lines = (s or "").splitlines()
-        li = next((i for i, l in enumerate(lines) if l.startswith(f"tcp4 fd{P['fd_l4']}")), None)
-        record("net: 30 cols: label on its own row, the endpoint below, wrapped", li is not None and lines[li + 1].strip().startswith("127.0.0.1:"), "")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and net_rows(i), timeout=3)
+        save("net-52x30", s if s is not None else cap())
+        i = insp(s)
+        rows = list(net_rows(i).values())
+        record("net: 52 cols: narrow table (no FD column), listeners first", rows[:2] == [("tcp4", "LISTEN", lo4, "loopback only"), ("tcp6", "LISTEN", f"[::1]:{P['l6']}", "loopback only")]
+               and "PROTO STATE       LOCAL           REMOTE / SCOPE" in i["body"] and all(len(l) <= 52 for l in i["body"]), str(rows[:2]))
         keys("q")
-        resize(100, 40)
+        resize(104, 40)
         keys("q")
         code, same = exited(pfx)
         record("net: q exits 0", code == "0" and same, f"exit={code}")
@@ -2065,10 +2287,6 @@ def net_checks():
                 os.kill(p, 9)
             except ProcessLookupError:
                 pass
-
-
-def net_title(s):
-    return next((l for l in (s or "").splitlines() if l.startswith("NETWORK ")), None)
 
 
 def slow_checks():
@@ -2087,11 +2305,11 @@ def slow_checks():
         pids = [a, b]
         goto_pid(a)
         keys("i")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and "reading" in t, timeout=1)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["right"].startswith("reading"), timeout=1)
         record("slow: i shows 'reading' at once", s is not None, insp_title(s))
         t0 = time.monotonic()
         keys("Escape")
-        s = wait_for(lambda s: insp_title(s) is None and detail(s) is not None, timeout=1)
+        s = wait_for(lambda s: insp(s) is None and detail(s) is not None, timeout=1)
         record("slow: esc during the read returns to the list at once", s is not None and time.monotonic() - t0 < 0.6, f"{time.monotonic() - t0:.2f} s")
         before = detail(cap())
         keys("j")
@@ -2101,25 +2319,26 @@ def slow_checks():
         record("slow: one worker thread (main + 1)", n == 2, str(n))
         goto_pid(b)
         keys("i")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and "waiting for an earlier read" in t, timeout=1)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["right"].startswith("waiting for an earlier read"), timeout=1)
         record("slow: a new read waits for the running one", s is not None, insp_title(s))
         keys("r", "r", "r")  # refresh presses while waiting: still one read at a time
         time.sleep(0.3)
         record("slow: refreshes do not add threads", threads(pfx) == 2, str(threads(pfx)))
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and "snapshot" in t, timeout=8)
+        s = wait_for(lambda s: (i := insp(s)) is not None and "snapshot" in i["right"], timeout=8)
         save("slow-done", s if s is not None else cap())
-        record("slow: the second process's details arrive; the first (stale) read is dropped", s is not None and f"(pid {b})" in insp_title(s)
-               and insp_line(s, "arg 3") == "zqx-second" and "zqx-first" not in s, insp_title(s))
+        i = insp(s)
+        record("slow: the second process's details arrive; the first (stale) read is dropped", s is not None and i["pid"] == b
+               and dict(d_args(i)).get(3) == "zqx-second" and "zqx-first" not in s, insp_title(s))
         time.sleep(0.3)
         record("slow: the worker is gone when idle", threads(pfx) == 1, str(threads(pfx)))
         keys("f")
-        s = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("OPEN FILES") and "reading" in t, timeout=1)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["right"].startswith("reading"), timeout=1)
         keys("Escape")
-        s2 = wait_for(lambda s: (t := insp_title(s)) is not None and t.startswith("INSPECT") and "snapshot" in t, timeout=1)
+        s2 = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details" and "snapshot" in i["right"], timeout=1)
         record("slow: esc from a files read shows the details at once", s is not None and s2 is not None)
         keys("q")
         keys("i")  # a read for the selected row, then quit during it
-        wait_for(lambda s: (t := insp_title(s)) is not None and "reading" in t, timeout=1)
+        wait_for(lambda s: (i := insp(s)) is not None and i["right"].startswith("reading"), timeout=1)
         t0 = time.monotonic()
         keys("q", "q")
         code, same = exited(pfx, timeout=3)
@@ -2389,6 +2608,7 @@ def main():
     demo_end_check()
     column_checks()
     inspector_checks()
+    width_checks()
     net_checks()
     slow_checks()
     layout_checks()

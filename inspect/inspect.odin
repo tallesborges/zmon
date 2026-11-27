@@ -14,9 +14,7 @@ import "../ptree"
 MAX_ARGS :: 64 // arguments shown; the count says how many there are
 ARG_MAX_BYTES :: 1024 // per argument, after cleaning
 MAX_FDS :: 1024 // file descriptors listed
-DOC_MAX_LINES :: 2048
-DOC_MAX_BYTES :: 256 << 10
-LABEL_MAX :: 16
+SNAP_MAX_BYTES :: 256 << 10 // text of one snapshot
 
 Kind :: enum u8 {
 	Normal,
@@ -25,66 +23,117 @@ Kind :: enum u8 {
 	Bold,
 }
 
-Line :: struct {
-	label:   [LABEL_MAX]u8,
-	label_n: u8,
-	start:   int, // into Doc.text
-	n:       int,
-	kind:    Kind,
+// Text in Snap.text.
+Str :: struct {
+	start, n: int,
 }
 
-// One snapshot's text. reset zeroes the bytes before reuse, so old command lines and
-// paths do not stay in memory.
-Doc :: struct {
-	text:      [dynamic]u8,
-	lines:     [dynamic]Line,
-	label_w:   int, // label column width when drawn
-	truncated: bool, // a line or byte cap was hit
+Arg :: struct {
+	v:     Str,
+	runes: int, // of the whole argument, before any cut
+	cut:   bool, // only its first ARG_MAX_BYTES bytes were kept
 }
 
-reset :: proc(d: ^Doc) {
-	mem.zero_slice(d.text[:])
-	clear(&d.text)
-	clear(&d.lines)
-	d.truncated = false
+Fd_Row :: struct {
+	fd:        i32,
+	kind:      u32, // PROX_FDTYPE_*
+	openflags: u32,
+	has_mode:  bool,
+	name:      Str, // files only
+	name_ok:   bool, // false: a file whose path could not be read
 }
 
-// Frees the doc; it can be used again afterwards (it starts empty).
-destroy :: proc(d: ^Doc) {
-	reset(d)
-	delete(d.text)
-	delete(d.lines)
-	d^ = {}
+Io_State :: enum u8 {
+	Unread, // disk counters could not be read
+	First, // the first reading: r again to measure
+	Measured,
 }
 
-line_label :: proc(l: ^Line) -> string {
-	return string(l.label[:l.label_n])
+// One view's snapshot of one process. Text values from the process (paths, arguments)
+// are cleaned for the terminal on the way in (see clean). reset zeroes the text before
+// reuse, so old command lines and paths do not stay in memory.
+Snap :: struct {
+	text:       [dynamic]u8,
+	truncated:  bool, // SNAP_MAX_BYTES was hit
+	id:         Identity, // .Exited or .Reused: nothing else was read
+	msg:        Str, // the view's message when it has no rows: denied, no open files, ...
+	msg_kind:   Kind,
+	// details
+	path:       Str,
+	path_ok:    bool,
+	argc:       int,
+	args:       [dynamic]Arg,
+	args_msg:   Str, // when the arguments could not be read
+	cwd:        Str,
+	cwd_ok:     bool,
+	ppid:       i32,
+	euid:       u32,
+	task_ok:    bool,
+	threads:    i32,
+	running:    i32,
+	cpu_user:   i64, // ns
+	cpu_sys:    i64,
+	task_msg:   Str, // why threads and CPU time are unavailable
+	cpu_ps:     bool, // the CPU time below comes from the ps fallback
+	cpu_ps_ns:  i64,
+	cpu_ps_age: f64, // seconds
+	// files
+	fds:        [dynamic]Fd_Row,
+	nfds:       int, // -1: could not list
+	capped:     bool, // the list hit MAX_FDS
+	io:         Io_State,
+	io_read:    u64, // bytes since the previous files snapshot
+	io_write:   u64,
+	io_secs:    f64,
+	// network
+	socks:      [dynamic]Socket,
+	counts:     Net_Counts,
+	net_ok:     bool,
 }
 
-line_text :: proc(d: ^Doc, l: ^Line) -> string {
-	return string(d.text[l.start:l.start + l.n])
+reset :: proc(s: ^Snap) {
+	mem.zero_slice(s.text[:])
+	clear(&s.text)
+	clear(&s.args)
+	clear(&s.fds)
+	clear(&s.socks)
+	text, args, fds, socks := s.text, s.args, s.fds, s.socks
+	s^ = {}
+	s.text, s.args, s.fds, s.socks = text, args, fds, socks
+	s.nfds = -1
 }
 
-// Adds a cleaned line. False (and truncated set) when the doc is full.
-add :: proc(d: ^Doc, label, value: string, kind := Kind.Normal) -> bool {
-	if len(d.lines) >= DOC_MAX_LINES || len(d.text) >= DOC_MAX_BYTES {
-		d.truncated = true
-		return false
+// Frees the snapshot; it can be used again afterwards (it starts empty).
+destroy :: proc(s: ^Snap) {
+	reset(s)
+	delete(s.text)
+	delete(s.args)
+	delete(s.fds)
+	delete(s.socks)
+	s^ = {}
+	s.nfds = -1
+}
+
+get :: proc(s: ^Snap, t: Str) -> string {
+	return string(s.text[t.start:t.start + t.n])
+}
+
+// Stores v, cleaned, at most max bytes of it. When the snapshot is full, stores what fits
+// and sets truncated.
+put :: proc(s: ^Snap, v: string, max := SNAP_MAX_BYTES) -> Str {
+	t := Str {
+		start = len(s.text),
 	}
-	l := Line {
-		start = len(d.text),
-		kind  = kind,
+	left := SNAP_MAX_BYTES - len(s.text)
+	if clean(&s.text, v, min(max, left)) && left <= max {
+		s.truncated = true // the snapshot's limit cut it, not the value's own
 	}
-	lb: [dynamic]u8
-	lb.allocator = context.temp_allocator
-	clean(&lb, label, LABEL_MAX)
-	l.label_n = u8(copy(l.label[:], lb[:]))
-	if clean(&d.text, value, DOC_MAX_BYTES - len(d.text)) {
-		d.truncated = true
-	}
-	l.n = len(d.text) - l.start
-	append(&d.lines, l)
-	return true
+	t.n = len(s.text) - t.start
+	return t
+}
+
+message :: proc(s: ^Snap, v: string, kind := Kind.Warn) {
+	s.msg, s.msg_kind = put(s, v), kind
 }
 
 // Appends s to buf for display: control characters (C0, DEL, C1), invalid UTF-8, and

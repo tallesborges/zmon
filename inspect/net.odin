@@ -47,11 +47,6 @@ proto_label :: proc(s: ^Socket) -> string {
 	return strings.concatenate({base, "4"}, context.temp_allocator)
 }
 
-@(private)
-is_v6 :: proc(s: ^Socket) -> bool {
-	return s.v6
-}
-
 // The numeric address: dotted IPv4, or IPv6 in the RFC 5952 short form.
 fmt_addr :: proc(a: [16]u8, v6: bool) -> string {
 	if !v6 {
@@ -139,88 +134,12 @@ all_zero :: proc(b: []u8) -> bool {
 	return true
 }
 
-scope_note :: proc(sc: Scope) -> string {
-	switch sc {
-	case .Loopback:
-		return "  loopback only"
-	case .Any:
-		return "  all interfaces"
-	case .Other:
-	}
-	return ""
-}
-
 Net_Counts :: struct {
 	sockets:  int, // socket fds listed
 	unread:   int, // socket fds whose details could not be read
 	unix:     int, // local (unix-domain) sockets: counted, not listed
 	other:    int, // other socket kinds: counted, not listed
 	capped:   bool, // the fd list hit MAX_FDS
-}
-
-// Adds the network section to d: TCP listeners, then TCP connections, then UDP
-// endpoints (a UDP socket is never a listener or a session: it shows its peer only when
-// it has one), then other IP sockets, then counts and caveats.
-net_doc :: proc(d: ^Doc, socks: []Socket, n: Net_Counts) {
-	listen, conns, udp, other: int
-	for &s in socks {
-		switch {
-		case s.proto == .Tcp && s.state == TSI_LISTEN:
-			listen += 1
-		case s.proto == .Tcp:
-			conns += 1
-		case s.proto == .Udp:
-			udp += 1
-		case:
-			other += 1
-		}
-	}
-	if len(socks) == 0 {
-		switch {
-		case n.sockets == 0:
-			add(d, "", "no sockets", .Dim)
-		case n.unread == n.sockets:
-			add(d, "", fmt.tprintf("%d sockets could not be read", n.unread), .Warn)
-		case:
-			add(d, "", "no TCP or UDP sockets", .Dim)
-		}
-	}
-	section :: proc(d: ^Doc, socks: []Socket, title: string, count: int, want: proc(s: ^Socket) -> bool) {
-		if count == 0 {
-			return
-		}
-		add(d, "", fmt.tprintf("%s (%d)", title, count), .Bold)
-		for &s in socks {
-			if !want(&s) {
-				continue
-			}
-			local := fmt_endpoint(s.laddr, s.lport, is_v6(&s))
-			label := fmt.tprintf("%s fd%d", proto_label(&s), s.fd)
-			switch {
-			case s.proto == .Tcp && s.state == TSI_LISTEN:
-				add(d, label, strings.concatenate({local, scope_note(scope_of(s.laddr, is_v6(&s)))}, context.temp_allocator))
-			case s.proto == .Tcp:
-				add(d, label, fmt.tprintf("%s %s -> %s", tcp_state_name(s.state), local, fmt_endpoint(s.faddr, s.fport, is_v6(&s))))
-			case s.fport != 0:
-				add(d, label, fmt.tprintf("%s -> %s", local, fmt_endpoint(s.faddr, s.fport, is_v6(&s))))
-			case:
-				add(d, label, fmt.tprintf("%s  no peer%s", local, scope_note(scope_of(s.laddr, is_v6(&s)))))
-			}
-		}
-	}
-	section(d, socks, "TCP listening", listen, proc(s: ^Socket) -> bool {return s.proto == .Tcp && s.state == TSI_LISTEN})
-	section(d, socks, "TCP connections", conns, proc(s: ^Socket) -> bool {return s.proto == .Tcp && s.state != TSI_LISTEN})
-	section(d, socks, "UDP", udp, proc(s: ^Socket) -> bool {return s.proto == .Udp})
-	section(d, socks, "other IP sockets", other, proc(s: ^Socket) -> bool {return s.proto == .Other_Inet})
-	if n.unix > 0 || n.other > 0 {
-		add(d, "", fmt.tprintf("also %d local (unix) and %d other sockets, not listed", n.unix, n.other), .Dim)
-	}
-	if n.unread > 0 && len(socks) > 0 {
-		add(d, "", fmt.tprintf("%d of %d sockets could not be read", n.unread, n.sockets), .Warn)
-	}
-	if n.capped {
-		add(d, "", fmt.tprintf("only the first %d file descriptors were checked", MAX_FDS), .Warn)
-	}
 }
 
 net_summary :: proc(socks: []Socket) -> (listen, conns, udp: int) {

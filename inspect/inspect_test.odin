@@ -79,35 +79,32 @@ test_clean :: proc(tt: ^testing.T) {
 }
 
 @(test)
-test_doc_caps_and_reset :: proc(tt: ^testing.T) {
-	d: Doc
-	defer destroy(&d)
-	testing.expect(tt, add(&d, "path\x1b", "/tmp/zqx\x07"))
-	testing.expect_value(tt, line_label(&d.lines[0]), "path?")
-	testing.expect_value(tt, line_text(&d, &d.lines[0]), "/tmp/zqx?")
-	for _ in 0 ..< DOC_MAX_LINES {
-		add(&d, "x", "y")
-	}
-	testing.expect_value(tt, len(d.lines), DOC_MAX_LINES)
-	testing.expect(tt, d.truncated)
-	reset(&d)
-	testing.expect_value(tt, len(d.lines), 0)
-	testing.expect(tt, !d.truncated)
-	old := ([^]u8)(raw_data(d.text))[:cap(d.text)]
+test_snap_caps_and_reset :: proc(tt: ^testing.T) {
+	s: Snap
+	defer destroy(&s)
+	t := put(&s, "/tmp/zqx\x07")
+	testing.expect_value(tt, get(&s, t), "/tmp/zqx?")
+	testing.expect_value(tt, get(&s, put(&s, "abcdef", 3)), "abc") // a per-value cap
+	testing.expect(tt, !s.truncated)
+	append(&s.args, Arg{})
+	s.argc, s.threads = 3, 7
+	reset(&s)
+	testing.expect_value(tt, len(s.args), 0)
+	testing.expect_value(tt, s.argc, 0)
+	testing.expect_value(tt, s.nfds, -1)
+	old := ([^]u8)(raw_data(s.text))[:cap(s.text)]
 	for b in old {
 		testing.expect_value(tt, b, 0) // old text zeroed
 		if b != 0 {
 			break
 		}
 	}
-	big := strings.repeat("z", DOC_MAX_BYTES + 10, context.temp_allocator)
-	add(&d, "big", big)
-	testing.expect_value(tt, len(d.text), DOC_MAX_BYTES)
-	testing.expect(tt, d.truncated)
-	testing.expect(tt, !add(&d, "more", "x"))
-	destroy(&d)
-	testing.expect(tt, add(&d, "again", "after destroy")) // reusable, no use after free
-	testing.expect_value(tt, line_text(&d, &d.lines[0]), "after destroy")
+	big := strings.repeat("z", SNAP_MAX_BYTES + 10, context.temp_allocator)
+	put(&s, big)
+	testing.expect_value(tt, len(s.text), SNAP_MAX_BYTES)
+	testing.expect(tt, s.truncated)
+	destroy(&s)
+	testing.expect_value(tt, get(&s, put(&s, "after destroy")), "after destroy") // reusable
 }
 
 @(test)
