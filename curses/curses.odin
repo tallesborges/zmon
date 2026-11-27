@@ -63,4 +63,6 @@ foreign lib {
 	wattron :: proc(win: Window, attrs: c.int) -> c.int ---
 	wattroff :: proc(win: Window, attrs: c.int) -> c.int ---
 	curses_version :: proc() -> cstring ---
+	@(link_name = "COLORS")
+	COLORS: c.int // set by start_color
 }

@@ -30,6 +30,7 @@ Homebrew `ncurses`, so keep that installed.
 ./build.sh                          # -> build/zmon, linked to $(brew --prefix ncurses)/lib/libncursesw
 ./build/zmon                       # live CPU, memory, and process list
 ./build/zmon --demo                # deterministic fixture, labeled DEMO DATA
+./build/zmon --layout tiles        # prototype top band: big numbers (also ticker, charts)
 ./build/zmon --scan                # also show the folder scan, root = current directory
 ./build/zmon --scan-root ~/Downloads   # scan another root (also --scan-root=PATH)
 ./build/zmon -version              # "zmon 0.1.0 (ncurses 6.6.20251230)"
@@ -55,6 +56,7 @@ Processes (live):
 | `/` | search |
 | `K` | end the selected process (see End a process) |
 | `i` | inspect the selected process (see Inspector) |
+| `v` | next top-band layout: charts, tiles, ticker (see Layouts) |
 
 Search (`/`): the footer becomes the prompt and the tree area lists the matches. While
 it is open, every printable key is query text, so `q`, `s`, `c`, `j`, and `k` never
@@ -118,6 +120,30 @@ act as commands.
   same colors.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
+
+## Layouts (prototype)
+
+The top band has three layouts. `charts` (the braille charts above) is the default;
+`tiles` and `ticker` are prototypes to try on real data. `--layout tiles`,
+`--layout ticker` (or `--layout=NAME`) start with one; `v` moves to the next (charts,
+tiles, ticker, charts) at any time in the list, tree, or `--demo`, and the footer says
+which one for 3 s. Nothing else changes: the histories, selection, sort, search, the
+inspector, and `K` stay as they are. `v` is query text in search and does nothing in the
+inspector. The choice is not saved; a new zmon starts with `charts` unless the flag says
+otherwise.
+
+- tiles: three tiles, CPU, MEM, swap, each with a large number (a 3x5 dot font in half
+  blocks, 3 rows), its context (`peak 81%`, `9.4 of 16G` and `+1.4G/60s`, `peak 1.2G`
+  and `of 2G`, or `none in 60 s`), and one row under it: the CPU history as a braille
+  line (0-100%, colored like the CPU chart), the MEM share as a meter whose end is 100%,
+  and the swap history on the same GiB scale as the swap lane. 5 rows. Below 54
+  columns the tiles stack, 3 rows each (9 rows), with the number on the left.
+- ticker: everything on one line, like a status bar: `CPU 22% ⣀⣄⣶ pk 81% │ MEM 59%
+  ███··· 9.4/16G │ swap 600M ⣀⣤`. Two rows below 96 columns, three below 50.
+- The lines and meters sit on a gray track (xterm-256 color 236) when the terminal has
+  256 colors; otherwise the meter's empty part is dim dots. Unknown values are `-`.
+- If the pane is too short for tiles (the list keeps at least 5 rows), the ticker is
+  used; if it is too short for the ticker, the band is left out.
 
 ## Inspector
 
@@ -368,6 +394,7 @@ Demo fixture (same values as the Bubble Tea playground):
 ## Layout
 
 - 80 columns or more: CPU and MEM charts side by side. Below 80: stacked.
+- With `--layout tiles` or `ticker`, see Layouts; the rest of this list is about charts.
 - Charts are at most 8 rows. Live: they get at most a third of the body; the tree gets
   the rest. Demo: they get the rows left after the full process table.
 - With room for one line each, the charts collapse to the readout line only
@@ -530,6 +557,16 @@ process denied (not `no sockets`), and the 30-column layout. Slow reads, with
 `esc` and navigation during the read, one worker thread, a new read waiting, refreshes
 not adding threads, the stale first read dropped and the second process shown, the
 worker gone when idle, `esc` from a files read, and `q` during a read exiting at once.
+
+Layouts, in `pty_zmon.py`: on `--demo` at 100 columns, the 3 tiles and separators,
+titles and context, the big numbers decoded with a copy of the font (`22%`, `59%`,
+`600M`), the second context, every CPU and swap line cell against the reference
+renderer and the MEM meter; `v` through ticker, charts, and tiles with the footer note
+and the selection kept, and the note ending after 3 s; the stacked tiles at 40 columns;
+the ticker at 100, 70, and 40 columns (1, 2, 3 rows). Live: the tile numbers against
+`vm_stat` and `vm.swapusage`, `v` keeping the selected process, the `v layout` hint, `v`
+as search text, `v` doing nothing in the inspector, the ticker fallback at 10 rows, and
+an unknown `--layout` exiting 2.
 
 `endproc` tests: each check (gone, zombie, PID reused, PID 0 and 1, zmon, its ancestors,
 each of the three UIDs, unreadable path, system path) and the system path list.

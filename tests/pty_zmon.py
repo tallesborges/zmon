@@ -2133,6 +2133,177 @@ def slow_checks():
                 pass
 
 
+BIG_FONT = {
+    "0": ["111", "101", "101", "101", "111"], "1": ["010", "110", "010", "010", "111"], "2": ["111", "001", "111", "100", "111"],
+    "3": ["111", "001", "111", "001", "111"], "4": ["101", "101", "111", "001", "001"], "5": ["111", "100", "111", "001", "111"],
+    "6": ["111", "100", "111", "101", "111"], "7": ["111", "001", "001", "001", "001"], "8": ["111", "101", "111", "101", "111"],
+    "9": ["111", "101", "111", "001", "111"], "%": ["101", "001", "010", "100", "101"], ".": ["0", "0", "0", "0", "1"],
+    "G": ["111", "100", "101", "101", "111"], "M": ["101", "111", "111", "101", "101"], "-": ["000", "000", "111", "000", "000"],
+}
+
+
+def big_cells(ch):
+    """The 3 rows of one glyph in half blocks."""
+    rows = BIG_FONT[ch]
+    out = []
+    for r in range(3):
+        line = ""
+        for c in range(len(rows[0])):
+            top = rows[2 * r][c] == "1"
+            bot = 2 * r + 1 < 5 and rows[2 * r + 1][c] == "1"
+            line += "█" if top and bot else "▀" if top else "▄" if bot else " "
+        out.append(line)
+    return out
+
+
+def big_decode(rows, x):
+    """Reads big text from 3 screen rows starting at column x; None if it does not parse."""
+    out, cx = "", x
+    rows = [r.ljust(cx + 64) for r in rows]
+    while cx < len(rows[0]):
+        hit = None
+        for ch in "0123456789%GM-.":
+            g = big_cells(ch)
+            w = len(g[0])
+            if all(rows[r][cx:cx + w] == g[r] for r in range(3)) and (ch != "." or out):
+                if ch == "-" and all(rows[r][cx:cx + w].strip() == "" for r in (0, 2)) and rows[1][cx:cx + w] != g[1]:
+                    continue
+                hit = (ch, w)
+                break
+        if hit is None or all(rows[r][cx:cx + hit[1]].strip() == "" for r in range(3)):
+            break
+        out += hit[0]
+        cx += hit[1] + 1
+    return out or None
+
+
+def ref_meter(frac, w):
+    left = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
+    full = min(1, max(0, frac)) * w
+    out = ""
+    for cx in range(w):
+        e = int(math.floor(min(1, max(0, full - cx)) * 8 + 0.5))
+        out += left[e] if e > 0 else "·"
+    return out
+
+
+def layout_checks():
+    """--layout tiles|ticker and v: exact cells on --demo, then live values."""
+    cpu_hist = [demo_cpu(i) for i in range(DEMO_N)]
+    swap_hist = [-1 if demo_swap(i) is None else demo_swap(i) for i in range(DEMO_N)]
+    pct = (8192 + 24 * 59) / 16384 * 100
+    nocolor = "LANG=en_US.UTF-8 NO_COLOR=1"  # no track color: the meter's empty part is dots
+
+    pfx = start(100, 30, "tiles", env=nocolor, args=[*DEMO, "--layout", "tiles"])
+    s = wait_for("1H CHANGE")
+    save("tiles-100x30", s)
+    rows = (s or "").splitlines()
+    tw, xs = (100 - 6) // 3, [0, 34, 68]
+    band = rows[1:6]
+    seg = [[r.ljust(100)[x:x + tw] for r in band] for x in xs]
+    record("tiles: 5-row band, 3 tiles with separators", all(r.ljust(100)[x - 2] == "│" for r in band for x in xs[1:]), "")
+    record("tiles: titles and context", seg[0][0].rstrip() == "CPU" + " " * (tw - 12) + "peak 100%" and seg[1][0].startswith("MEM") and seg[1][0].rstrip().endswith("9.4 of 16G")
+           and seg[2][0].startswith("swap") and seg[2][0].rstrip().endswith("peak 1.2G"), str([t[0].strip() for t in seg]))
+    nums = [big_decode(t[1:4], 0) for t in seg]
+    record("tiles: big numbers 22%, 59%, 600M", nums == ["22%", "59%", "600M"], str(nums))
+    record("tiles: second context: +1.4G/60s, of 2G", seg[1][3].rstrip().endswith("+1.4G/60s") and seg[2][3].rstrip().endswith("of 2G"), "")
+    record("tiles: CPU line = the 60 s history, 0-100%, every cell", seg[0][4] == ref_plot(cpu_hist, tw, 1, 0, 100)[0], repr(seg[0][4]))
+    record("tiles: MEM meter: 59% of the track", seg[1][4] == ref_meter(pct / 100, tw), repr(seg[1][4]))
+    record("tiles: swap line on 0-2 GiB, missing sample '?', every cell", seg[2][4] == ref_plot(swap_hist, tw, 1, 0, 2048)[0], repr(seg[2][4]))
+    record("tiles: the process table follows", rows[6].startswith("  PROCESS"), rows[6])
+    keys("v")
+    s = wait_for(lambda s: footer(s).startswith("layout: ticker"), timeout=2)
+    record("tiles: v -> ticker, the footer says so", s is not None and "v: charts, tiles, ticker" in footer(s), footer(s))
+    keys("Down")
+    keys("v")
+    s = wait_for(lambda s: footer(s).startswith("layout: charts") and "─ 100%" in s, timeout=2)
+    record("tiles: v -> charts (the default view)", s is not None)
+    keys("v")
+    s = wait_for(lambda s: footer(s).startswith("layout: tiles"), timeout=2)
+    record("tiles: v -> tiles again; selection kept (editor)", s is not None and selected(s) == "editor", selected(s or ""))
+    t0 = time.monotonic()
+    s = wait_for(lambda s: "v layout" in footer(s), timeout=5)
+    record("tiles: in --demo (no timer) the note still ends after 3 s", s is not None and 2.5 <= time.monotonic() - t0 <= 4.2, f"{time.monotonic() - t0:.1f} s")
+    resize(40, 30)
+    s = wait_for(lambda s: big_decode(s.splitlines()[1:4], 0) == "22%" and "PROCESS" in s.splitlines()[10], timeout=2)
+    save("tiles-40x30", s if s is not None else cap())
+    rows = (s or cap()).splitlines()
+    record("tiles: 40 cols: 3 stacked tiles, 9 rows", s is not None and [big_decode(rows[1 + 3 * i:4 + 3 * i], 0) for i in range(3)] == ["22%", "59%", "600M"], "")
+    record("tiles: 40 cols: labels right of the numbers", s is not None and rows[1][17:].startswith("CPU peak 100%") and rows[4][17:].startswith("MEM 9.4 of 16G") and rows[7][17:].startswith("swap peak 1.2G"), "")
+    record("tiles: 40 cols: MEM meter and swap line", s is not None and rows[6][17:40] == ref_meter(pct / 100, 23) and rows[9][17:40] == ref_plot(swap_hist, 23, 1, 0, 2048)[0], repr(rows[6][17:40]))
+    keys("q")
+    exited(pfx)
+
+    for wd, nrows in ((100, 1), (70, 2), (40, 3)):
+        pfx = start(wd, 30, f"ticker-{wd}", env=nocolor, args=[*DEMO, "--layout=ticker"])
+        s = wait_for("1H CHANGE")
+        save(f"ticker-{wd}", s)
+        rows = (s or "").splitlines()
+        band = rows[1:1 + nrows]
+        joined = " | ".join(band)
+        ok = rows[1 + nrows].startswith("  PROCESS") and re.match(r"^CPU  22% [ ⠀-⣿]+ +pk 100%", band[0]) is not None
+        ok = ok and re.search(r"MEM  59% [█▉▊▋▌▍▎▏·]+ 9\.4/16G", joined) is not None and re.search(r"swap 600M +[⠀-⣿?]+", joined) is not None
+        record(f"ticker: {wd} cols: {nrows} row(s), CPU, MEM, swap", ok, joined[:140])
+        keys("q")
+        exited(pfx)
+
+    # Live: the same numbers as the system, the band falling back on short panes, and v
+    # keeping the selection, search, and inspector as they are.
+    pfx = start(100, 30, "tiles-live", args=["--layout", "tiles"], kid=True)
+    try:
+        s = wait_for(lambda s: big_decode(s.splitlines()[1:4], 0) not in (None, "-"), timeout=4)
+        save("tiles-live", s if s is not None else cap())
+        rows = (s or cap()).splitlines()
+        nums = [big_decode(rows[1:4], x) for x in (0, 34, 68)]
+        total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / (1 << 30)
+        mem = int(nums[1][:-1]) if nums[1] and nums[1].endswith("%") else None
+        record("tiles live: CPU in 0..100", nums[0] is not None and nums[0].endswith("%") and 0 <= int(nums[0][:-1]) <= 100, str(nums))
+        record("tiles live: MEM % within 3 points of vm_stat", mem is not None and abs(mem - vm_used_gib() / total * 100) <= 3, str(nums[1]))
+        sw = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True).stdout
+        used = float(re.search(r"used = ([\d.]+)M", sw).group(1))
+        shown = nums[2]
+        val = None if shown is None else 0.0 if shown == "0" else float(shown[:-1]) * (1024 if shown.endswith("G") else 1)
+        record("tiles live: swap matches vm.swapusage", val is not None and abs(val - used) <= max(64, used * 0.06), f"{shown} vs {used:.0f}M")
+        kid = read(pfx + ".kid")
+        goto_pid(kid)
+        keys("v")
+        s = wait_for(lambda s: footer(s).startswith("layout: ticker") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
+        record("tiles live: v -> ticker (1 row at 100 cols)", s is not None and s.splitlines()[1].startswith("PROCESS"), "")
+        s = wait_for(lambda s: "v layout" in footer(s), timeout=4)  # the note goes after 3 s
+        d = detail(cap())
+        record("tiles live: selection kept through v (by identity)", d is not None and d[0] == kid, str(d))
+        record("tiles live: footer hints v layout", "v layout" in footer(cap()), footer(cap()))
+        keys("/")
+        type_text("zqxv")
+        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqxv", timeout=2)
+        record("tiles live: v in search is query text", s is not None and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None)
+        keys("Escape")
+        wait_for(lambda s: prompt(s) is None)
+        keys("i")
+        wait_for(lambda s: (t := insp_title(s)) is not None and "snapshot" in t, timeout=3)
+        keys("v")
+        time.sleep(0.3)
+        s = cap()
+        record("tiles live: v in the inspector does nothing", insp_title(s) is not None and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None)
+        keys("q")
+        resize(100, 10)
+        keys("v")
+        s = wait_for(lambda s: footer(s).startswith("layout: charts"), timeout=2)
+        keys("v")
+        s = wait_for(lambda s: footer(s).startswith("layout: tiles") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
+        record("tiles live: 10 rows: tiles fall back to the ticker, the list keeps 5 rows", s is not None and s.splitlines()[1].startswith("PROCESS"), (s or cap()).splitlines()[0][:60])
+        keys("q")
+        code, same = exited(pfx)
+        record("tiles live: q exits 0", code == "0" and same, f"exit={code}")
+    finally:
+        try:
+            os.kill(read(pfx + ".kid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
+    r = subprocess.run([BIN, "--layout", "nope"], capture_output=True, text=True)
+    record("layout: an unknown name exits 2 with the choices", r.returncode == 2 and "charts, tiles, ticker" in r.stderr, r.stderr.strip())
+
+
 def main():
     setup()
 
@@ -2220,6 +2391,7 @@ def main():
     inspector_checks()
     net_checks()
     slow_checks()
+    layout_checks()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]

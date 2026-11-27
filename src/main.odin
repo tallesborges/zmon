@@ -44,6 +44,32 @@ Pair :: enum c.short {
 	Mem,
 	Busy,
 	Swap,
+	// On the gray track of the tiles and ticker layouts (256 colors; else = the above).
+	Track,
+	Ok_T,
+	Warn_T,
+	Hot_T,
+	Mem_T,
+	Swap_T,
+}
+
+// Pair p on the gray track.
+on_track :: proc(p: Pair) -> Pair {
+	#partial switch p {
+	case .Ok:
+		return .Ok_T
+	case .Warn:
+		return .Warn_T
+	case .Hot:
+		return .Hot_T
+	case .Mem:
+		return .Mem_T
+	case .Swap:
+		return .Swap_T
+	case .None:
+		return .Track
+	}
+	return p
 }
 
 cpu_pair :: proc(v: f64) -> Pair {
@@ -145,6 +171,9 @@ App :: struct {
 	end:         End_State, // live only: K, ending one process
 	users:       User_Names, // owner names by UID, looked up once each
 	my_uid:      u32,
+	layout:      Layout, // the top band: charts (default), tiles, or ticker
+	layout_note: i64, // show "layout: ..." in the footer until this time
+	track:       bool, // a gray track color is available (256 colors)
 	insp:        Inspector, // live only: i, details and open files of one process
 	tree:        ptree.Tree,
 	procs_ok:    bool, // the last process read succeeded
@@ -327,16 +356,22 @@ braille_glyph :: proc(app: ^App, bits: u8) -> string {
 // otherwise each cell gets level(the higher of its two values). A cell with a missing
 // sample shows a dim "?" on the bottom row. With guide, an even h >= 4 gets a dim dotted
 // line in the empty cells of the row whose bottom edge is the middle (50%).
-draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair: Pair, level: proc(v: f64) -> Pair = nil, guide := false) {
+draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair: Pair, level: proc(v: f64) -> Pair = nil, guide := false, track := false) {
 	if w <= 0 || h <= 0 {
 		return
+	}
+	if track && app.track {
+		blank := strings.repeat(" ", w, context.temp_allocator)
+		for r in 0 ..< h {
+			put(app, y + r, x, blank, w, attr_of(app, .Track))
+		}
 	}
 	guide_row := guide && app.g.braille && h >= 4 && h % 2 == 0 ? h / 2 - 1 : -1
 	d := 2 * w
 	for cx in 0 ..< w {
 		vs := [2]f64{dot_value(data, 2 * cx, d), dot_value(data, 2 * cx + 1, d)}
 		if vs[0] == -1 || vs[1] == -1 {
-			put(app, y + h - 1, x + cx, "?", 1, nc.A_DIM)
+			put(app, y + h - 1, x + cx, "?", 1, nc.A_DIM | (track ? attr_of(app, .Track) : 0))
 			continue
 		}
 		lv: [2]int
@@ -347,7 +382,8 @@ draw_braille :: proc(app: ^App, y, x, w, h: int, data: []f64, lo, hi: f64, pair:
 				vmax = max(vmax, v)
 			}
 		}
-		attr := attr_of(app, level != nil && vmax >= 0 ? level(vmax) : pair)
+		cp := level != nil && vmax >= 0 ? level(vmax) : pair
+		attr := attr_of(app, track ? on_track(cp) : cp)
 		for r in 0 ..< h {
 			bits: u8
 			for side in 0 ..< 2 {
@@ -684,15 +720,17 @@ draw :: proc(app: ^App) {
 			draw_prompt(app, rows - 1, cols)
 		} else if app.insp.open {
 			put(app, rows - 1, 0, inspector_footer(app), cols, nc.A_DIM)
-		} else if !draw_end_footer(app, rows - 1, cols) {
+		} else if !draw_end_footer(app, rows - 1, cols) && !draw_layout_note(app, rows - 1, cols) {
 			view := app.tree.flat ? "" : fmt.tprintf("%s fold  ", app.g.fold)
-			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  i inspect  / search  %sq quit  K end process", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
+			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  i inspect  / search  %sq quit  K end process  v layout", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
 		}
 	} else {
 		put(app, 0, 0, fmt.tprintf("DEMO DATA %s fixture, not live", app.g.dot), cols, attr_of(app, .Warn))
 		body_y, body_h = 1, rows - 2
-		footer := fmt.tprintf("%s select  %sq quit  %s %d/%d %s", app.g.keys, scan_keys, app.g.dot, app.sel + 1, len(app.procs), app.procs[app.sel].name)
-		put(app, rows - 1, 0, footer, cols, nc.A_DIM)
+		if !draw_layout_note(app, rows - 1, cols) {
+			footer := fmt.tprintf("%s select  %sq quit  v layout  %s %d/%d %s", app.g.keys, scan_keys, app.g.dot, app.sel + 1, len(app.procs), app.procs[app.sel].name)
+			put(app, rows - 1, 0, footer, cols, nc.A_DIM)
+		}
 	}
 
 	if app.scan_on && body_h >= 2 {
@@ -707,7 +745,10 @@ draw :: proc(app: ^App) {
 	// titles only, the charts collapse to their one-line readouts.
 	room := app.live ? body_h / 3 : body_h - (1 + len(app.procs))
 	used := 0
-	if room >= blocks {
+	if app.layout != .Charts {
+		band_room := app.live ? body_h - BAND_LIST_MIN : body_h - (1 + len(app.procs))
+		used = draw_band(app, body_y, band_room, cols)
+	} else if room >= blocks {
 		h := min(room / blocks - 1, CHART_MAX_H)
 		if side {
 			lw := (cols - 2) / 2
@@ -730,7 +771,16 @@ draw :: proc(app: ^App) {
 	}
 }
 
-USAGE :: "usage: zmon [--demo] [--scan | --scan-root PATH] [-version]"
+USAGE :: "usage: zmon [--demo] [--layout charts|tiles|ticker] [--scan | --scan-root PATH] [-version]"
+
+// "layout: tiles · v: charts, tiles, ticker" in the footer for 3 s after v.
+draw_layout_note :: proc(app: ^App, y, cols: int) -> bool {
+	if mono_ns(app) > app.layout_note {
+		return false
+	}
+	put(app, y, 0, fmt.tprintf("layout: %s %s v: charts, tiles, ticker", LAYOUT_NAMES[app.layout], app.g.dot), cols, nc.A_BOLD)
+	return true
+}
 
 // Handle one key. Returns false to quit.
 handle_key :: proc(app: ^App, ch: c.int) -> bool {
@@ -757,6 +807,9 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		if app.scan_on {
 			scan_cancel(app.scan)
 		}
+	case 'v':
+		app.layout = Layout((int(app.layout) + 1) % len(Layout))
+		app.layout_note = mono_ns(app) + 3_000_000_000
 	}
 	if app.live {
 		t := &app.tree
@@ -839,6 +892,10 @@ poll_timeout :: proc(app: ^App) -> c.int {
 		left := time.tick_diff(time.tick_now(), app.next_sample)
 		ms = max(0, int(math.ceil(time.duration_milliseconds(left))))
 	}
+	if left := app.layout_note - mono_ns(app); left > 0 {
+		lm := int(left / 1_000_000) + 1 // redraw when the layout note ends
+		ms = ms < 0 ? lm : min(ms, lm)
+	}
 	if scan_active(app.scan) || ps_active(&app.psq) || end_active(app) || insp_busy(app) {
 		ms = ms < 0 ? 100 : min(ms, 100) // also catches the ps timeout and its reaping
 	}
@@ -894,6 +951,7 @@ main :: proc() {
 	}
 	root_arg := "."
 	demo, scan_on := false, false
+	layout := Layout.Charts
 	args := os.args[1:]
 	for i := 0; i < len(args); i += 1 {
 		a := args[i]
@@ -905,6 +963,22 @@ main :: proc() {
 			demo = true
 		case a == "--scan" || a == "-scan":
 			scan_on = true
+		case a == "--layout" || strings.has_prefix(a, "--layout="):
+			name := a[min(len(a), len("--layout=")):]
+			if a == "--layout" {
+				if i + 1 >= len(args) {
+					fmt.eprintln(USAGE)
+					os.exit(2)
+				}
+				i += 1
+				name = args[i]
+			}
+			l, ok := layout_of(name)
+			if !ok {
+				fmt.eprintfln("zmon: unknown layout %q (charts, tiles, ticker)", name)
+				os.exit(2)
+			}
+			layout = l
 		case a == "--scan-root" || a == "-scan-root":
 			if i + 1 >= len(args) {
 				fmt.eprintln(USAGE)
@@ -950,6 +1024,7 @@ main :: proc() {
 		live = !demo,
 		scan = &scan,
 		scan_on = scan_on,
+		layout = layout,
 		home = os.get_env("HOME", context.allocator),
 	}
 	app.psq.fd = -1
@@ -1008,6 +1083,16 @@ main :: proc() {
 		nc.init_pair(c.short(Pair.Mem), nc.COLOR_BLUE, -1)
 		nc.init_pair(c.short(Pair.Busy), nc.COLOR_CYAN, -1)
 		nc.init_pair(c.short(Pair.Swap), nc.COLOR_MAGENTA, -1)
+		track_bg := c.short(-1)
+		if nc.COLORS >= 256 {
+			track_bg, app.track = 236, true // xterm-256 gray
+		}
+		nc.init_pair(c.short(Pair.Track), -1, track_bg)
+		nc.init_pair(c.short(Pair.Ok_T), nc.COLOR_GREEN, track_bg)
+		nc.init_pair(c.short(Pair.Warn_T), nc.COLOR_YELLOW, track_bg)
+		nc.init_pair(c.short(Pair.Hot_T), nc.COLOR_RED, track_bg)
+		nc.init_pair(c.short(Pair.Mem_T), nc.COLOR_BLUE, track_bg)
+		nc.init_pair(c.short(Pair.Swap_T), nc.COLOR_MAGENTA, track_bg)
 		app.colors = true
 	}
 
