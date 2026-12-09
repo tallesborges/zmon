@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +28,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("ZMON_BIN", os.path.join(ROOT, "build", "zmon"))
 SOCK = f"zmon-pty-{os.getpid()}"
 OUT = os.environ.get("ZMON_SCREENS") or tempfile.mkdtemp(prefix="zmon-pty.")
+# Every zmon these tests start (and the private tmux server) saves scan counts here, never
+# in ~/Library/Caches/zmon.
+CACHE = os.path.join(OUT, "zmon-cache")
+os.environ["ZMON_CACHE_DIR"] = CACHE
 DEMO = ["--demo"]
 os.makedirs(OUT, exist_ok=True)
 CONF = os.path.join(OUT, "tmux.conf")
@@ -187,13 +192,27 @@ TILE_XS = (0, 34, 68)  # tile columns at 100 cols: (100 - 6) // 3 = 31 wide, 3 a
 
 
 def tiles_at(s, cols=100):
-    """The wide tiles of a live screen (band on rows 0-4): per tile (label row, big number,
-    second context row, line row), or None."""
+    """The wide tiles of a live screen (CPU, MEM, swap, DISK): per tile (label, big
+    number, second context row, line row), or None. Boxed (rows 0-5): the label is the
+    title and the context from the top border ("CPU peak 39%"), the rest inside. Bare
+    (rows 0-4): as drawn."""
     lines = (s or "").splitlines()
-    if len(lines) < 5:
+    if len(lines) < 6:
         return None
-    tw = (cols - 6) // 3
-    xs = [0, tw + 3, 2 * (tw + 3)]
+    if lines[0].startswith("╭─ CPU"):
+        w = cols // 4
+        out = []
+        for i in range(4):
+            x = i * w
+            bw = cols - x if i == 3 else w
+            top = lines[0].ljust(cols)[x:x + bw]
+            m = re.match(r"^╭─ (.+?) ─+ (.+?) ─╮$", top) or re.match(r"^╭─ (.+?) ─+╮$", top)
+            label = (m.group(1) + (" " + m.group(2) if m.lastindex == 2 else "")) if m else ""
+            inner = [l.ljust(cols)[x + 2:x + bw - 2] for l in lines[1:5]]
+            out.append({"label": label, "big": big_decode(inner[0:3], 0), "ctx2": inner[2], "line": inner[3]})
+        return out
+    tw = (cols - 9) // 4
+    xs = [0, tw + 3, 2 * (tw + 3), 3 * (tw + 3)]
     out = []
     for x in xs:
         seg = [l.ljust(cols)[x:x + tw] for l in lines[:5]]
@@ -210,7 +229,8 @@ def live_checks():
     s = s or ""
     lines = s.splitlines()
     t = tiles_at(s)
-    record("live: row 0 is the tile labels, no title line", bool(lines) and lines[0].startswith("CPU ") and " │ MEM " in lines[0] and " │ swap " in lines[0], lines[0] if lines else "")
+    record("live: row 0 is the boxed tiles' top borders, no title line", bool(lines) and lines[0].startswith("╭─ CPU ") and "╮╭─ MEM " in lines[0] and "╮╭─ swap " in lines[0] and "╮╭─ DISK free " in lines[0], lines[0] if lines else "")
+    record("live: the list frame under the band carries the views and the count", len(lines) > 7 and re.match(r"^╭─ 1 Processes   2 Disk ─+ \d+ processes ─╮$", lines[6]) is not None and lines[7].startswith("│ PROCESS"), lines[6] if len(lines) > 6 else "")
     record("live: no demo label", "DEMO" not in s and "not live" not in s and "LIVE" not in s)
     record("live: no scan row or scan keys", "SCAN" not in s and "s scan" not in s and "/ search" in s)
     record("live: no demo rows", all(row(s, n) is None for n in ("worker", "editor", "helper")))
@@ -227,7 +247,8 @@ def live_checks():
     record("live: MEM % = used / total", pct is not None and m is not None and abs(pct - float(m.group(1)) / total * 100) <= 0.5 + 0.05 / total * 100, f"{pct}%")
     record("live: MEM % within 3 points of vm_stat", pct is not None and abs(pct - want / total * 100) <= 3, f"{pct}% want {want / total * 100:.1f}%")
     filled = sum(ch in "█▉▊▋▌▍▎▏" for ch in t[1]["line"]) if t else 0
-    record("live: MEM meter filled to the percent", pct is not None and abs(filled - pct / 100 * 31) <= 1.5, f"{filled}/31 cells for {pct}%")
+    mw = len(t[1]["line"]) if t else 21
+    record("live: MEM meter filled to the percent", pct is not None and abs(filled - pct / 100 * mw) <= 1.5, f"{filled}/{mw} cells for {pct}%")
     sw = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True).stdout
     used = float(re.search(r"used = ([\d.]+)M", sw).group(1))
     swap_total = float(re.search(r"total = ([\d.]+)M", sw).group(1))
@@ -243,18 +264,27 @@ def live_checks():
     first = cells(s)
     s = wait_for(lambda s: cells(s) >= first + 1, timeout=5)
     record("live: CPU line grows from the right as samples arrive", s is not None, f"{first} -> {cells(cap())}")
+    framed_at = lambda ls, y: len(ls) > y + 1 and ls[y].startswith("╭─ 1 Processes") and unframe(ls[y + 1]).startswith(" PROCESS")
+    mini = lambda s, w: (ls := s.splitlines()) and len(ls) > 5 and re.match(r"^CPU \d+% .*│MEM \d+%", ls[0]) is not None and re.match(r"^swap \S+ .*│DISK (\S+)", ls[2]) is not None \
+        and len(ls[0]) <= w and framed_at(ls, 4)
+    boxed2 = lambda s: (ls := s.splitlines()) and len(ls) > 9 and re.match(r"^╭─ CPU \d+% ─+╮╭─ MEM \d+% ─+╮$", ls[0]) is not None \
+        and re.match(r"^╭─ swap \S+ ─+╮╭─ DISK \S+ ─+╮$", ls[4]) is not None and framed_at(ls, 8)
     resize(52, 30)
-    s = wait_for(lambda s: big_decode(s.splitlines()[0:3], 0) not in (None, "-") and re.search(r"^.{8,} CPU peak \d+%", s.splitlines()[0]) is not None, timeout=3)
+    s = wait_for(lambda s: boxed2(s), timeout=3)
     save("live-52x30", s if s is not None else cap())
-    record("live: 52 cols: stacked tiles", s is not None and s.splitlines()[9].startswith(" PROCESS"), "" if s else repr(cap()))
+    record("live: 52 cols: 2x2 boxes (CPU MEM / swap DISK), then the list frame", s is not None, "" if s else repr(cap()))
     resize(40, 12)
-    s = wait_for(lambda s: [l[:4] for l in s.splitlines()[:3]] == ["CPU ", "MEM ", "swap"], timeout=3)
+    s = wait_for(lambda s: mini(s, 40), timeout=3)
     save("live-40x12", s if s is not None else cap())
-    record("live: 40x12: too short for tiles, the 3-row ticker", s is not None and s.splitlines()[3].startswith(" PROCESS"), "" if s else repr(cap()))
+    record("live: 40x12: short: the bare 2x2 band, then the list frame", s is not None, "" if s else repr(cap()))
     resize(22, 12)
-    s = wait_for(lambda s: re.match(r"^CPU +\d+%", s.splitlines()[0]) is not None and re.match(r"^MEM +\d+%", s.splitlines()[1]) is not None, timeout=3)
+    s = wait_for(lambda s: (ls := s.splitlines()) and len(ls) > 5 and re.match(r"^CPU \d+% .*│MEM \d+%", ls[0]) is not None and re.match(r"^[━─]", ls[4]) is not None and ls[5].startswith(" PROCESS"), timeout=3)
     save("live-22x12", s if s is not None else cap())
-    record("live: 22 cols: the ticker keeps the percents", s is not None, "" if s else repr(cap()))
+    record("live: 22 cols: the 2x2 band keeps the percents; below 30 the list is bare under the rule", s is not None, "" if s else repr(cap()))
+    resize(40, 10)
+    s = wait_for(lambda s: (ls := s.splitlines()) and len(ls) > 4 and [l[:4] for l in ls[:3]] == ["CPU ", "MEM ", "swap"] and "│ disk " in ls[2] and framed_at(ls, 3), timeout=3)
+    save("live-40x10", s if s is not None else cap())
+    record("live: 40x10: too short for the 2x2 band: the 3-row ticker with disk, then the list frame", s is not None, "" if s else repr(cap()))
     keys("q")
     code, same = exited(pfx)
     record("live: q exits 0, termios restored", code == "0" and same, f"exit={code}")
@@ -265,10 +295,37 @@ def read(path):
         return int(f.read().strip())
 
 
+SEL_TITLE = re.compile(r"^╭─ (.+?)  pid (\d+) ─.*╮$")
+
+
+def selected_panel(screen):
+    """The Selected panel under the process list: (name, pid, inner rows) or None."""
+    lines = (screen or "").splitlines()
+    for n, l in enumerate(lines):
+        m = SEL_TITLE.match(l)
+        if m and n > 0 and lines[n - 1].startswith("╰"):
+            rows = []
+            for r in lines[n + 1:]:
+                if not r.startswith("│"):
+                    break
+                rows.append(r[2:-1].rstrip())
+            return m.group(1), int(m.group(2)), rows
+    return None
+
+
 def detail(screen):
-    """The selected process's detail line: (pid, ppid, children, uptime, rest), or with
-    a narrow pane cutting the line, (pid, None, None, uptime-or-None, "")."""
+    """The selected process: (pid, ppid, children, uptime, rest), from the Selected panel,
+    the list frame's bottom border, or a bare detail line; with a narrow pane cutting
+    the text, None for what is cut."""
+    sp = selected_panel(screen)
+    if sp is not None:
+        text = " · ".join(sp[2])
+        up = re.search(r"\bup (\d+[dhms](?: \d+[dhms])?)", text)
+        kids = re.search(r"\b(\d+) child(?:ren)?\b", text)
+        ppid = re.search(r"\bppid (\d+)", text)
+        return sp[1], int(ppid.group(1)) if ppid else None, int(kids.group(1)) if kids else None, up.group(1).replace(" ", "") if up else None, text
     for line in (screen or "").splitlines():
+        line = re.sub(r"^╰─ ", "", line)
         # In the tree, "· self … · desc … · tree …" (and coverage notes) sit after up.
         m = re.match(r"pid (\d+) · up (\S+)(?: · self .+?)? · (\d+) child(?:ren)? · ppid (\d+)(.*)", line)
         if m:
@@ -279,6 +336,35 @@ def detail(screen):
     return None
 
 
+def unframe(line):
+    """A row of the framed process list without its frame sides, so its columns are as
+    in a bare list (col 0: the gutter)."""
+    if line.startswith("│"):
+        line = line[1:]
+        if line.endswith("│"):
+            line = line[:-1]
+    return line
+
+
+def unframe_st(row):
+    """unframe for a styled row."""
+    if row and row[0][0] == "│":
+        row = row[1:]
+        if row and row[-1][0] == "│":
+            row = row[:-1]
+    return row
+
+
+def list_frame(screen):
+    """The process list's frame: (top row, bottom row, title line) or None."""
+    lines = (screen or "").splitlines()
+    top = next((n for n, l in enumerate(lines) if re.match(r"^╭─ 1 Processes   2 Disk ", l)), None)
+    if top is None:
+        return None
+    bot = next((n for n in range(top + 1, len(lines)) if lines[n].startswith("╰")), None)
+    return top, bot, lines[top]
+
+
 CURSOR = "▌"
 BAR_RUN = re.compile(r" [█▉▊▋▌▍▎▏#]+(?= |$)")
 
@@ -286,6 +372,7 @@ BAR_RUN = re.compile(r" [█▉▊▋▌▍▎▏#]+(?= |$)")
 def norm(line):
     """A process-list row without its gutter (col 0: the cursor mark or a space) and
     without its memory bar, so the cells parse as before."""
+    line = unframe(line)
     if line[:1] in (" ", CURSOR, ">"):
         line = line[1:]
     return BAR_RUN.sub("", line)
@@ -316,7 +403,7 @@ SGR = re.compile(r"\x1b\[[0-9;]*m")
 def cap_marked():
     """(plain lines, index of the selected process row or None), from one capture: the
     row with the cursor mark in its gutter."""
-    lines = cap().splitlines()
+    lines = [unframe(l) for l in cap().splitlines()]
     sel = next((i for i, l in enumerate(lines) if l.startswith(CURSOR)), None)
     return lines, sel
 
@@ -329,13 +416,14 @@ def to_bytes(v):
 def list_rows(lines):
     """(name, cpu, mem) of each flat-list row (100 cols: name, CPU, MEM, UP), from the
     line after the header to the detail line."""
+    lines = [unframe(l) for l in lines]
     h = next((i for i, l in enumerate(lines) if l.startswith(" PROCESS ")), None)
     if h is None:
         return None, []
     has_pid, has_user = " PID " in lines[h], " USER " in lines[h]
     out = []
     for l in lines[h + 1:]:
-        if l.startswith("pid "):
+        if l.startswith("pid ") or l.startswith("╰") or l.startswith("╭"):
             break
         parts = norm(l).split()
         if len(parts) >= 5 and parts[-3] == "R":  # RSS from the ps fallback: "R 232M"
@@ -529,7 +617,7 @@ def tree_checks():
         record("tree: kernel_task self '-' and CPU '-' (unknown, not 0)", s is not None and tree_detail(s) is not None and tree_detail(s)[0] == "-" and r is not None and r[1] == "-", f"{r} {tree_detail(s)}")
 
         resize(34, 14)
-        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +TREE ↓\s*$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +TREE ↓\s*│?$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
         save("tree-34x14", s if s is not None else cap())
         record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
         keys("G")
@@ -1054,7 +1142,7 @@ def kids_of(pid):
     return {int(a): int(c) for a, b, c in (l.split() for l in out.splitlines()) if int(b) == pid}
 
 
-TREE_MEM = re.compile(r"· self ((?:R )?\S+) · desc ((?:R )?\S+) · tree ((?:R )?\S+)")
+TREE_MEM = re.compile(r"\bself ((?:R )?\S+) · desc ((?:R )?\S+) · tree ((?:R )?\S+)")
 
 
 def tree_detail(screen):
@@ -1487,23 +1575,25 @@ def column_checks():
         s = goto_pid(1)
         _, rows = list_rows(cap_marked()[0])
         ld = [r for r in rows if r[3] == 1]
-        record("cols: launchd (PID 1) is root", ld and ld[0][4] == "root" and "· user root" in (detail(s) or ("",) * 5)[4], str(ld[:1] and ld[0][3:]))
+        record("cols: launchd (PID 1) is root", ld and ld[0][4] == "root" and re.search(r"\buser root\b", (detail(s) or ("",) * 5)[4]) is not None, str(ld[:1] and ld[0][3:]))
         ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
         if ws:
             goto_pid(int(ws[0]))
             _, rows = list_rows(cap_marked()[0])
             w = [r for r in rows if r[3] == int(ws[0])]
             record("cols: WindowServer shows its system user", w and w[0][4] == ps_user(int(ws[0]))[:8] and w[0][4] != ps_user(kid)[:8], str(w[:1] and w[0][3:]))
-        for wd, want_pid, want_user in ((60, True, True), (40, True, False), (30, True, False), (24, False, False)):
+        # From 30 columns inside the list frame: 2 border columns and 1 blank column at the
+        # right; below 30 the list is bare (the full width).
+        for wd, want_pid, want_user in ((60, True, True), (40, True, False), (33, True, False), (30, False, False), (24, False, False)):
             resize(wd, 30)
-            s = wait_for(lambda s: (hl := next((l for l in s.splitlines() if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd
+            s = wait_for(lambda s: (hl := next((unframe(l) for l in s.splitlines() if unframe(l).startswith(" PROCESS")), None)) is not None and len(hl) <= (wd - 2 if wd >= 30 else wd)
                          and (" PID" in hl) == want_pid and (" USER" in hl) == want_user, timeout=2)
-            hl = next((l for l in (s or cap()).splitlines() if l.startswith(" PROCESS")), "")
+            hl = next((unframe(l) for l in (s or cap()).splitlines() if unframe(l).startswith(" PROCESS")), "")
             record(f"cols: {wd} cols: PID {'kept' if want_pid else 'dropped'}, USER {'kept' if want_user else 'dropped'}", s is not None, hl)
         resize(60, 30)
         keys("t")
         s = wait_for(lambda s: re.search(r"PROCESS +PID +USER +CPU% +TREE(?: MEM)? ↓", s) is not None, timeout=2)
-        record("cols: tree at 60 cols keeps PID and USER", s is not None, next((l for l in cap().splitlines() if l.startswith(" PROCESS")), ""))
+        record("cols: tree at 60 cols keeps PID and USER", s is not None, next((unframe(l) for l in cap().splitlines() if unframe(l).startswith(" PROCESS")), ""))
         keys("q")
         exited(pfx)
     finally:
@@ -1588,31 +1678,55 @@ def build_insp():
     return os.path.join(d, "zqx-insp")
 
 
-TABS = re.compile(r"^── (esc )?Details ─ (f )?Files( \d+)? ─ (n )?Network( \d+)?")
-TITLE_RIGHT = re.compile(r"(snapshot \d+s ago|\d+s ago|reading \d+s\.\.\.|reading\.\.\.|waiting for an earlier read \(\d+s\))\s*$")
+TITLE = re.compile(r"^(?:[─-] | )[●*] (.*?)  pid (\d+)")
+TITLE_RIGHT = re.compile(r"(snapshot \d+s ago|\d+s ago|reading \d+s\.\.\.|reading\.\.\.|waiting for an earlier read \(\d+s\))(?: [─-])?\s*$")
+TABS = re.compile(r"^ (esc )?\s?Details\s+(f )?\s?Files( \d+)?\s+(n )?\s?Network( \d+)?")
+
+
+def panels(lines, y0=0):
+    """Layout A's boxes in body lines: [{title, right, rows (inner text), y (screen row of
+    the top edge), x0, x1 (columns of the corners)}], in screen order. Side-by-side boxes
+    are two entries with the same y."""
+    out = []
+    for n, l in enumerate(lines):
+        for m in re.finditer("╭", l):
+            x0 = m.start()
+            x1 = l.find("╮", x0)
+            if x1 < 0:
+                continue
+            tm = re.match(r"^─ (.+?) ─+(?: (.+?) ─)?$", l[x0 + 1:x1])
+            if not tm:
+                continue
+            rows = []
+            for r in lines[n + 1:]:
+                if len(r) <= x0 or r[x0] != "│":
+                    break
+                rows.append(r[x0 + 2:x1 - 1].rstrip())
+            out.append({"title": tm.group(1), "right": tm.group(2), "rows": rows, "y": y0 + n, "x0": x0, "x1": x1})
+    return out
 
 
 def insp(s):
-    """The inspector on a screen: view, counts, title parts, header, body, footer; or None."""
+    """The inspector on a screen: view, counts, title parts, tabs, body, panels, footer;
+    or None."""
     lines = (s or "").splitlines()
-    ti = next((i for i, l in enumerate(lines) if TABS.match(l)), None)
+    ti = next((i for i, l in enumerate(lines) if TITLE.match(l) and i + 1 < len(lines) and TABS.match(lines[i + 1])), None)
     if ti is None:
         return None
-    m = TABS.match(lines[ti])
-    view = "details" if m.group(1) is None else "files" if m.group(2) is None else "network"
-    has_hdr = ti >= 4 and re.search(r"  pid \d+", lines[ti - 4]) is not None
-    hi = ti - 4 if has_hdr else ti - 1
-    title = lines[hi] if hi >= 0 else ""
-    tm = re.match(r"^(.*?)  pid (\d+)", title)
+    m = TABS.match(lines[ti + 1])
+    view = "files" if m.group(2) is None else "network" if m.group(4) is None else "details"
+    title = lines[ti]
+    tm = TITLE.match(title)
     rm = TITLE_RIGHT.search(title)
-    body = lines[ti + 1:-1]
+    lv = re.search(r"   cpu (\S+)  mem (\S+)", title)
+    body = lines[ti + 2:-1]
     if body:  # the "↓ N more" mark sits at the right end of the last body row
         body[-1] = re.sub(r" [↓v] \d+ more\s*$", "", body[-1])
     return {
         "view": view, "files": int(m.group(3)) if m.group(3) else None, "net": int(m.group(5)) if m.group(5) else None,
-        "title": title, "name": tm.group(1) if tm else None, "pid": int(tm.group(2)) if tm else None,
-        "right": rm.group(1) if rm else "", "exited": "exited ·" in title,
-        "header": lines[hi + 1:ti] if has_hdr else [], "tabs": lines[ti], "tabs_y": ti, "body": body,
+        "title": title, "title_y": ti, "name": tm.group(1), "pid": int(tm.group(2)),
+        "right": rm.group(1) if rm else "", "exited": "exited ·" in title, "live": lv.groups() if lv else None,
+        "tabs": lines[ti + 1], "tabs_y": ti + 1, "body": body, "body_y": ti + 2, "panels": panels(body, ti + 2),
         "footer": lines[-1] if lines else "", "more": re.search(r"[↓v] (\d+) more", lines[-2] if len(lines) > 1 else ""),
     }
 
@@ -1622,67 +1736,76 @@ def insp_title(s):
     return i["title"] if i else None
 
 
-def header_fields(i, cols):
-    """{label: value} from the 3 header rows, by column (B1: id, live, and from 80 cols snapshot)."""
-    out = {}
-    id_w = min(42, cols - 14)
-    for l in i["header"]:
-        l = l.ljust(cols)
-        for a, b in ((0, id_w - 1), (id_w, id_w + 14), (id_w + 14, id_w + 38)):
-            m = re.match(r"^\s*([a-z]+)  (.*?)\s*$", l[a:b])
-            if m:
-                out[m.group(1)] = m.group(2)
+def body_text(i):
+    """The body as one string (panel rows and plain rows), for word checks."""
+    return "\n".join(i["body"]) if i else ""
+
+
+def pnl(i, title):
+    """The first panel whose title starts with `title`, or None."""
+    return next((p for p in (i or {}).get("panels", []) if p["title"] == title or p["title"].startswith(title + "  ")), None)
+
+
+def kvs(p, lw):
+    """{label: [value rows]} of a label/value panel; a row with an empty label continues
+    the one above."""
+    out, last = {}, None
+    for r in (p or {}).get("rows", []):
+        lab, val = r[:lw].strip(), r[lw:].rstrip()
+        if lab:
+            last = lab
+            out[lab] = [val]
+        elif last is not None and r.strip():
+            out[last].append(val)
     return out
 
 
+def kv(i, panel, label):
+    """A label's value in a Details panel: the rows joined ("" between wrapped path rows,
+    " " for the cpu time split)."""
+    p = pnl(i, panel)
+    lw = 11 if panel == "Binary" else 7 if panel == "Disk I/O" else 9
+    v = kvs(p, lw).get(label)
+    if v is None:
+        return None
+    return " ".join(v) if label == "cpu time" else "".join(v)
+
+
 def d_args(i):
-    """[(index, text)] of the COMMAND rows (continuation rows of a wrapped argument join)."""
-    out, on = [], False
-    for l in i["body"]:
-        if l.startswith("COMMAND"):
-            on = True
-            continue
-        if not on:
-            continue
-        if l.strip() == "":
-            break
-        if len(l) > 4 and l[:3].strip().isdigit() and l[3] == " ":
-            out.append([int(l[:3]), l[4:].rstrip()])
-        elif out and l.startswith("    ") and not l.strip().startswith("showing"):
-            out[-1][1] += l[4:].rstrip()
+    """[(index, text)] of the argument rows in the Command or Arguments panel (wrapped
+    rows join)."""
+    p = pnl(i, "Arguments") or pnl(i, "Command")
+    out = []
+    for r in (p or {}).get("rows", []):
+        m = re.match(r"^ ?(\d+)  (.*)$", r)
+        if m:
+            out.append([int(m.group(1)), m.group(2).rstrip()])
+        elif out and r.startswith("    ") and not r.strip().startswith("showing"):
+            out[-1][1] += r[4:].rstrip()
     return [tuple(a) for a in out]
 
 
-def d_field(i, label):
-    for l in i["body"]:
-        if l.startswith(label + " "):
-            return l[len(label) + 1:].strip()
-    return None
-
-
-def d_path(i):
-    body = i["body"]
-    k = next((n for n, l in enumerate(body) if l == "PATH"), None)
-    if k is None:
-        return None
-    parts = []
-    for l in body[k + 1:]:
-        if not l.startswith("    "):
-            break
-        parts.append(l[4:].rstrip())
-    return "".join(parts)
+def d_script(i):
+    """(preview rows, hint) of the Shell command panel: the rows, and the dim "w shows the
+    whole command (N rows)" row or None."""
+    p = pnl(i, "Shell command")
+    rows, hint = [], None
+    for r in (p or {}).get("rows", []):
+        if r.startswith("w shows the whole command"):
+            hint = r.strip()
+        else:
+            rows.append(r)
+    return rows, hint
 
 
 FD_TYPES = ("file", "socket", "pipe", "kqueue", "other", "shm", "sem", "fsevt", "chan", "nexus", "netpol")
 
 
 def file_rows(i):
-    """(fd, mode, type, name) rows under "  FD MODE TYPE   NAME" (17-column lead)."""
-    if not i:
-        return []
+    """(fd, mode, type, name) rows of the Descriptors panel (17-column lead)."""
     out, on = [], False
-    for l in i["body"]:
-        if l.startswith("  FD MODE TYPE"):
+    for l in (pnl(i, "Descriptors") or {}).get("rows", []):
+        if l.startswith(" FD  MODE TYPE"):
             on = True
             continue
         if not on:
@@ -1694,27 +1817,34 @@ def file_rows(i):
     return [tuple(r) for r in out]
 
 
+NET_GROUPS = ("Listening", "Connections", "UDP", "Other IP")
+
+
 def net_rows(i):
-    """{fd: (proto, state, local, far)} from the network table (wide: with an FD column)."""
-    out, on = {}, False
-    if not i:
-        return out
-    for l in i["body"]:
-        if l.startswith("PROTO"):
-            on = True
-            wide = " FD " in l
-            continue
-        if not on or not l.strip():
-            continue
-        if wide:
-            m = re.match(r"^(\S+) +fd(\d+) +(\S+) +(\S+) +(.*?)\s*$", l)
-            if m:
-                out[int(m.group(2))] = (m.group(1), m.group(3), m.group(4), m.group(5))
-        else:
-            m = re.match(r"^(\S+) +(\S+) +(\S+) +(.*?)\s*$", l)
-            if m:
-                out[len(out)] = (m.group(1), m.group(2), m.group(3), m.group(4))
+    """{fd: (proto, state, local, far)} from the socket panels, in screen order. One row
+    per socket ("tcp4  fd5   ESTABLISHED  127.0.0.1:1 → 127.0.0.1:2"), or two below 61
+    inner columns ("tcp4  fd5  ESTABLISHED", then "127.0.0.1:1 → 127.0.0.1:2")."""
+    out = {}
+    for g in NET_GROUPS:
+        rows = [r for r in (pnl(i, g) or {}).get("rows", []) if not r.startswith("PROTO")]
+        k = 0
+        while k < len(rows):
+            m = re.match(r"^(\S+) +fd(\d+) +(\S+)(?: +(\S+)(?: +(?:→ )?(.*?))?)?\s*$", rows[k])
+            if not m:
+                k += 1
+                continue
+            if m.group(4) is not None:
+                out[int(m.group(2))] = (m.group(1), m.group(3), m.group(4), (m.group(5) or "").strip())
+                k += 1
+            else:
+                e = re.match(r"^(\S+)(?: +(?:→ )?(.*?))?\s*$", rows[k + 1] if k + 1 < len(rows) else "")
+                out[int(m.group(2))] = (m.group(1), m.group(3), e.group(1) if e else "", (e.group(2) or "").strip() if e else "")
+                k += 2
     return out
+
+
+def net_group(i, fd):
+    return next((g for g in NET_GROUPS if any(re.match(rf"^\S+ +fd{fd} ", r) for r in (pnl(i, g) or {}).get("rows", []))), None)
 
 
 SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
@@ -1801,53 +1931,60 @@ def inspector_checks():
             time.sleep(0.05)  # the fixture has its threads, CPU time, cwd, and files
         goto_pid(normal)
         keys("i")
-        s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == normal and "snapshot" in i["right"] and d_args(i) and header_fields(i, 104).get("cpu") != "-", timeout=4)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == normal and "snapshot" in i["right"] and d_args(i) and kv(i, "Usage", "cpu") not in (None, "-"), timeout=4)
         save("insp-details-104", s)
         i = insp(s)
         record("insp: i opens Details: name, PID, snapshot age, tabs", i is not None and i["view"] == "details" and i["name"] == "zqx-insp" and re.fullmatch(r"snapshot \d+s ago", i["right"]) is not None, i and i["title"])
         a = dict(d_args(i))
         record("insp: arguments one per row, spaces kept", a.get(1) == "normal" and a.get(3) == "zqx two words", str(a.get(3)))
         record("insp: control characters shown as '?', not sent to the terminal", a.get(4) == "?[31mzqx-red", repr(a.get(4)))
-        record("insp: COMMAND counts the arguments", "COMMAND  6 args, as typed" in i["body"], "")
-        record("insp: a 1,504-character argument is cut to the row with its length", re.fullmatch(r"zqx-L+…  1504 ch", a.get(5) or "") is not None and len(i["body"][[n for n, l in enumerate(i["body"]) if l.startswith("  5 ")][0]]) <= 104, (a.get(5) or "")[-12:])
-        record("insp: PATH is the fixture", (d_path(i) or "").endswith("/kids/zqx-insp"), "")
-        record("insp: CWD", (d_field(i, "CWD") or "").endswith("/insp/zqx-cwd"), "")
-        record("insp: THREADS 3, 1 or 0 running", re.fullmatch(r"3  [01] running now", d_field(i, "THREADS") or "") is not None, d_field(i, "THREADS"))
-        m = re.match(r"TIME (\d+)\.(\d\d) s  user [\d.]+ s · system [\d.]+ s", d_field(i, "CPU") or "")
+        cmd = pnl(i, "Command")
+        record("insp: Command panel: the program, then its 5 arguments", cmd is not None and cmd["title"] == "Command  zqx-insp" and cmd["right"] == "5 arguments" and not d_script(i)[0], cmd and f"{cmd['title']} | {cmd['right']}")
+        record("insp: panels in order: Process and Usage side by side, Command, Binary", [(p["title"].split("  ")[0], p["y"]) for p in i["panels"]][:2] == [("Process", i["body_y"] + 1), ("Usage", i["body_y"] + 1)]
+               and [p["title"].split("  ")[0] for p in i["panels"]] == ["Process", "Usage", "Command", "Binary"] and i["body"][0].strip() == "", str([p["title"] for p in i["panels"]]))
+        five = next((r for r in cmd["rows"] if r.startswith(" 5  ")), "") if cmd else ""
+        record("insp: a 1,504-character argument is cut to the row with its length at the right", re.fullmatch(r"zqx-L+… +1504 ch", a.get(5) or "") is not None and len(five) == 100 and five.endswith("1504 ch"), (a.get(5) or "")[-12:])
+        inv, exe = kv(i, "Binary", "invoked as") or "", kv(i, "Binary", "executable") or ""
+        record("insp: Invoked as is the path as run, Executable the resolved one or 'same path'", inv.endswith("/kids/zqx-insp") and os.path.realpath(inv) == os.path.realpath(fx)
+               and (exe == "same path" if inv == os.path.realpath(fx) else exe == os.path.realpath(fx)), f"{inv} | {exe}")
+        record("insp: Process cwd (cut in the middle, the folder kept)", (kv(i, "Process", "cwd") or "").endswith("/insp/zqx-cwd"), str(kv(i, "Process", "cwd")))
+        record("insp: Usage threads: 3, 1 or 0 running", re.fullmatch(r"3 · [01] running", kv(i, "Usage", "threads") or "") is not None, kv(i, "Usage", "threads"))
+        m = re.fullmatch(r"(\d+)\.(\d\d) s user [\d.]+ s · system [\d.]+ s", kv(i, "Usage", "cpu time") or "")
         ps_t = subprocess.run(["ps", "-o", "time=", "-p", str(normal)], capture_output=True, text=True).stdout.strip()
         pm = re.fullmatch(r"(\d+):(\d+)\.(\d+)", ps_t)
         shown = int(m.group(1)) + int(m.group(2)) / 100 if m else None
         want = int(pm.group(1)) * 60 + int(pm.group(2)) + int(pm.group(3)) / 100 if pm else None
-        record("insp: CPU TIME = user + system, about 0.3 s, matches ps", shown is not None and want is not None and shown >= 0.25 and abs(shown - want) <= 0.06, f"{d_field(i, 'CPU')} vs ps {ps_t}")
-        h = header_fields(i, 104)
-        record("insp: header: cwd, parent, user (you)", h.get("cwd", "").startswith(d.replace(os.environ["HOME"], "~")[:20]) or h.get("cwd", "").endswith("…"), str({k: h.get(k) for k in ("cwd", "parent", "user")}))
-        record("insp: header: parent bash with its pid, user is you", h.get("parent") == f"bash  pid {runner}" and (h.get("user") or "").endswith("(you)"), str(h.get("parent")))
-        record("insp: header (104 cols): live cpu/mem/up, snapshot threads/cputime", re.fullmatch(r"[\d.]+%", h.get("cpu", "")) is not None and re.fullmatch(r"\d+[KMG]", h.get("mem", "")) is not None
-               and re.fullmatch(r"\d+s|\d+m \d\ds", h.get("up", "")) is not None and re.fullmatch(r"3  [01] running", h.get("threads", "")) is not None and h.get("cputime", "").endswith(" s"), str(h))
+        record("insp: CPU time = user + system, about 0.3 s, matches ps", shown is not None and want is not None and shown >= 0.25 and abs(shown - want) <= 0.06, f"{kv(i, 'Usage', 'cpu time')} vs ps {ps_t}")
+        record("insp: Process: parent bash with its pid, user is you, up", kv(i, "Process", "parent") == f"bash  pid {runner}" and (kv(i, "Process", "user") or "").endswith("(you)")
+               and re.fullmatch(r"\d+s|\d+m \d\ds", kv(i, "Process", "up") or "") is not None and kv(i, "Process", "app") is None, str(kv(i, "Process", "parent")))
+        record("insp: Usage: live cpu and mem", re.fullmatch(r"[\d.]+%", kv(i, "Usage", "cpu") or "") is not None and re.fullmatch(r"\d+[KMG]", kv(i, "Usage", "mem") or "") is not None, str(kv(i, "Usage", "mem")))
+        record("insp: Details title: no live values (they are in Usage)", i["live"] is None, i["title"])
         raw = tmux("capture-pane", "-e", "-p", "-t", "s")
         record("insp: no raw escape from the argument reaches the screen", "\x1b[31mzqx" not in raw)
         rows = styled(raw)
-        hy = i["tabs_y"] - 3
-        lab, val = attrs_at(rows, hy, 0, 6), attrs_at(rows, hy + 1, 8, 12)
-        record("insp: header labels dim and right-aligned, values bright", rows[hy][0][0] == " " and "dim" in (lab or set()) and val is not None and "dim" not in val, f"{''.join(c for c, _ in rows[hy][:12])!r} {lab} {val}")
-        cpu_attrs = attrs_at(rows, hy, 47, 54) or set()
-        record("insp: cpu value bold in the CPU chart color", "bold" in cpu_attrs and cpu_attrs & {"fg31", "fg32", "fg33"}, str(cpu_attrs))
-        mem_attrs = attrs_at(rows, hy + 1, 47, 54) or set()
+        up_ = pnl(i, "Usage")
+        uy, ux = up_["y"] + 1, up_["x0"] + 2
+        lab, val = attrs_at(rows, uy, ux, ux + 3), attrs_at(rows, uy, ux + 9, ux + 14)
+        record("insp: panel labels dim; the cpu value bold in the CPU chart color", "dim" in (lab or set()) and val is not None and "bold" in val and val & {"fg31", "fg32", "fg33"}, f"{lab} {val}")
+        mem_attrs = attrs_at(rows, uy + 1, ux + 9, ux + 14) or set()
         record("insp: mem value bold blue (the MEM chart color)", "bold" in mem_attrs and "fg34" in mem_attrs, str(mem_attrs))
+        top = attrs_at(rows, up_["y"], up_["x0"], up_["x0"] + 2) or set()
+        tt = attrs_at(rows, up_["y"], up_["x0"] + 3, up_["x0"] + 8) or set()
+        record("insp: box lines faint gray (240), panel titles bold", "fg:240" in top and "bold" in tt, f"{top} {tt}")
         tabs = i["tabs"]
         x = tabs.index(" Details ")
         record("insp: the current tab is reverse video; the others' keys cyan", "rev" in (attrs_at(rows, i["tabs_y"], x, x + 9) or set())
                and "fg36" in (attrs_at(rows, i["tabs_y"], tabs.index(" f ") + 1, tabs.index(" f ") + 2) or set()), tabs[:40])
-        record("insp: footer", i["footer"].startswith("esc back  f files  n network  w wrap long values  r refresh"), i["footer"])
+        record("insp: footer: esc, w, r, scroll (f and n are on the tabs)", i["footer"].startswith(" esc back  w wrap long values  r refresh  ↑/↓ scroll"), i["footer"])
 
         keys("w")
         s = wait_for(lambda s: (i := insp(s)) is not None and "w cut long values" in i["footer"], timeout=2)
         i = insp(s)
         a = dict(d_args(i))
-        record("insp: w wraps long values in full", a.get(5) == "zqx-" + "L" * 1020 + "  [first 1024 bytes]", f"{len(a.get(5) or '')} chars")
+        record("insp: w wraps long values in full, inside the panel", a.get(5) == "zqx-" + "L" * 1020 + "  [first 1024 bytes]" and all(len(l) <= 104 for l in i["body"]), f"{len(a.get(5) or '')} chars")
         seen = s
         keys("G")
-        s = wait_for(lambda s: (i := insp(s)) is not None and d_field(i, "CWD") is not None, timeout=2)
+        s = wait_for(lambda s: (i := insp(s)) is not None and pnl(i, "Binary") is not None, timeout=2)
         seen += s or ""
         record("insp: the environment is not shown", "ZQX_SECRET" not in seen and "zqx-env-value" not in seen)
         keys("w", "g")
@@ -1865,8 +2002,13 @@ def inspector_checks():
         known = [r for r in rows_f if r[3].endswith("/zqx-known.txt")]
         record("insp: f: Files tab; the known file is open rw", known and known[0][1:3] == ("rw", "file"), str(known[:1] and known[0][:3]))
         record("insp: the Files tab counts the open files", i["files"] == len(rows_f) == 5, f"{i['files']} vs {len(rows_f)} rows")
-        record("insp: kind bar and legend", set(i["body"][0]) == {"█"} and len(i["body"][0]) == 104 and i["body"][1].strip() == "█ 5 files", i["body"][1])
-        record("insp: first snapshot: disk I/O needs r again; open is not in use", "disk I/O r again to measure · whole process · open is not in use" in i["body"], "")
+        kp, iop = pnl(i, "Kinds"), pnl(i, "Disk I/O")
+        record("insp: Kinds and Disk I/O side by side (104 cols), then Descriptors", kp is not None and iop is not None and kp["y"] == iop["y"] and kp["x0"] == 0 and iop["x0"] == kp["x1"] + 2
+               and [p["title"] for p in i["panels"]] == ["Kinds", "Disk I/O", "Descriptors"], str([(p["title"], p["y"], p["x0"]) for p in i["panels"]]))
+        record("insp: Kinds: the bar fills the panel, '5 open', a row per kind", kp is not None and kp["right"] == "5 open" and set(kp["rows"][0]) == {"█"} and len(kp["rows"][0]) == kp["x1"] - kp["x0"] - 3
+               and re.fullmatch(r"▪ files +5", kp["rows"][1]) is not None, str(kp and kp["rows"][:2]))
+        record("insp: first snapshot: Disk I/O says r again; whole process, open is not in use", iop is not None and iop["rows"][:3] == ["r again to measure", "whole process, not per file", "open is not in use"], str(iop and iop["rows"]))
+        record("insp: title on Files: live cpu and mem", i["live"] is not None and re.fullmatch(r"[\d.]+%|-", i["live"][0]) is not None, i["title"])
         os.kill(normal, signal.SIGUSR1)
         os.kill(normal, signal.SIGUSR2)
         time.sleep(1.2)
@@ -1876,9 +2018,10 @@ def inspector_checks():
         rows_f = file_rows(insp(s))
         record("insp: r: the closed file is gone, the new one is open r", s is not None and not any(r[3].endswith("/zqx-known.txt") for r in rows_f)
                and [r[1] for r in rows_f if r[3].endswith("/zqx-second.txt")] == ["r"], "")
-        m = re.search(r"wrote ([\d.]+) (B|KiB|MiB|GiB) in \d+ s · whole process", s or "")
+        io_ = kvs(pnl(insp(s), "Disk I/O"), 7)
+        m = re.fullmatch(r"([\d.]+) (B|KiB|MiB|GiB)", (io_.get("wrote") or [""])[0])
         wrote = float(m.group(1)) * {"B": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}[m.group(2)] if m else 0
-        record("insp: disk I/O since the last snapshot shows the 4 MiB write", wrote >= 4 * (1 << 20) * 0.95, m.group(0) if m else "no I/O line")
+        record("insp: disk I/O since the last snapshot shows the 4 MiB write, and its window", wrote >= 4 * (1 << 20) * 0.95 and re.fullmatch(r"\d+ s", (io_.get("window") or [""])[0]) is not None, str(io_))
 
         keys("Escape")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
@@ -1889,8 +2032,8 @@ def inspector_checks():
 
         goto_pid(empty)
         keys("i", "f")
-        s = wait_for(lambda s: (i := insp(s)) is not None and "no open files" in i["body"], timeout=2)
-        record("insp: no open files: 'no open files', Files 0", s is not None and insp(s)["files"] == 0, "")
+        s = wait_for(lambda s: (i := insp(s)) is not None and (p := pnl(i, "Descriptors")) is not None and p["rows"] == ["no open files"], timeout=2)
+        record("insp: no open files: a Descriptors panel says so, Files 0", s is not None and insp(s)["files"] == 0, "")
         keys("q")
         goto_pid(many)
         t0 = time.monotonic()
@@ -1901,7 +2044,7 @@ def inspector_checks():
         keys("q")
         goto_pid(args)
         keys("i")
-        s = wait_for(lambda s: (i := insp(s)) is not None and "COMMAND  83 args, as typed" in i["body"], timeout=2)
+        s = wait_for(lambda s: (i := insp(s)) is not None and (p := pnl(i, "Command")) is not None and p["right"] == "82 arguments", timeout=2)
         keys("G")
         s = wait_for(lambda s: "showing 64 of 83 arguments" in s, timeout=2)
         record("insp: 83 arguments: 64 shown, the count given", s is not None)
@@ -1912,12 +2055,12 @@ def inspector_checks():
         wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == doomed and d_args(i), timeout=2)
         os.kill(doomed, 9)
         s = wait_for(lambda s: (i := insp(s)) is not None and i["exited"], timeout=3)
-        record("insp: the process exits: the title says so, the snapshot stays, live values '-'", s is not None and dict(d_args(insp(s))).get(1) == "normal" and header_fields(insp(s), 104).get("cpu") == "-")
+        record("insp: the process exits: the title says so, the snapshot stays, live values '-'", s is not None and dict(d_args(insp(s))).get(1) == "normal" and kv(insp(s), "Usage", "cpu") == "-" and kv(insp(s), "Process", "up") == "-")
         keys("r")
-        s = wait_for(lambda s: (i := insp(s)) is not None and "it has exited; nothing read" in i["body"], timeout=2)
+        s = wait_for(lambda s: (i := insp(s)) is not None and "it has exited; nothing read" in body_text(i), timeout=2)
         record("insp: r after the exit: nothing read", s is not None and not d_args(insp(s)))
         keys("f")
-        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and "it has exited; nothing read" in i["body"], timeout=2)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and "it has exited; nothing read" in body_text(i), timeout=2)
         record("insp: f after the exit: nothing read", s is not None)
         keys("q")
 
@@ -1925,15 +2068,14 @@ def inspector_checks():
         keys("i")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == 1 and "snapshot" in i["right"], timeout=2)
         i = insp(s)
-        record("insp: another user's process: COMMAND and CWD denied", s is not None and not d_args(i) and "COMMAND  permission denied (another user's process)" in i["body"]
-               and (d_field(i, "CWD") or "").startswith("permission denied"), "")
-        record("insp: another user's process: threads unavailable (not 0), CPU TIME via ps with its age", (d_field(i, "THREADS") or "").startswith("unavailable: permission denied")
-               and re.search(r" via ps, \d+s old · user \+ system", d_field(i, "CPU") or "") is not None, "")
-        h = header_fields(i, 104)
-        record("insp: another user's process: header threads '-', cputime via ps, user not you", h.get("threads") == "-" and h.get("cputime", "").endswith("via ps") and "(you)" not in h.get("user", ""), "")
+        record("insp: another user's process: Command and cwd denied", s is not None and not d_args(i) and (pnl(i, "Command") or {}).get("rows") == ["permission denied (another user's process)"]
+               and (kv(i, "Process", "cwd") or "").startswith("permission denied") and kv(i, "Binary", "invoked as") == "-", "")
+        record("insp: another user's process: threads unavailable (not 0), cpu time via ps with its age", (kv(i, "Usage", "threads") or "").startswith("unavailable: permission denied")
+               and re.search(r" via ps, \d+s old · user \+ system", kv(i, "Usage", "cpu time") or "") is not None, str(kv(i, "Usage", "cpu time")))
+        record("insp: another user's process: user not you", "(you)" not in (kv(i, "Process", "user") or "(you)"), "")
         keys("f")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and "snapshot" in i["right"], timeout=2)
-        record("insp: another user's open files: denied, not 'no open files'", s is not None and "permission denied (another user's process)" in insp(s)["body"] and "no open files" not in s)
+        record("insp: another user's open files: denied, not 'no open files'", s is not None and (pnl(insp(s), "Descriptors") or {}).get("rows") == ["permission denied (another user's process)"] and "no open files" not in s)
         keys("q")
 
         keys("/")
@@ -1952,14 +2094,33 @@ def inspector_checks():
                 pass
 
 
+def boxes_ok(i, cols):
+    """Every panel is whole: corners, both sides on each row, the bottom edge, and the
+    panels side by side or full width fill the pane."""
+    body, y0 = i["body"], i["body_y"]
+    for p in i["panels"]:
+        top, n = p["y"] - y0, len(p["rows"])
+        if p["x1"] >= cols or top + n + 1 >= len(body):
+            return False
+        if any(len(body[top + 1 + k]) <= p["x1"] or body[top + 1 + k][p["x1"]] != "│" for k in range(n)):
+            return False
+        bot = body[top + n + 1]
+        if bot[p["x0"]:p["x0"] + 1] != "╰" or bot[p["x1"]:p["x1"] + 1] != "╯":
+            return False
+    rows = {}
+    for p in i["panels"]:
+        rows.setdefault(p["y"], []).append(p)
+    return all(ps[0]["x0"] == 0 and ps[-1]["x1"] == cols - 1 for ps in rows.values()) and all(len(l) <= cols for l in body)
+
+
 def width_checks():
-    """B1 at 104, 72, and 52 columns on the same disposable process: the header columns,
-    the tab row, and each body."""
+    """Layout A at 104, 80, 79, 52, and 44 columns on the same disposable process: whole
+    panels, side by side from 80 columns, stacked below, and each view's content."""
     fx = build_insp()
     d = os.path.join(OUT, "insp-w")
     os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
     pre = f"'{fx}' normal '{d}' --zqx-flag=one 'zqx two words' & echo $! > '{OUT}/inspw-fx.pid'\n"
-    pfx = start(104, 40, "insp-w", pre=pre)
+    pfx = start(104, 50, "insp-w", pre=pre)
     try:
         wait_for(lambda s: detail(s) is not None, timeout=4)
         pid = read(f"{OUT}/inspw-fx.pid")
@@ -1967,47 +2128,58 @@ def width_checks():
         goto_pid(pid)
         keys("i")
         wait_for(lambda s: (i := insp(s)) is not None and d_args(i), timeout=2)
-        def laid_out(s, cols):
-            """Drawn at this width (not old rows cut by the resize): the title's right side
-            and the header's snapshot column follow the width."""
+
+        def laid_out(s, cols, view="details"):
+            """Drawn at this width (not old rows cut by the resize)."""
             i = insp(s)
-            if i is None or not d_args(i) or len(i["tabs"]) != cols:
+            if i is None or i["view"] != view or not i["panels"] or max(p["x1"] for p in i["panels"]) != cols - 1:
                 return False
-            wide_ok = i["right"].startswith("snapshot") if cols >= 72 else re.fullmatch(r"\d+s ago", i["right"]) is not None
-            snap_ok = ("threads" in i["header"][0]) == (cols >= 80)
-            return wide_ok and snap_ok
-        for cols in (104, 72, 52):
-            resize(cols, 40)
+            return i["right"].startswith("snapshot") if cols >= 72 else re.fullmatch(r"\d+s ago", i["right"]) is not None
+
+        for cols in (104, 80, 79, 52, 44):
+            wide = cols >= 80
+            resize(cols, 50)
             s = wait_for(lambda s: laid_out(s, cols), timeout=3)
             save(f"insp-details-{cols}", s if s is not None else cap())
             i = insp(s)
-            id_w = min(42, cols - 14)
-            hdr = [l.ljust(cols) for l in i["header"]]
-            labels_ok = [l[:6] for l in hdr] == ["   cwd", "parent", "  user"] and [l[id_w:id_w + 3] for l in hdr] == ["cpu", "mem", " up"]
-            snap_ok = ([l[id_w + 14:id_w + 21] for l in hdr[:2]] == ["threads", "cputime"]) if cols >= 80 else all(l[id_w + 14:].strip() == "" for l in hdr)
-            record(f"insp {cols}: header columns: id at 0, live at {id_w}, snapshot {'at ' + str(id_w + 14) if cols >= 80 else 'left out'}", labels_ok and snap_ok, " | ".join(l.rstrip() for l in hdr))
-            record(f"insp {cols}: values start 2 after the labels; long ones end with …", all(l[6:8] == "  " and l[8] != " " for l in hdr) and all(len(l.rstrip()) <= cols for l in hdr)
-                   and (hdr[0][:id_w - 1].rstrip().endswith("…") or len(hdr[0][:id_w - 1].rstrip()) < id_w - 1), "")
-            right = "snapshot" if cols >= 72 else ""
-            record(f"insp {cols}: title right side {'snapshot Ns ago' if right else 'Ns ago'}", (i["right"].startswith("snapshot") if right else re.fullmatch(r"\d+s ago", i["right"]) is not None), i["right"])
-            record(f"insp {cols}: tab row spans the pane", re.match(r"^── Details ─ f Files( \d+)? ─ n Network( \d+)? ─", i["tabs"]) is not None and len(i["tabs"]) == cols and i["tabs"].endswith("─"), i["tabs"][:40])
+            if i is None:
+                record(f"insp {cols}: details drawn", False, "")
+                continue
+            pp, up = pnl(i, "Process"), pnl(i, "Usage")
+            side_ok = pp is not None and up is not None and ((pp["y"] == up["y"] and up["x0"] == pp["x1"] + 2) if wide else (up["y"] > pp["y"] and up["x0"] == 0 and up["x1"] == cols - 1))
+            record(f"insp {cols}: Process and Usage {'side by side' if wide else 'stacked'}; every panel whole", side_ok and boxes_ok(i, cols), str([(p["title"], p["y"], p["x0"], p["x1"]) for p in i["panels"]]))
+            record(f"insp {cols}: title right side {'snapshot Ns ago' if cols >= 72 else 'Ns ago'}; tabs", re.match(r"^  Details   f Files( \d+)?  n Network( \d+)?$", i["tabs"].rstrip()) is not None, f"{i['right']} | {i['tabs']}")
             a = dict(d_args(i))
-            rows_ok = all(len(l) <= cols for l in i["body"])
-            record(f"insp {cols}: arguments fit, flags whole", a.get(3) == "--zqx-flag=one" and a.get(4) == "zqx two words" and rows_ok, str(a))
-            p = d_path(i)
-            record(f"insp {cols}: PATH wraps soft, in full", p is not None and p.endswith("/kids/zqx-insp") and os.path.realpath(p) == os.path.realpath(fx), "")
+            record(f"insp {cols}: arguments fit, flags whole", a.get(3) == "--zqx-flag=one" and a.get(4) == "zqx two words", str(a))
+            p = kv(i, "Binary", "invoked as")
+            e = kv(i, "Binary", "executable")
+            record(f"insp {cols}: Binary: invoked as and executable wrap soft, in full", p is not None and p.endswith("/kids/zqx-insp") and os.path.realpath(p) == os.path.realpath(fx)
+                   and (e == "same path" or e == os.path.realpath(fx)), f"{p} | {e}")
+            record(f"insp {cols}: Usage: cpu time split {'on one row' if cols >= 52 else 'as needed'}", re.fullmatch(r"[\d.]+ s user [\d.]+ s · system [\d.]+ s", kv(i, "Usage", "cpu time") or "") is not None, str(kv(i, "Usage", "cpu time")))
+            record(f"insp {cols}: footer {'w wrap long values' if cols >= 72 else 'w wrap'}", i["footer"].startswith(" esc back  w wrap" + ("  r refresh" if cols < 72 else " long values  r refresh")), i["footer"])
             keys("f")
-            s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and file_rows(i), timeout=2)
+            s = wait_for(lambda s: laid_out(s, cols, "files") and file_rows(insp(s)), timeout=2)
             save(f"insp-files-{cols}", s if s is not None else cap())
             i = insp(s)
+            if i is None:
+                record(f"insp {cols}: files drawn", False, "")
+                continue
+            kp, iop, dp = pnl(i, "Kinds"), pnl(i, "Disk I/O"), pnl(i, "Descriptors")
+            side_ok = kp is not None and iop is not None and ((kp["y"] == iop["y"]) if wide else (iop["y"] > kp["y"]))
+            record(f"insp {cols}: files: Kinds and Disk I/O {'side by side' if wide else 'stacked'}; every panel whole", side_ok and boxes_ok(i, cols), "")
+            bar = kp["rows"][0] if kp else ""
+            legend_ok = kp is not None and (re.fullmatch(r"▪ files +5", kp["rows"][1]) if wide else kp["rows"][1] == "█ 5 files") is not None
+            record(f"insp {cols}: files: the bar fills Kinds; legend {'rows' if wide else 'flowed'}", kp is not None and set(bar) == {"█"} and len(bar) == kp["x1"] - kp["x0"] - 3 and legend_ok, str(kp and kp["rows"][:2]))
             fr = file_rows(i)
-            names_ok = all(len(r[3]) <= cols - 17 for r in fr) and any("…" in r[3] for r in fr if len(r[3]) == cols - 18) or all(len(r[3]) <= cols - 18 for r in fr)
-            record(f"insp {cols}: files: bar is the pane wide, names middle-cut to fit", len(i["body"][0]) == cols and names_ok, str([r[3][-20:] for r in fr][3:5]))
+            nw = dp["x1"] - dp["x0"] - 3 - 17 if dp else 0
+            names_ok = bool(fr) and all(len(r[3]) <= nw for r in fr) and any(r[3].endswith("zqx-known.txt") for r in fr) and any(r[3].endswith("zqx-io.bin") for r in fr)
+            record(f"insp {cols}: files: names cut in the middle to fit, file names kept", names_ok, str([r[3][-24:] for r in fr][3:5]))
             keys("n")
-            s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and "snapshot" in i["right"] or (i := insp(s)) is not None and i["view"] == "network" and re.fullmatch(r"\d+s ago", i["right"]), timeout=2)
+            s = wait_for(lambda s: laid_out(s, cols, "network"), timeout=2)
             save(f"insp-net-{cols}", s if s is not None else cap())
             i = insp(s)
-            record(f"insp {cols}: network: no sockets for this process", i is not None and i["body"][0] == "no sockets" and i["net"] == 0, i and i["body"][0])
+            sp = pnl(i, "Sockets")
+            record(f"insp {cols}: network: a Sockets panel says no sockets", sp is not None and sp["rows"] == ["no sockets"] and i["net"] == 0 and boxes_ok(i, cols), str(sp and sp["rows"]))
             keys("Escape")
             wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
         keys("q")
@@ -2018,6 +2190,1407 @@ def width_checks():
             os.kill(read(f"{OUT}/inspw-fx.pid"), 9)
         except (ProcessLookupError, FileNotFoundError, ValueError):
             pass
+
+
+def details_body_checks():
+    """The Details panels on disposable processes with synthetic arguments: a shell given
+    a -c script (a Shell command panel, w for all of it, the exact arguments after), a
+    program run under another argv[0] (exec -a), at 104, 52, and 36 columns and a short
+    pane."""
+    fx = build_insp()
+    d = os.path.join(OUT, "insp-d")
+    os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
+    script = "; ".join(f': zqx-step-{n} --zqx-flag=alpha "zqx quoted words" /zqx/dir/file-{n}.txt' for n in range(8)) + "; sleep 600; : zqx-end"
+    pre = (f"(cd '{d}/zqx-cwd' && exec /bin/sh -c '{script}' zqx-name zqx-arg) & echo $! > '{OUT}/inspd-sh.pid'\n"
+           f"bash -c 'exec -a zqx-alias \"$0\" normal \"$1\"' '{fx}' '{d}' & echo $! > '{OUT}/inspd-alias.pid'\n")
+    pfx = start(104, 60, "insp-d", env="-u NO_COLOR LANG=en_US.UTF-8", pre=pre)
+    pids = []
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        sh, alias = read(f"{OUT}/inspd-sh.pid"), read(f"{OUT}/inspd-alias.pid")
+        pids = [sh, alias]
+        wait_file(os.path.join(d, "ready"))
+
+        def drawn(s, cols):
+            i = insp(s)
+            return i is not None and i["panels"] and max(p["x1"] for p in i["panels"]) == cols - 1 and kv(i, "Usage", "threads") is not None
+
+        goto_pid(sh)
+        keys("i")
+        s = wait_for(lambda s: drawn(s, 104) and "snapshot" in insp(s)["right"] and pnl(insp(s), "Binary") is not None, timeout=4)
+        save("insp-d-shell-104", s if s is not None else cap())
+        i = insp(s)
+        names = [p["title"] for p in i["panels"]]
+        record("details shell 104: panels: Process, Usage, Shell command, Arguments, Binary", names == ["Process", "Usage", "Shell command  sh -c", "Arguments", "Binary"], str(names))
+        sp = pnl(i, "Shell command")
+        rows, hint = d_script(i)
+        record("details shell 104: the script's length on the panel; the script in full when it fits", sp["right"] == f"{len(script)} ch" and " ".join(rows) == script and hint is None, f"{sp['right']}, {len(rows)} rows")
+        exe = kv(i, "Binary", "executable") or ""
+        record("details shell 104: invoked as /bin/sh, executable the shell it resolved to", kv(i, "Binary", "invoked as") == "/bin/sh" and exe not in ("/bin/sh", "same path")
+               and os.path.basename(exe) in ("bash", "zsh", "dash") and os.path.exists(exe), exe)
+        record("details shell 104: cwd, threads", (kv(i, "Process", "cwd") or "").endswith("/insp-d/zqx-cwd") and kv(i, "Usage", "threads") == "1 · 0 running", str(kv(i, "Usage", "threads")))
+        ap = pnl(i, "Arguments")
+        record("details shell 104: exact arguments; the script's row points up", ap["right"] == "4" and d_args(i) == [(1, "-c"), (2, "(the shell command above)"), (3, "zqx-name"), (4, "zqx-arg")], str(d_args(i)))
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        bp = pnl(i, "Binary")
+        by, vx = bp["y"] + 1, bp["x0"] + 2 + 11
+        hd, lab = attrs_at(st, sp["y"], 3, 16), attrs_at(st, by, bp["x0"] + 2, bp["x0"] + 12)
+        folder, fname = attrs_at(st, by, vx, vx + 5), attrs_at(st, by, vx + 5, vx + 7)
+        record("details 104: panel title bold; label dim; a path's folders dim, its file name bold", "bold" in (hd or set()) and "dim" in (lab or set()) and "dim" in (folder or set())
+               and fname is not None and "bold" in fname and "dim" not in fname, f"{hd} {lab} {folder} {fname}")
+
+        resize(52, 60)
+        s = wait_for(lambda s: drawn(s, 52) and d_script(insp(s))[1] is not None, timeout=3)
+        save("insp-d-shell-52", s if s is not None else cap())
+        i = insp(s)
+        rows, hint = d_script(i) if i else ([], None)
+        m = re.fullmatch(r"w shows the whole command \((\d+) rows\)", hint or "")
+        record("details shell 52: a cut preview: the last row ends with …, the hint gives the rows", m is not None and int(m.group(1)) > len(rows) and rows[-1].endswith("…")
+               and script.startswith(" ".join(rows)[:-1]) and boxes_ok(i, 52), f"{len(rows)} rows, {hint}")
+        keys("w")
+        s = wait_for(lambda s: (i := insp(s)) is not None and "w cut" in i["footer"] and pnl(i, "Shell command") is not None and d_script(i)[1] is None, timeout=2)
+        save("insp-d-shell-52-w", s if s is not None else cap())
+        i = insp(s)
+        rows, hint = d_script(i) if i else ([], None)
+        record("details shell 52: w shows the whole script", s is not None and " ".join(rows) == script and m is not None and len(rows) == int(m.group(1)), f"{len(rows)} rows")
+        keys("G")
+        s = wait_for(lambda s: (i := insp(s)) is not None and d_args(i), timeout=2)
+        record("details shell 52: w keeps the script's argument row pointing up", s is not None and dict(d_args(insp(s))).get(2) == "(the shell command above)", "")
+        keys("w", "g")
+        wait_for(lambda s: (i := insp(s)) is not None and "w wrap" in i["footer"], timeout=2)
+
+        resize(36, 60)
+        s = wait_for(lambda s: drawn(s, 36), timeout=3)
+        save("insp-d-shell-36", s if s is not None else cap())
+        i = insp(s)
+        record("details shell 36: panels stacked and whole; values fit", i is not None and boxes_ok(i, 36) and kv(i, "Usage", "threads") == "1 · 0 running"
+               and all(p["x0"] == 0 for p in i["panels"]), str(i and [p["title"] for p in i["panels"]]))
+
+        resize(104, 16)
+        s = wait_for(lambda s: (i := insp(s)) is not None and pnl(i, "Process") is not None and i["body"] and i["body"][0].startswith("╭"), timeout=3)
+        save("insp-d-shell-104x16", s if s is not None else cap())
+        record("details 104x16: a short pane: no spacer row, panels right under the tabs", s is not None, "")
+        keys(*["j"] * 7)
+        s = wait_for(lambda s: (i := insp(s)) is not None and d_script(i)[1] is not None, timeout=3)
+        rows, hint = d_script(insp(s)) if s else ([], None)
+        record("details shell 104x16: 2 preview rows and the hint", len(rows) == 2 and rows[-1].endswith("…") and hint is not None, f"{len(rows)} rows, {hint}")
+        resize(104, 60)
+        keys("g")
+        wait_for(lambda s: drawn(s, 104), timeout=3)
+        keys("q")
+
+        goto_pid(alias)
+        keys("i")
+        s = wait_for(lambda s: drawn(s, 104) and (i := insp(s))["pid"] == alias and d_args(i), timeout=4)
+        save("insp-d-alias-104", s if s is not None else cap())
+        i = insp(s)
+        cp = pnl(i, "Command")
+        record("details exec -a: Command is the program and its exact arguments", cp is not None and cp["title"] == "Command  zqx-insp" and cp["right"] == "2 arguments"
+               and d_args(i) == [(1, "normal"), (2, d)] and d_script(i) == ([], None), str(cp and cp["title"]))
+        exe = kv(i, "Binary", "executable") or ""
+        record("details exec -a: invoked as zqx-alias, executable the fixture's path", kv(i, "Binary", "invoked as") == "zqx-alias" and os.path.realpath(exe) == os.path.realpath(fx), exe)
+        keys("q")
+        keys("q")
+        exited(pfx)
+    finally:
+        if pids:
+            subprocess.run(["pkill", "-9", "-P", str(pids[0])], capture_output=True)  # the script's sleep
+        for pid in pids:
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+
+def boundary_checks():
+    """The inspector's edges on a disposable process: the title bar between the system
+    band and the process (gray with 256 colors; a dim rule with NO_COLOR), in tiles and
+    ticker, tall and short; the footer keys apart from their actions."""
+    fx = build_insp()
+    d = os.path.join(OUT, "insp-b")
+    os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
+    pre = f"'{fx}' normal '{d}' & echo $! > '{OUT}/inspb.pid'\n"
+
+    def title_ok(t, cols, bar):
+        if bar:
+            return t.startswith(" ● zqx-insp  pid ") and TITLE_RIGHT.search(t) is not None
+        return len(t) == cols and t.startswith("─ ● zqx-insp  pid ") and t.endswith(" ─") and re.search(r" ─+ ", t) is not None and TITLE_RIGHT.search(t) is not None
+
+    for label, env, args, size, short in (("tiles-color", "-u NO_COLOR LANG=en_US.UTF-8", (), (104, 40), 12),
+                                          ("tiles-nocolor", "LANG=en_US.UTF-8 NO_COLOR=1", (), (104, 40), 12),
+                                          ("ticker", "LANG=en_US.UTF-8 NO_COLOR=1", ("--layout", "ticker"), (72, 24), 9)):
+        bar = label == "tiles-color"
+        pfx = start(*size, f"insp-b-{label}", env=env, args=args, pre=pre)
+        pid = None
+        try:
+            wait_for(lambda s: detail(s) is not None, timeout=4)
+            pid = read(f"{OUT}/inspb.pid")
+            wait_file(os.path.join(d, "ready"))
+            goto_pid(pid)
+            keys("i")
+            cols = size[0]
+            s = wait_for(lambda s: (i := insp(s)) is not None and "snapshot" in i["right"] and d_args(i), timeout=4)
+            save(f"insp-b-{label}", s if s is not None else cap())
+            i = insp(s)
+            lines = s.splitlines()
+            ty = i["title_y"]
+            record(f"boundary {label}: the title {'bar' if bar else 'rule'} with the name, PID, and age", title_ok(i["title"], cols, bar) and i["pid"] == pid, i["title"])
+            record(f"boundary {label}: the system band ends right above the title (no blank row)", ty > 0 and lines[ty - 1].strip() != "", lines[ty - 1][:40] if ty > 0 else "")
+            record(f"boundary {label}: a spacer row, then the panels", i["body"][0].strip() == "" and i["body"][1].startswith("╭─ Process"), i["body"][1][:20])
+            raw = tmux("capture-pane", "-e", "-p", "-t", "s")
+            st = styled(raw)
+            dot = attrs_at(st, ty, 1 if bar else 2, 3 if bar else 4) or set()
+            nm = attrs_at(st, ty, 3 if bar else 4, 11 if bar else 12) or set()
+            if bar:
+                # tmux leaves out trailing blanks; the row ends by switching to the gray, so the
+                # cells after the text are gray too.
+                edge = "bg:237" in st[ty][0][1] and raw.splitlines()[ty].endswith("\x1b[48;5;237m")
+                ok = "bg:237" in nm and "bold" in nm and "fg32" in dot and edge
+            else:
+                rl = attrs_at(st, ty, cols - 1, cols) or set()
+                ok = "bold" in nm and not any(a.startswith(("fg", "bg")) for a in nm | dot) and "dim" in rl
+            record(f"boundary {label}: the name bold; {'gray bar (237) to both edges, green dot' if bar else 'no color, the rule dim'}", ok, f"{dot} {nm}")
+            fy = len(lines) - 1
+            k, a = attrs_at(st, fy, 1, 4), attrs_at(st, fy, 5, 9)
+            if bar:
+                key_ok = k is not None and "fg36" in k and "bold" in k and "bg:237" in k and a is not None and "dim" in a and "bg:237" in a
+            else:
+                key_ok = k is not None and "bold" in k and not any(x.startswith(("fg", "bg")) for x in k) and a is not None and "dim" in a
+            record(f"boundary {label}: footer keys bold{' cyan on the gray bar' if bar else ''}, actions dim", key_ok, f"{k} {a}")
+            resize(cols, short)
+            s = wait_for(lambda s: (i := insp(s)) is not None and i["body"] and i["body"][0].startswith("╭") and i["pid"] == pid, timeout=3)
+            save(f"insp-b-{label}-short", s if s is not None else cap())
+            i = insp(s) if s else None
+            record(f"boundary {label} {cols}x{short}: short: the title right above the tabs, the panels right under them", i is not None and title_ok(i["title"], cols, bar)
+                   and i["tabs_y"] == i["title_y"] + 1, i and i["title"])
+            keys("q")
+            keys("q")
+            exited(pfx)
+        finally:
+            if pid:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+
+
+def df_k(path):
+    """(total, used, avail) in bytes and the mount point, from df -k on path."""
+    out = subprocess.run(["df", "-k", path], capture_output=True, text=True).stdout.splitlines()[-1].split()
+    return int(out[1]) * 1024, int(out[2]) * 1024, int(out[3]) * 1024, out[-1]
+
+
+def disk_fixture(name, wide=False):
+    """A disposable root with synthetic folders: zqx-alpha (3 MiB in 2 files, one nested),
+    zqx-beta (512 KiB and an unreadable folder), zqx-empty, a 100 KiB file at the top, and
+    a symlink (not followed). wide: 300 more small files under zqx-many, for cancel."""
+    root = os.path.join(OUT, name)
+    def mk(p, n):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"z" * n)
+    mk(f"{root}/zqx-alpha/zqx-a1.bin", 2 << 20)
+    mk(f"{root}/zqx-alpha/zqx-deep/zqx-a2.bin", 1 << 20)
+    mk(f"{root}/zqx-beta/zqx-b1.bin", 512 << 10)
+    mk(f"{root}/zqx-beta/zqx-locked/zqx-hidden.bin", 4096)
+    os.chmod(f"{root}/zqx-beta/zqx-locked", 0)
+    os.makedirs(f"{root}/zqx-empty", exist_ok=True)
+    mk(f"{root}/zqx-top.txt", 100 << 10)
+    if not os.path.lexists(f"{root}/zqx-link"):
+        os.symlink("/usr", f"{root}/zqx-link")
+    if wide:
+        for k in range(300):
+            mk(f"{root}/zqx-many/zqx-{k:03d}.bin", 1024)
+    return root
+
+
+def disk_unlock(root):
+    p = f"{root}/zqx-beta/zqx-locked"
+    if os.path.exists(p):
+        os.chmod(p, 0o755)
+
+
+def disk_screen(s):
+    """The Disk view on a screen: rule row, the Volume and Counted panels, the compare line
+    and the footer; or None."""
+    lines = (s or "").splitlines()
+    ri = next((n for n, l in enumerate(lines) if re.match(r"^[─-]+ 1 (processes|procs) [─-]+  [━=]+ 2 disk [━=]+$", l)), None)
+    if ri is None:
+        return None
+    body = lines[ri + 1:-1]
+    ps = panels(body, ri + 1)
+    vp = next((p for p in ps if p["title"].startswith("Volume")), None)
+    cp = next((p for p in ps if p["title"].startswith("Counted") or p["title"].startswith("Files  in ")), None)
+    if vp is None or cp is None:
+        return None
+    last = max(p["y"] + len(p["rows"]) + 1 for p in ps) - (ri + 1)
+    compare = next((l for l in body[last + 1:] if l.strip()), "")
+    return {"rule_y": ri, "body": body, "body_y": ri + 1, "panels": ps, "vol": vp, "cnt": cp, "compare": compare, "footer": lines[-1]}
+
+
+# A Counted row: mark, name, allocated, logical (from 50 columns inside), the bar or a
+# word, file entries (from 60).
+COUNT_ROW = re.compile(r"^(.)(.+?) +(≥?(?:\d+\.\d[KMGT]|\d+ B)|-)(?: +(?:≥?(?:\d+\.\d[KMGT]|\d+ B)|-))?(?: +[█▉▊▋▌▍▎▏#]*| +unreadable| +other volume)?(?: +([\d,]+) files?)? *$")
+
+
+def counted_rows(d):
+    """[(selected, name, size, files or None)] of the Counted panel's folder rows."""
+    out = []
+    for r in (d or {}).get("cnt", {}).get("rows", []):
+        m = COUNT_ROW.match(r)
+        if m:
+            out.append((m.group(1) == "▌", m.group(2).strip(), m.group(3), int(m.group(4).replace(",", "")) if m.group(4) else None))
+    return out
+
+
+def gib(t):
+    """"66.4G" -> bytes."""
+    m = re.fullmatch(r"([\d.]+)([KMGT])", t or "")
+    return None if m is None else float(m.group(1)) * {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}[m.group(2)]
+
+
+def disk_checks():
+    """The DISK tile and the Disk view (2) on disposable roots only: the volume against df
+    on the same path, opening Disk without a scan, s and x, the per-folder totals, the
+    selection, the views and the inspector kept, widths, NO_COLOR, and the ticker."""
+    root = disk_fixture("disk-root")
+    pfx = start(104, 44, "disk", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root], kid=True)
+    try:
+        # --scan-root keeps the SCAN line on row 0 of Processes; the band starts at row 1.
+        band = lambda s: "\n".join((s or "").splitlines()[1:])
+        s = wait_for(lambda s: s.startswith("SCAN ") and (t := tiles_at(band(s), 104)) is not None and t[3]["big"] not in (None, "-"), timeout=4)
+        save("disk-procs-104", s if s is not None else cap())
+        t = tiles_at(band(s), 104)
+        total, used, avail, mount = df_k(root)
+        big = t[3]["big"] if t else None
+        record("disk tile: DISK free with the volume's size", t is not None and t[3]["label"].startswith("DISK free") and t[3]["label"].rstrip().endswith(f"of {round(total / (1 << 30))}G"), t and t[3]["label"])
+        record("disk tile: free space within 1G of df -k on the same path", gib(big) is not None and abs(gib(big) - avail) <= (1 << 30) * 1.0, f"{big} vs df {avail / (1 << 30):.1f}G")
+        lines = s.splitlines()
+        record("disk tile: the list frame names the views; Processes is current", re.match(r"^╭─ 1 Processes   2 Disk ─", lines[7]) is not None, lines[7])
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        x3 = 3 * (104 // 4) + 3
+        lab = attrs_at(st, 1, x3, x3 + 4) or set()
+        key = attrs_at(st, 7, 3, 4) or set()
+        cur = attrs_at(st, 7, 5, 14) or set()
+        record("disk tile: DISK label bold in the volume color (109); the view keys cyan, Processes bold", "bold" in lab and "fg:109" in lab and "fg36" in key and "bold" in cur, f"{lab} {key} {cur}")
+        kid = read(pfx + ".kid")
+        goto_pid(kid)
+        before = detail(cap())
+
+        keys("2")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["vol"]["rows"] and d["cnt"]["rows"][:1] == ["Not counted yet."], timeout=3)
+        save("disk-idle-104", s if s is not None else cap())
+        d = disk_screen(s)
+        time.sleep(0.6)
+        record("disk: 2 opens Disk; nothing is counted and no scan thread starts", d is not None and threads(pfx) == 1 and scan_state_text(cap()) is None, str(threads(pfx)))
+        vk = kvs(d["vol"], 10) if d else {}
+        total, used, avail, mount = df_k(root)
+        free_t = (vk.get("free") or [""])[0].split("  ")[0]
+        record("disk: Volume free within 0.3G of df -k (same volume, read again)", gib(free_t) is not None and abs(gib(free_t) - avail) <= 0.3 * (1 << 30), f"{free_t} vs {avail / (1 << 30):.2f}G")
+        record("disk: Volume size = df's total", (vk.get("free") or [""])[0].endswith(f"of {total / (1 << 30):.1f}G"), str(vk.get("free")))
+        used_t = (vk.get("used") or [""])[0].split("  ")[0]
+        record("disk: used by this volume within 0.5G of df -k Used (not summed with others)", gib(used_t) is not None and abs(gib(used_t) - used) <= 0.5 * (1 << 30)
+               and (vk.get("used") or [""])[0].endswith("by this volume"), f"{used_t} vs {used / (1 << 30):.2f}G")
+        record("disk: mount point = df's; purgeable labeled not read", (vk.get("mount") or [""])[0] == mount and (vk.get("purgeable") or [""])[0] == "not read", str(vk.get("mount")))
+        record("disk: Volume and Counted side by side at 104; the rule marks disk", d is not None and d["vol"]["y"] == d["cnt"]["y"] and d["vol"]["x0"] == 0 and d["cnt"]["x1"] == 103
+               and boxes_ok(d, 104) and re.match(r"^── 1 processes ─+  ━━ 2 disk ━+$", s.splitlines()[d["rule_y"]]) is not None, "")
+        record("disk: idle footer: s, 1 processes, q", d is not None and d["footer"].startswith("s count sizes  1 processes  v layout  q quit"), d and d["footer"])
+        keys("1")
+        s = wait_for(lambda s: detail(s) is not None, timeout=2)
+        keys("2")
+        time.sleep(0.6)
+        record("disk: 1 then 2: still no scan", threads(pfx) == 1 and (disk_screen(cap()) or {"cnt": {"rows": []}})["cnt"]["rows"][:1] == ["Not counted yet."], "")
+
+        keys("s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and any(r.startswith("≥3.6M allocated · ≥3.6M logical · 4 files") for r in d["cnt"]["rows"]), timeout=5)
+        save("disk-done-104", s if s is not None else cap())
+        d = disk_screen(s)
+        rows = counted_rows(d)
+        want = [(True, "zqx-alpha/", "3.0M", 2), (False, "zqx-beta/", "≥512.0K", 1), (False, "files here", "100.0K", 1), (False, "zqx-empty/", "0 B", 0)]
+        record("disk: s counts: one row per folder right under the root, largest first, files per row", rows == want, str(rows))
+        record("disk: the symlink is not followed or listed", d is not None and "zqx-link" not in "\n".join(d["cnt"]["rows"]), "")
+        summary = cnt_summary_a(d)
+        record("disk: totals: allocated · logical · 4 files (≥: the locked folder); 1 unreadable; the symlink not followed", summary[0] == "≥3.6M allocated · ≥3.6M logical · 4 files"
+               and re.match(r"^1 unreadable · [\d.]+ s · done \d+s ago$", summary[1] or "") is not None and summary[2] == "1 link or other entry not followed", str(summary))
+        record("disk: compare line: used by this volume ≠ allocated under the root", d is not None and re.match(r"^ [\d.]+[KMGT] used by this volume  ≠  3\.6M allocated under the root   clones can share blocks", d["compare"]) is not None, d and d["compare"])
+        record("disk: done: the scan threads are gone", threads(pfx) == 1, str(threads(pfx)))
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        cy = d["cnt"]["y"]
+        ct = attrs_at(st, cy, d["cnt"]["x0"] + 3, d["cnt"]["x0"] + 10) or set()
+        record("disk: Counted title in the counted color (180)", "fg:180" in ct and "bold" in ct, str(ct))
+        keys("j")
+        s = wait_for(lambda s: [r[0] for r in counted_rows(disk_screen(s))][:2] == [False, True], timeout=2)
+        record("disk: j moves the selection to the next folder", s is not None, "")
+        keys("1")
+        s = wait_for(lambda s: (x := detail(s)) is not None, timeout=2)
+        record("disk: 1 goes back; the process selection is kept", s is not None and before is not None and detail(s)[0] == before[0], f"{before and before[0]} -> {detail(s) and detail(s)[0]}")
+        keys("Tab")
+        s = wait_for(lambda s: [r[0] for r in counted_rows(disk_screen(s))][:2] == [False, True], timeout=2)
+        record("disk: tab goes to Disk again; its selection and totals are kept", s is not None, "")
+        keys("Escape")
+        s = wait_for(lambda s: detail(s) is not None, timeout=2)
+        record("disk: esc goes back to Processes", s is not None, "")
+
+        keys("i", "f")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["pid"] == kid, timeout=3)
+        keys("2")
+        s = wait_for(lambda s: disk_screen(s) is not None and insp(s) is None, timeout=2)
+        record("disk: 2 from the inspector shows Disk", s is not None, "")
+        keys("1")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["pid"] == kid, timeout=2)
+        record("disk: 1 goes back to the inspector, same process and tab", s is not None, "")
+        record("disk: the rule stays above the inspector", s is not None and re.match(r"^━━ 1 processes", s.splitlines()[insp(s)["title_y"] - 1]) is not None, "")
+        keys("Escape", "Escape")
+        wait_for(lambda s: detail(s) is not None, timeout=2)
+
+        keys("2")
+        for cols in (80, 79, 60, 44):
+            resize(cols, 44)
+            # Drawn at this width: every panel whole and all four rows there (not old rows
+            # left by the resize).
+            s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["x1"] == cols - 1 and boxes_ok(d, cols) and len(counted_rows(d)) == 4, timeout=3)
+            save(f"disk-done-{cols}", s if s is not None else cap())
+            d = disk_screen(s)
+            wide = cols >= 80
+            lines = (s or "").splitlines()
+            side = d is not None and ((d["vol"]["y"] == d["cnt"]["y"]) if wide else (d["cnt"]["y"] > d["vol"]["y"] and d["vol"]["x1"] == cols - 1))
+            band_ok = re.match(r"^╭─ CPU .*╮╭─ MEM .*╮╭─ swap .*╮╭─ DISK free", lines[0]) is not None if wide else re.match(r"^╭─ CPU \S+ ─+╮╭─ MEM ", lines[0]) is not None and re.match(r"^╭─ swap \S+ ─+╮╭─ DISK \S+", lines[4]) is not None
+            record(f"disk {cols}: {'4 boxed tiles; panels side by side' if wide else '2x2 boxes; panels stacked'}; every panel whole", side and band_ok and boxes_ok(d, cols)
+                   and [r[1] for r in counted_rows(d)] == ["zqx-alpha/", "zqx-beta/", "files here", "zqx-empty/"], lines[0][:60] if lines else "")
+        resize(104, 44)
+        keys("q")
+        code, same = exited(pfx)
+        record("disk: q in Disk exits 0, termios restored", code == "0" and same, f"exit={code}")
+    finally:
+        disk_unlock(root)
+        if os.path.exists(pfx + ".kid"):
+            try:
+                os.kill(read(pfx + ".kid"), 15)
+            except ProcessLookupError:
+                pass
+
+    # x cancels: a slow scan (ZMON_SCAN_DELAY_MS) on a root with 300 more files.
+    root = disk_fixture("disk-slow", wide=True)
+    pfx = start(72, 40, "disk-slow", env="LANG=en_US.UTF-8 NO_COLOR=1 ZMON_SCAN_DELAY_MS=30", args=["--scan-root", root])
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and any("counting" in r for r in d["cnt"]["rows"]), timeout=3)
+        save("disk-running-72", s if s is not None else cap())
+        d = disk_screen(s)
+        record("disk cancel: running: totals 'so far', a counting line with x cancel", d is not None and any(re.match(r"^≥?(?:\d+ B|[\d.]+[KMGT]) allocated · ≥?(?:\d+ B|[\d.]+[KMGT]) logical · [\d,]+ files? so far$", r) for r in d["cnt"]["rows"])
+               and any(re.search(r"counting · \d+ s · x cancel$", r) for r in d["cnt"]["rows"]) and d["footer"].startswith("x cancel"), str(d and d["cnt"]["rows"][-6:]))
+        keys("x")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and any(r.startswith("cancelled after") for r in d["cnt"]["rows"]), timeout=5)
+        save("disk-cancelled-72", s if s is not None else cap())
+        d = disk_screen(s)
+        part = [r for r in (d["cnt"]["rows"] if d else []) if r.endswith(" (partial)")]
+        m = re.match(r"^\S+(?: B)? allocated · \S+(?: B)? logical · ([\d,]+) files? \(partial\)$", part[0]) if part else None
+        record("disk cancel: x stops it: partial totals, fewer than all 304 files", m is not None and int(m.group(1).replace(",", "")) < 304, str(part))
+        time.sleep(0.3)
+        record("disk cancel: the scan threads are gone", threads(pfx) == 1, str(threads(pfx)))
+        record("disk cancel: NO_COLOR: no color codes in the Disk view", s is not None and not re.search(r"\x1b\[(3[0-7]|38;5|4[0-7]|48;5)", tmux("capture-pane", "-e", "-p", "-t", "s")), "")
+        keys("q")
+        exited(pfx)
+    finally:
+        disk_unlock(root)
+
+    # The ticker keeps the disk segment, with the list frame (Processes) or the rule (Disk)
+    # under it.
+    pfx = start(100, 30, "disk-ticker", env="LANG=en_US.UTF-8", args=["--layout", "ticker", "--scan-root", root])
+    try:
+        s = wait_for(lambda s: len(s.splitlines()) > 2 and re.search(r"│ disk +\S+ free$", s.splitlines()[1]) is not None, timeout=4)
+        save("disk-ticker-100", s if s is not None else cap())
+        m = re.search(r"│ disk +(\S+) free$", (s or cap()).splitlines()[1])
+        _, _, avail, _ = df_k(root)
+        record("disk ticker: disk free within 1G of df, then the list frame", m is not None and gib(m.group(1)) is not None and abs(gib(m.group(1)) - avail) <= 1 << 30
+               and (s or "").splitlines()[2].startswith("╭─ 1 Processes"), m and m.group(0))
+        keys("2")
+        s = wait_for(lambda s: disk_screen(s) is not None, timeout=2)
+        record("disk ticker: 2 opens Disk under the ticker (no SCAN line there)", s is not None and re.search(r"│ disk ", s.splitlines()[0]) is not None and s.splitlines()[1].startswith("── 1 processes"), "")
+        keys("q")
+        exited(pfx)
+    finally:
+        pass
+
+
+def scan_state_text(s):
+    """The Counted panel's state words, or None when idle."""
+    d = disk_screen(s)
+    if d is None:
+        return None
+    t = "\n".join(d["cnt"]["rows"])
+    for w in ("counting", "stopping", "cancelled", "unreadable"):
+        if w in t:
+            return w
+    return None
+
+
+def selected_checks():
+    """P3 + Selected on the live process list: the boxed tiles, the list frame with the
+    view tabs and the process count, the Selected panel following the highlighted row in
+    the list and the tree, the short-pane fallback, search, the inspector, and NO_COLOR."""
+    pfx = start(104, 40, "sel", env="-u NO_COLOR LANG=en_US.UTF-8", kid=True)
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        runner, kid = read(pfx + ".ppid"), read(pfx + ".kid")
+        s = goto_pid(kid)
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == kid, timeout=3)
+        save("sel-list-104", s if s is not None else cap())
+        lines = (s or cap()).splitlines()
+        fr = list_frame(s)
+        n_ps = len(subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True).stdout.split())
+        m = re.search(r" (\d+) processes ─╮$", fr[2]) if fr else None
+        record("sel: list frame: views in the top border, the process count at the right (near ps -ax)", fr is not None and m is not None and abs(int(m.group(1)) - n_ps) <= max(20, n_ps // 20), fr and fr[2])
+        record("sel: boxed tiles above the frame, no view rule", lines[0].startswith("╭─ CPU ") and lines[5].startswith("╰") and fr is not None and fr[0] == 6 and not any(re.match(r"^[━─]{2} 1 processes", l) for l in lines), "")
+        sp = selected_panel(s)
+        text = " · ".join(sp[2]) if sp else ""
+        me = ps_user(kid)
+        record("sel: the Selected panel names the highlighted process: sleep, its pid, i inspect", sp is not None and sp[0] == "sleep" and sp[1] == kid and "i inspect ─╮" in lines[fr[1] + 1], sp and sp[0])
+        record("sel: cpu, mem, up, user (you), 0 children, ppid = the runner", re.search(r"^cpu (?:[\d.]+%|-)   mem \S+   up \d+[smhd]", sp[2][0] if sp else "") is not None and f"user {me} (you)" in text and "0 children" in text and f"ppid {runner}" in text, sp and sp[2][0])
+        record("sel: its parents, nearest first (in bash ‹ …)", sp is not None and re.match(r"^in (bash|sh) ‹ ", sp[2][1]) is not None, sp and sp[2][1])
+        record("sel: the panel sits under the frame and above the footer; the list has no detail line", fr is not None and fr[1] + 1 + 4 == len(lines) - 1 and not any(l.startswith("pid ") for l in lines), "")
+        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        py = fr[1] + 1
+        name_a, key_a = attrs_at(st, py, 3, 8) or set(), attrs_at(st, py, 104 - 12, 104 - 11) or set()
+        mx = (lines[py + 1].index("mem ") + 4) if py + 1 < len(lines) and "mem " in lines[py + 1] else 0
+        mem_a = attrs_at(st, py + 1, mx, mx + 3) or set()
+        record("sel: name bold, i cyan, footprint mem bold blue", "bold" in name_a and "fg36" in key_a and "bold" in mem_a and "fg34" in mem_a, f"{name_a} {key_a} {mem_a}")
+
+        keys("j")
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] != kid, timeout=2)
+        lines2, sel = cap_marked()
+        _, rows = list_rows(lines2)
+        marked = next((r for r in rows if norm(lines2[sel]).split()[0:1] and r[3] is not None and f" {r[3]} " in lines2[sel] + " "), None) if sel is not None else None
+        sp = selected_panel(cap())
+        record("sel: j: the panel follows the highlighted row", sp is not None and marked is not None and sp[1] == marked[3], f"panel {sp and sp[1]} row {marked and marked[3]}")
+        keys("k")
+        wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == kid, timeout=2)
+
+        keys("t")
+        s = wait_for(lambda s: "t list" in s and (sp := selected_panel(s)) is not None and sp[1] == kid and len(sp[2]) == 2 and "self " in sp[2][1], timeout=3)
+        save("sel-tree-104", s if s is not None else cap())
+        sp = selected_panel(s) if s else None
+        record("sel: tree: same process; second row adds self · desc none · tree", sp is not None and re.search(r"self (\S+) · desc none · tree (\S+)$", sp[2][1]) is not None, sp and sp[2][1])
+        record("sel: tree: header TREE MEM inside the frame", s is not None and re.search(r"^│ PROCESS +PID +USER +CPU% +TREE MEM ↓", s, re.M) is not None, "")
+        keys("h")
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == runner, timeout=2)
+        sp = selected_panel(s) if s else None
+        record("sel: h to the parent (the runner shell): 2 children, desc and tree memory", sp is not None and "2 children" in " ".join(sp[2]) and re.search(r"desc \S+ · tree \S+", sp[2][1]) is not None and "desc none" not in sp[2][1], str(sp and sp[2]))
+        keys("t")
+        wait_for(lambda s: "t tree" in s, timeout=2)
+        goto_pid(kid)
+
+        resize(44, 34)
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and len(sp[2]) == 3 and s.splitlines()[0].startswith("╭─ CPU ") and len(s.splitlines()[0]) == 44, timeout=3)
+        save("sel-list-44", s if s is not None else cap())
+        sp = selected_panel(s) if s else None
+        ls = (s or "").splitlines()
+        record("sel 44: 2x2 boxes, the list frame, a 3-row panel: cpu mem up / user · children · ppid / parents", s is not None and ls[4].startswith("╭─ swap ") and ls[8].startswith("╭─ 1 Processes")
+               and re.match(r"^cpu \S+  mem \S+  up ", sp[2][0]) is not None and sp[2][1].startswith(f"user {me[:8]}") and re.match(r"^in (bash|sh) ", sp[2][2]) is not None, str(sp and sp[2]))
+        record("sel 44: every row fits", s is not None and all(len(l) <= 44 for l in ls), "")
+        keys("t")
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and len(sp[2]) == 4, timeout=3)
+        save("sel-tree-44", s if s is not None else cap())
+        sp = selected_panel(s) if s else None
+        record("sel 44 tree: a 4th row: self · desc · tree", sp is not None and re.match(r"^self \S+ · desc \S+ · tree \S+", sp[2][3]) is not None, str(sp and sp[2]))
+        keys("t")
+
+        resize(104, 14)
+        s = wait_for(lambda s: (fr := list_frame(s)) is not None and fr[1] is not None and s.splitlines()[fr[1]].startswith(f"╰─ pid {kid} · up "), timeout=3)
+        save("sel-short-104x14", s if s is not None else cap())
+        ls = (s or "").splitlines()
+        record("sel 104x14: short: bare tiles, no panel; the detail in the frame's bottom border", s is not None and selected_panel(s) is None and ls[0].startswith("CPU ") and (d := detail(s)) is not None and d[0] == kid and d[1] == runner
+               and len(list_rows(ls)[1]) >= 3, ls[list_frame(s)[1]][:60] if s else "")
+        resize(104, 40)
+        wait_for(lambda s: selected_panel(s) is not None, timeout=3)
+
+        keys("/")
+        s = wait_for(lambda s: prompt(s) is not None, timeout=2)
+        ls = (s or "").splitlines()
+        record("sel: search: the matches with the view rule, no frame", s is not None and list_frame(s) is None and any(re.match(r"^━━ 1 processes", l) for l in ls), "")
+        keys("Escape")
+        s = wait_for(lambda s: selected_panel(s) is not None and list_frame(s) is not None, timeout=2)
+        record("sel: esc: the frame and panel again, same process", s is not None and selected_panel(s)[1] == kid, "")
+        keys("i")
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == kid, timeout=3)
+        record("sel: i inspects the panel's process; the view rule above it", s is not None and re.match(r"^━━ 1 processes", s.splitlines()[insp(s)["title_y"] - 1]) is not None, "")
+        keys("Escape")
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == kid, timeout=2)
+        record("sel: esc back: same selection", s is not None, "")
+        keys("2")
+        s = wait_for(lambda s: disk_screen(s) is not None, timeout=2)
+        keys("1")
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == kid, timeout=2)
+        record("sel: 2 then 1: Disk and back, same selection", s is not None, "")
+        keys("q")
+        exited(pfx)
+    finally:
+        try:
+            os.kill(read(pfx + ".kid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
+
+    pfx = start(80, 30, "sel-nocolor", env="LANG=en_US.UTF-8 NO_COLOR=1", kid=True)
+    try:
+        s = wait_for(lambda s: selected_panel(s) is not None and list_frame(s) is not None and s.startswith("╭─ CPU "), timeout=5)
+        save("sel-nocolor-80", s if s is not None else cap())
+        raw = tmux("capture-pane", "-e", "-p", "-t", "s")
+        record("sel NO_COLOR: boxes, frame, and panel; no color codes", s is not None and not re.search(r"\x1b\[(3[0-7]|38;5|4[0-7]|48;5)", raw), "")
+        keys("q")
+        exited(pfx)
+    finally:
+        try:
+            os.kill(read(pfx + ".kid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
+
+
+def nav_fixture(name):
+    """A disposable nested root for drill-down: zqx-alpha (2 MiB, zqx-deep with 1 MiB and
+    zqx-deeper with 384 KiB, a symlink and a fifo), zqx-wide (40 folders of 1..40 KiB),
+    zqx-beta (512 KiB and an unreadable folder), zqx-many (300 files of 1 KiB, slow to
+    read with the delay hook), and a 100 KiB file at the top."""
+    root = os.path.join(OUT, name)
+    def mk(p, n):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"z" * n)
+    mk(f"{root}/zqx-alpha/zqx-a1.bin", 2 << 20)
+    mk(f"{root}/zqx-alpha/zqx-deep/zqx-a2.bin", 1 << 20)
+    mk(f"{root}/zqx-alpha/zqx-deep/zqx-deeper/zqx-a3.bin", 384 << 10)
+    if not os.path.lexists(f"{root}/zqx-alpha/zqx-link2"):
+        os.symlink("zqx-deep", f"{root}/zqx-alpha/zqx-link2")
+    if not os.path.exists(f"{root}/zqx-alpha/zqx-fifo"):
+        os.mkfifo(f"{root}/zqx-alpha/zqx-fifo")
+    for k in range(40):
+        mk(f"{root}/zqx-wide/zqx-w{k:02d}/zqx-f.bin", (k + 1) << 10)
+    mk(f"{root}/zqx-beta/zqx-b1.bin", 512 << 10)
+    mk(f"{root}/zqx-beta/zqx-locked/zqx-hidden.bin", 4096)
+    os.chmod(f"{root}/zqx-beta/zqx-locked", 0)
+    for k in range(300):
+        mk(f"{root}/zqx-many/zqx-{k:03d}.bin", 1024)
+    mk(f"{root}/zqx-top.txt", 100 << 10)
+    return root
+
+
+def cnt_title(d):
+    m = re.match(r"^(?:Counted|Files)  in (.+)$", (d or {}).get("cnt", {}).get("title", ""))
+    return m.group(1) if m else None
+
+
+def pick_row(name):
+    """Selects the Counted row named name: g, then j as many times as its index."""
+    keys("g")
+    s = wait_for(lambda s: (r := counted_rows(disk_screen(s))) and r[0][0], timeout=2)
+    names = [r[1] for r in counted_rows(disk_screen(s))]
+    keys(*(["j"] * names.index(name))) if name in names and names.index(name) else None
+    wait_for(lambda s: (r := sel_row(disk_screen(s))) is not None and r[1] == name, timeout=2)
+
+
+def sel_row(d):
+    return next((r for r in counted_rows(d) if r[0]), None)
+
+
+def nav_checks():
+    """Enter and backspace in the Counted panel on a disposable nested root: the path,
+    each level's rows from the totals already counted, what is not a folder, the parent's
+    selection and scroll kept, during a scan, after x, a new s resetting to the root,
+    and narrow and short panes."""
+    root = nav_fixture("nav-root")
+    pfx = start(104, 40, "nav", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and "done" in (cnt_summary_a(d)[1] or ""), timeout=6)
+        save("nav-root-104", s if s is not None else cap())
+        d = disk_screen(s)
+        rows = counted_rows(d)
+        exp = expected_alloc(os.path.realpath(root))
+        order = sorted(exp, key=lambda k: (-exp[k]["alloc"], -exp[k]["bytes"], k == "files here", k))
+        want = [(i == 0, k if k == "files here" else k + "/", ("≥" if k == "zqx-beta" else "") + fsize(exp[k]["alloc"]), exp[k]["files"]) for i, k in enumerate(order)]
+        record("nav: root rows: folders end with /, files here, largest allocated first; the first selected", rows == want, f"{rows} want {want}")
+        record("nav: root: no back key in the footer; enter open", d is not None and d["footer"].startswith("↵ open  f Finder  ↑/↓ select") and "⌫" not in d["footer"], d and d["footer"])
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alpha"), timeout=2)
+        save("nav-alpha-104", s if s is not None else cap())
+        d = disk_screen(s)
+        total, state, notes = cnt_summary_a(d)
+        record("nav: enter opens zqx-alpha: its files and zqx-deep, from the totals already counted", counted_rows(d) == [(True, "files in zqx-alpha", "2.0M", 1), (False, "zqx-deep/", "1.4M", 2)]
+               and total == "3.4M allocated · 3.4M logical · 3 files" and threads(pfx) == 1, str(counted_rows(d)))
+        record("nav: the symlink and the fifo: not followed, not counted", notes == "2 links or other entries not followed", str(notes))
+        record("nav: footer has ⌫ back", d is not None and "⌫ back" in d["footer"], d and d["footer"])
+        keys("Enter")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["title"].startswith("Files  in ") and (cnt_title(d) or "").endswith("/zqx-alpha"), timeout=3)
+        record("nav: enter on the files row lists the files there", s is not None, "")
+        keys("BSpace")
+        wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["title"].startswith("Counted"), timeout=2)
+        keys("j", "Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alpha/zqx-deep") and len(counted_rows(disk_screen(s))) == 2, timeout=2)
+        d = disk_screen(s)
+        record("nav: two levels down: zqx-alpha/zqx-deep", counted_rows(d) == [(True, "files in zqx-deep", "1.0M", 1), (False, "zqx-deeper/", "384.0K", 1)], str(counted_rows(d)))
+        keys("BSpace")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alpha"), timeout=2)
+        record("nav: backspace: back in zqx-alpha, zqx-deep still selected", s is not None and (sel_row(disk_screen(s)) or ("",) * 2)[1] == "zqx-deep/", str(sel_row(disk_screen(s))))
+        keys("BSpace")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and not (cnt_title(d) or "/zqx").endswith("/zqx-alpha"), timeout=2)
+        record("nav: backspace again: the root, zqx-alpha still selected; no new scan", s is not None and (sel_row(disk_screen(s)) or ("",) * 2)[1] == "zqx-alpha/" and threads(pfx) == 1, str(sel_row(disk_screen(s))))
+        keys("BSpace")
+        s = wait_for(lambda s: "this is the scan root" in footer(s), timeout=2)
+        record("nav: backspace at the root: says so", s is not None, footer(cap()))
+
+        pick_row("zqx-beta/")
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-beta"), timeout=2)
+        d = disk_screen(s)
+        locked = next((r for r in (d["cnt"]["rows"] if d else []) if "zqx-locked/" in r), "")
+        record("nav: an unreadable folder: '-' and 'unreadable', not 0 B", re.search(r"zqx-locked/ +- +- +unreadable", locked) is not None, locked)
+        keys("BSpace")
+        wait_for(lambda s: not (cnt_title(disk_screen(s)) or "/zqx-beta").endswith("/zqx-beta"), timeout=2)
+        pick_row("zqx-wide/")
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-wide"), timeout=2)
+        keys("G")
+        s = wait_for(lambda s: (r := sel_row(disk_screen(s))) is not None and r[1] == "zqx-w00/", timeout=2)
+        save("nav-wide-bottom", s if s is not None else cap())
+        before = [l for l in (s or "").splitlines()]
+        sel_y = next((n for n, l in enumerate(before) if "▌zqx-w00/" in l), None)
+        first = next((r for r in counted_rows(disk_screen(s)) if True), None)
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-wide/zqx-w00"), timeout=2)
+        record("nav: G then enter: the smallest folder, zqx-w00 (1 KiB logical, one 4 KiB block)", s is not None and counted_rows(disk_screen(s))[:1] == [(True, "files in zqx-w00", "4.0K", 1)], "")
+        keys("BSpace")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-wide"), timeout=2)
+        after = (s or "").splitlines()
+        record("nav: back: the parent's scroll and selection kept (same row on screen, same first row)", sel_y is not None and len(after) > sel_y and "▌zqx-w00/" in after[sel_y]
+               and counted_rows(disk_screen(s))[:1] == [first], f"row {sel_y}")
+        keys("BSpace")
+
+        for cols, rows_ in ((44, 34), (104, 16)):
+            keys("g", "Enter", "j", "Enter")  # zqx-alpha, then zqx-deep
+            resize(cols, rows_)
+            s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["x1"] == cols - 1 and boxes_ok(d, cols) and sel_row(d) is not None
+                         and (cnt_title(d) or "").endswith("zqx-deep"), timeout=3)
+            save(f"nav-deep-{cols}x{rows_}", s if s is not None else cap())
+            d = disk_screen(s)
+            record(f"nav {cols}x{rows_}: in zqx-deep: the path's end kept, panels whole, the selection shown", s is not None and sel_row(d)[1] in ("files in zqx-deep", "files here") and all(len(l) <= cols for l in s.splitlines()), str(d and cnt_title(d)))
+            keys("BSpace", "BSpace")
+            resize(104, 40)
+            wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["x1"] == 103, timeout=3)
+        keys("q")
+        exited(pfx)
+    finally:
+        disk_unlock(root)
+
+    # During a scan (25 ms per entry: zqx-many takes about 8 s): open folders as they are
+    # counted, cancel inside one, then a new s goes back to the root.
+    pfx = start(104, 40, "nav-live", env="-u NO_COLOR LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=25", args=["--scan-root", root])
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and any(r[1] == "zqx-alpha/" and r[2] == "3.4M" for r in counted_rows(d)) and "counting" in (cnt_summary_a(d)[1] or ""), timeout=8)
+        rows = counted_rows(disk_screen(s))
+        i = next((n for n, r in enumerate(rows) if r[1] == "zqx-alpha/"), 0)
+        keys(*(["j"] * i), "Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alpha"), timeout=2)
+        save("nav-live-alpha", s if s is not None else cap())
+        d = disk_screen(s)
+        total, state, _ = cnt_summary_a(d)
+        record("nav live: enter during the scan: zqx-alpha's rows, 'so far', still counting", s is not None and "counting" in (state or "") and (total or "").endswith(" so far")
+               and [r[1] for r in counted_rows(d)] == ["files in zqx-alpha", "zqx-deep/"], f"{total} | {state}")
+        keys("BSpace")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and "counting" in (cnt_summary_a(d)[1] or "") and (r := sel_row(d)) is not None and r[1] == "zqx-alpha/", timeout=2)
+        record("nav live: back to the root while counting; zqx-alpha still selected as rows reorder", s is not None, str(sel_row(disk_screen(cap()))))
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alpha"), timeout=2)
+        keys("x")
+        s = wait_for(lambda s: "cancelled after" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=5)
+        d = disk_screen(s)
+        record("nav live: x inside a folder: the view stays, totals marked (partial)", s is not None and (cnt_title(d) or "").endswith("/zqx-alpha") and (cnt_summary_a(d)[0] or "").endswith(" (partial)"), str(cnt_summary_a(d)))
+        keys("s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and (cnt_title(d) or "").endswith("/zqx-alpha") and re.match(r"^(⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷) counting this folder|^counted ", cnt_summary_a(d)[1] or ""), timeout=3)
+        record("nav live: after x, s inside zqx-alpha counts that folder and the view stays", s is not None, str(cnt_summary_a(disk_screen(cap()))))
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and (cnt_title(d) or "").endswith("/zqx-alpha") and re.match(r"^counted \d+s ago · 0 unreadable", cnt_summary_a(d)[1] or ""), timeout=10)
+        d = disk_screen(s)
+        record("nav live: the folder count done: zqx-alpha whole, not partial", s is not None and cnt_summary_a(d)[0] == "3.4M allocated · 3.4M logical · 3 files", str(cnt_summary_a(d)))
+        keys("BSpace")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and (r := sel_row(d)) is not None and r[1] == "zqx-alpha/", timeout=2)
+        d = disk_screen(s)
+        record("nav live: the root is still partial; zqx-alpha counted apart", s is not None and (cnt_summary_a(d)[0] or "").endswith(" (partial)") and (cnt_summary_a(d)[1] or "").startswith("zqx-alpha/ counted ")
+               and "(partial)" in d["compare"], str(cnt_summary_a(d)))
+        keys("s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and not (cnt_title(d) or "x/zqx-alpha").endswith("/zqx-alpha") and "counting" in (cnt_summary_a(d)[1] or "") and "⌫" not in d["footer"], timeout=3)
+        record("nav live: s at the root counts the whole root again", s is not None, str(cnt_title(disk_screen(cap()))))
+        keys("x")
+        wait_for(lambda s: "cancelled after" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=5)
+        keys("q")
+        exited(pfx)
+    finally:
+        disk_unlock(root)
+
+
+def fsize(b):
+    """disk.fmt_size in Python."""
+    for unit, k in (("T", 40), ("G", 30), ("M", 20), ("K", 10)):
+        if b >= 1 << k:
+            return f"{b / (1 << k):.1f}{unit}"
+    return f"{b} B"
+
+
+def alloc_fixture(name):
+    """A disposable root for allocated sizes and the cache: a 1 MiB file (zqx-a), a 2 MiB
+    file hard-linked from two sibling folders (zqx-alt, zqx-big), a 256 MiB sparse file
+    with 4 KiB written (zqx-sparse), an unreadable folder (zqx-locked), a 100 KiB file at
+    the top, a symlink, and zqx-images/zqx-vol.sparseimage, a disk image mounted at
+    zqx-mnt with a 1 MiB file inside (not this volume: not crossed)."""
+    root = os.path.realpath(os.path.join(OUT, name))
+    def mk(p, n):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"z" * n)
+    mk(f"{root}/zqx-a/zqx-plain.bin", 1 << 20)
+    mk(f"{root}/zqx-big/zqx-shared.bin", 2 << 20)
+    os.makedirs(f"{root}/zqx-alt", exist_ok=True)
+    if not os.path.exists(f"{root}/zqx-alt/zqx-shared-link.bin"):
+        os.link(f"{root}/zqx-big/zqx-shared.bin", f"{root}/zqx-alt/zqx-shared-link.bin")
+    os.makedirs(f"{root}/zqx-sparse", exist_ok=True)
+    with open(f"{root}/zqx-sparse/zqx-hole.img", "wb") as f:
+        f.truncate(256 << 20)
+        f.write(b"z" * 4096)
+    mk(f"{root}/zqx-locked/zqx-hidden.bin", 4096)
+    os.chmod(f"{root}/zqx-locked", 0)
+    mk(f"{root}/zqx-top.txt", 100 << 10)
+    if not os.path.lexists(f"{root}/zqx-link"):
+        os.symlink("/usr", f"{root}/zqx-link")
+    os.makedirs(f"{root}/zqx-images", exist_ok=True)
+    os.makedirs(f"{root}/zqx-mnt", exist_ok=True)
+    img = f"{root}/zqx-images/zqx-vol.sparseimage"
+    mounted = False
+    if not os.path.exists(img):
+        subprocess.run(["hdiutil", "create", "-quiet", "-size", "20m", "-type", "SPARSE", "-fs", "APFS", "-volname", "ZQXVOL", img], capture_output=True)
+    r = subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", f"{root}/zqx-mnt", img], capture_output=True, text=True)
+    if r.returncode == 0:
+        mounted = True
+        mk(f"{root}/zqx-mnt/zqx-inside.bin", 1 << 20)
+    return root, mounted
+
+
+def alloc_unfix(root, mounted):
+    p = f"{root}/zqx-locked"
+    if os.path.exists(p):
+        os.chmod(p, 0o755)
+    if mounted:
+        subprocess.run(["hdiutil", "detach", "-quiet", f"{root}/zqx-mnt"], capture_output=True)
+
+
+def expected_alloc(root):
+    """Per top-level folder (and "files here"): allocated (st_blocks x 512, a hard-linked
+    file once, in its alphabetically first path), logical, and file entries, computed
+    with os.scandir: no symlinks followed, no other device, unreadable folders skipped."""
+    dev = os.lstat(root).st_dev
+    out, links = {}, {}
+    def add(top, k, v):
+        out.setdefault(top, {"alloc": 0, "bytes": 0, "files": 0})[k] += v
+    def walk(d, top):
+        try:
+            if os.stat(d).st_dev != dev:
+                return
+            ents = list(os.scandir(d))
+        except OSError:
+            return
+        for e in ents:
+            t = top or (e.name if e.is_dir(follow_symlinks=False) else "files here")
+            if e.is_dir(follow_symlinks=False):
+                walk(e.path, t)
+            elif e.is_file(follow_symlinks=False):
+                st = e.stat(follow_symlinks=False)
+                add(t, "bytes", st.st_size)
+                add(t, "files", 1)
+                if st.st_nlink > 1:
+                    links.setdefault((st.st_dev, st.st_ino), []).append((e.path, t, st.st_blocks * 512))
+                else:
+                    add(t, "alloc", st.st_blocks * 512)
+    walk(root, None)
+    for lst in links.values():
+        path, t, blocks = min(lst)
+        add(t, "alloc", blocks)
+    return out
+
+
+ALLOC_ROW = re.compile(r"^(.)(.+?) +(≥?(?:\d+\.\d[KMGT]|\d+ B)|-) +(≥?(?:\d+\.\d[KMGT]|\d+ B)|-)(?: +[█▉▊▋▌▍▎▏#]*| +unreadable| +other volume)?(?: +([\d,]+) files?)? *$")
+
+
+def alloc_rows(d):
+    """[(name, allocated, logical, files)] of the Counted panel's rows (wide: with the
+    logical column)."""
+    out = []
+    for r in (d or {}).get("cnt", {}).get("rows", []):
+        m = ALLOC_ROW.match(r)
+        if m and not r.strip().startswith("allocated"):
+            out.append((m.group(2).strip(), m.group(3), m.group(4), int(m.group(5).replace(",", "")) if m.group(5) else None))
+    return out
+
+
+def cache_files():
+    try:
+        return sorted(f for f in os.listdir(CACHE) if f.startswith("zmon-") and f.endswith(".zsc"))
+    except FileNotFoundError:
+        return []
+
+
+def cache_checks():
+    """Allocated sizes and the scan cache, on a disposable root (never the home folder):
+    each row's allocated, logical, and files against an independent os.scandir sum, a
+    hard-linked file once across sibling folders, a sparse file, an unreadable folder, a
+    mounted disk image not crossed; the cache file private and atomic; the saved count
+    after a restart (and its drill-down) while the volume stays live; s again giving the
+    same totals; x leaving the saved count as it was; a corrupt, other-version, or
+    replaced root's cache not shown; at most 16 cache files; and 44 columns."""
+    root, mounted = alloc_fixture("alloc-root")
+    want = expected_alloc(root)
+    name_of = lambda k: k if k == "files here" else k + "/"
+    def check_rows(d, label):
+        rows = alloc_rows(d)
+        got = {r[0]: r for r in rows}
+        bad = []
+        for k, v in want.items():
+            r = got.get(name_of(k))
+            exp = (fsize(v["alloc"]), fsize(v["bytes"]), v["files"])
+            if r is None or (r[1].lstrip("≥"), r[2].lstrip("≥"), r[3]) != exp:
+                bad.append((k, r and r[1:], exp))
+        allocs = [want[r[0].rstrip("/")]["alloc"] if r[0] != "files here" else want["files here"]["alloc"] for r in rows if r[0].rstrip("/") in want or r[0] == "files here"]
+        record(f"cache {label}: every row's allocated, logical, and files = an os.scandir sum (hard link once, first path)", not bad, str(bad[:3]))
+        record(f"cache {label}: rows ranked by allocated, not logical", allocs == sorted(allocs, reverse=True), str([r[:2] for r in rows]))
+        return rows
+    try:
+        record("cache: hdiutil mounted a sparse disk image inside the root", mounted, "")
+        pfx = start(104, 44, "cache1", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["rows"][:1] == ["Not counted yet."], timeout=3)
+        others = set(cache_files())  # earlier checks' roots
+        record("cache: first run: no saved count for this root, nothing counted until s", s is not None, str(sorted(others)))
+        keys("s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and "done" in (cnt_summary_a(d)[1] or ""), timeout=8)
+        save("cache-done-104", s if s is not None else cap())
+        d = disk_screen(s)
+        rows = check_rows(d, "complete")
+        got = {r[0]: r for r in rows}
+        record("cache: the hard-linked file: allocated in zqx-alt (first path), 0 B in zqx-big, logical in both",
+               got.get("zqx-alt/", ("",) * 4)[1:3] == ("2.0M", "2.0M") and got.get("zqx-big/", ("",) * 4)[1:3] == ("0 B", "2.0M"), str((got.get("zqx-alt/"), got.get("zqx-big/"))))
+        sp = got.get("zqx-sparse/", ("",) * 4)
+        record("cache: the sparse file: 256.0M logical, a few KiB allocated", sp[2] == "256.0M" and (gib(sp[1]) or 1e12) < 1 << 20, str(sp))
+        lk = next((r for r in d["cnt"]["rows"] if "zqx-locked/" in r), "")
+        mt = next((r for r in d["cnt"]["rows"] if "zqx-mnt/" in r), "")
+        total, state, notes = cnt_summary_a(d)
+        record("cache: the unreadable folder '-' and 'unreadable'; the mount point '-' and 'another volume: not read'", re.search(r"zqx-locked/ +- +- +unreadable$", lk) is not None
+               and re.search(r"zqx-mnt/ +- +- +other volume$", mt) is not None, f"{lk} | {mt}")
+        record("cache: the folder's totals: allocated · logical · files; notes: mount point not crossed, link not followed", re.match(r"^≥\S+ allocated · ≥\S+ logical · [\d,]+ files$", total or "") is not None
+               and "1 mount point not crossed" in (notes or "") and "1 link or other entry not followed" in (notes or ""), f"{total} | {notes}")
+        record("cache: compare line: the volume's use ≠ allocated under the root; clones may share blocks", re.match(r"^ \S+ used by this volume  ≠  \S+ allocated under the root   clones can share blocks", d["compare"]) is not None, d["compare"])
+        keys(*(["j"] * [r[0] for r in rows].index("zqx-big/")), "Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-big"), timeout=2)
+        _, _, notes = cnt_summary_a(disk_screen(s))
+        record("cache: in zqx-big: '1 hard-linked here (blocks once, first path)'", "1 hard-linked here (blocks once, first path)" in (notes or ""), str(notes))
+        keys("BSpace", "g")
+        files = sorted(set(cache_files()) - others)
+        cpath = os.path.join(CACHE, files[0]) if files else ""
+        record("cache: a complete count is saved: one file, folder 0700, file 0600", len(files) == 1 and oct(os.stat(CACHE).st_mode & 0o777) == "0o700" and oct(os.stat(cpath).st_mode & 0o777) == "0o600"
+               and not [f for f in os.listdir(CACHE) if f.startswith(".zmon-")], str(files))
+        blob = open(cpath, "rb").read() if cpath else b""
+        record("cache: no file names in it (folders only)", blob and b"zqx-plain.bin" not in blob and b"zqx-shared" not in blob and b"zqx-alt" in blob, f"{len(blob)} bytes")
+        keys("q")
+        exited(pfx)
+
+        # Restart: the saved count at once, live volume, drill-down; s again: the same.
+        pfx = start(104, 44, "cache2", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and "saved" in (cnt_summary_a(d)[1] or ""), timeout=3)
+        save("cache-restart-104", s if s is not None else cap())
+        d = disk_screen(s)
+        record("cache: restart: the saved count shows before any s, dated, no scan thread", s is not None and threads(pfx) == 1 and re.match(r"^saved \d+[smhd].* ago · 1 unreadable · s counts again$", cnt_summary_a(d)[1] or "") is not None
+               and d["cnt"]["right"] == "saved", str(cnt_summary_a(d)[1]))
+        check_rows(d, "saved")
+        total, used, avail, _ = df_k(root)
+        vf = (kvs(d["vol"], 10).get("free") or [""])[0].split("  ")[0]
+        record("cache: the Volume panel stays live (free within 0.3G of df now)", gib(vf) is not None and abs(gib(vf) - avail) <= 0.3 * (1 << 30), f"{vf} vs {avail / (1 << 30):.2f}G")
+        keys(*(["j"] * [r[0] for r in alloc_rows(d)].index("zqx-big/")), "Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-big"), timeout=2)
+        record("cache: drill-down in the saved count", s is not None and [r[0] for r in alloc_rows(disk_screen(s))] == ["files in zqx-big"], "")
+        keys("BSpace", "s")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and "done" in (cnt_summary_a(d)[1] or ""), timeout=8)
+        rows2 = alloc_rows(disk_screen(s))
+        record("cache: s again: the same totals (stable), saved again", rows2 == alloc_rows(d) and sorted(set(cache_files()) - others) == files, str(rows2[:3]))
+        keys("q")
+        exited(pfx)
+
+        # x never replaces the saved count.
+        before = open(cpath, "rb").read()
+        mtime = os.stat(cpath).st_mtime_ns
+        pfx = start(104, 44, "cache3", env="-u NO_COLOR LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=200", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        wait_for(lambda s: "counting" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=3)
+        keys("x")
+        s = wait_for(lambda s: "cancelled after" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=5)
+        record("cache: x: partial, and it says the saved count is kept", s is not None and "saved count kept" in (cnt_summary_a(disk_screen(s))[1] or ""), str(cnt_summary_a(disk_screen(cap()))[1]))
+        keys("q")
+        exited(pfx)
+        record("cache: x left the saved file as it was", open(cpath, "rb").read() == before and os.stat(cpath).st_mtime_ns == mtime, "")
+        pfx = start(44, 34, "cache4", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2")
+        s = wait_for(lambda s: (d := disk_screen(s)) is not None and "saved" in (cnt_summary_a(d)[1] or "") and boxes_ok(d, 44), timeout=3)
+        save("cache-restart-44", s if s is not None else cap())
+        d = disk_screen(s)
+        record("cache 44: the saved count: rows with allocated only, totals with logical, panels whole", s is not None and all(len(l) <= 44 for l in s.splitlines())
+               and re.match(r"^≥\S+ allocated · ≥\S+ logical · ", cnt_summary_a(d)[0] or "") is not None and not any("allocated" in r and "logical" in r for r in d["cnt"]["rows"][:1]), str(cnt_summary_a(d)[0]))
+        keys("q")
+        exited(pfx)
+
+        # A cache that is cut, from another version, or for a replaced root is not shown.
+        def restart_note(label):
+            pfx = start(104, 44, label, env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+            wait_for(lambda s: detail(s) is not None, timeout=4)
+            keys("2")
+            s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["rows"][:1] == ["Not counted yet."], timeout=3)
+            note = (disk_screen(s) or {"cnt": {"rows": []}})["cnt"]["rows"][3:4]
+            keys("q")
+            exited(pfx)
+            return s is not None, note[0] if note else ""
+        with open(cpath, "wb") as f:
+            f.write(before[: len(before) // 2])
+        ok, note = restart_note("cache5")
+        record("cache: a cut file: not shown, 'could not be read'", ok and note == "saved count unreadable: s counts again", note)
+        other = bytearray(before)
+        other[6] ^= 0x7F  # the version
+        with open(cpath, "wb") as f:
+            f.write(bytes(other))
+        ok, note = restart_note("cache6")
+        record("cache: another version: not shown", ok and note == "saved count from another zmon version: s counts again", note)
+        with open(cpath, "wb") as f:
+            f.write(before)
+        alloc_unfix(root, mounted)
+        mounted = False
+        moved = root + ".old"
+        os.rename(root, moved)
+        os.makedirs(root)
+        ok, note = restart_note("cache7")
+        record("cache: the root replaced (another inode at the path): not shown", ok and note == "saved count is for a replaced folder: s counts again", note)
+        os.rmdir(root)
+        os.rename(moved, root)
+
+        # At most 16 files: the oldest go; other files stay.
+        for k in range(18):
+            fp = os.path.join(CACHE, f"zmon-{k:016x}.zsc")
+            with open(fp, "wb") as f:
+                f.write(b"ZMONSC")
+            os.utime(fp, (1_000_000 + k, 1_000_000 + k))
+        with open(os.path.join(CACHE, "zqx-keep.txt"), "w") as f:
+            f.write("not a cache")
+        pfx = start(104, 44, "cache8", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        wait_for(lambda s: "done" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=8)
+        keys("q")
+        exited(pfx)
+        left = cache_files()
+        record("cache: at most 16 files: the oldest removed, this root's kept, other files untouched", len(left) == 16 and files[0] in left and "zmon-0000000000000000.zsc" not in left
+               and os.path.exists(os.path.join(CACHE, "zqx-keep.txt")), f"{len(left)} files")
+    finally:
+        alloc_unfix(root, mounted)
+
+
+def cnt_summary_a(d):
+    """The Counted panel's rows after the folder rows: (totals, state, notes)."""
+    rows = (d or {}).get("cnt", {}).get("rows", [])
+    i = next((n for n, r in enumerate(rows) if re.match(r"^≥?(?:\d+ B|\S+) allocated · ", r)), None)
+    if i is None:
+        return None, None, None
+    return rows[i], rows[i + 1] if i + 1 < len(rows) else None, " · ".join(r for r in rows[i + 2:i + 4] if r)
+
+
+FILE_ROW = re.compile(r"^(.)(.+?) +(\d+\.\d[KMGT]|\d+ B) +(\d+\.\d[KMGT]|\d+ B)(?: +[█▉▊▋▌▍▎▏#]*)?(?: +(cloud-only|sparse/cmp|\d+ links))? *$")
+
+
+def file_rows_d(d):
+    """[(selected, name, allocated, logical, tag)] of the Files panel."""
+    out = []
+    for r in (d or {}).get("cnt", {}).get("rows", []):
+        m = FILE_ROW.match(r)
+        if m and not r.strip().startswith("allocated"):
+            out.append((m.group(1) == "▌", m.group(2).strip(), m.group(3), m.group(4), m.group(5)))
+    return out
+
+
+def files_summary(d):
+    rows = (d or {}).get("cnt", {}).get("rows", [])
+    i = next((n for n, r in enumerate(rows) if re.match(r"^\S+(?: B)? allocated · .* here$", r)), None)
+    return (rows[i], rows[i + 1], " · ".join(r for r in rows[i + 2:i + 4] if r)) if i is not None else (None, None, None)
+
+
+def expected_files(folder):
+    """Regular files directly in folder, as the Files panel lists them: (name, allocated,
+    logical, tag), largest allocated first."""
+    out = []
+    for e in os.scandir(folder):
+        if e.is_file(follow_symlinks=False):
+            st = e.stat(follow_symlinks=False)
+            a = st.st_blocks * 512
+            tag = "sparse/cmp" if a < st.st_size else (f"{st.st_nlink} links" if st.st_nlink > 1 else None)
+            out.append((e.name, a, st.st_size, tag))
+    out.sort(key=lambda x: (-x[1], -x[2], x[0]))
+    return out
+
+
+def files_checks():
+    """Files in a folder and Show in Finder, on a disposable root with a mocked open (a
+    script that only writes its arguments): the listing against os.scandir (allocated
+    first, logical apart, sparse and hard-link tags, other entries counted not listed),
+    the reveal's arguments for a file and a folder, a renamed, replaced, or gone entry
+    refused, r, back keeping each parent's row, the 500-row limit on 1,200 files, a slow
+    listing left at once, the saved count, and 44 columns."""
+    root = os.path.realpath(os.path.join(OUT, "files-root"))
+    def mk(p, n):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"z" * n)
+    d = f"{root}/zqx-d"
+    mk(f"{d}/zqx-big.bin", 3 << 20)
+    mk(f"{d}/zqx-small.txt", 10)
+    mk(f"{d}/zqx-mid.bin", 512 << 10)
+    with open(f"{d}/zqx-hole.img", "wb") as f:
+        f.truncate(64 << 20)
+        f.write(b"z" * 4096)
+    if not os.path.exists(f"{d}/zqx-twin.bin"):
+        os.link(f"{d}/zqx-mid.bin", f"{d}/zqx-twin.bin")
+    os.makedirs(f"{d}/zqx-sub", exist_ok=True)
+    if not os.path.lexists(f"{d}/zqx-sym"):
+        os.symlink("zqx-big.bin", f"{d}/zqx-sym")
+    for k in range(1200):
+        mk(f"{root}/zqx-many/zqx-{k:04d}.bin", (k % 97 + 1) * 1000)
+    mk(f"{root}/zqx-gone/zqx-f.bin", 4096)
+    log = os.path.join(OUT, "reveal.log")
+    mock = os.path.join(OUT, "mock-open.sh")
+    with open(mock, "w") as f:
+        f.write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\n")
+    os.chmod(mock, 0o755)
+    revealed = lambda: open(log).read().splitlines() if os.path.exists(log) else []
+    env = f"-u NO_COLOR LANG=en_US.UTF-8 ZMON_REVEAL_BIN={mock}"
+    pfx = start(104, 44, "files", env=env, args=["--scan-root", root])
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        wait_for(lambda s: "done" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=8)
+        shutil.rmtree(f"{root}/zqx-gone")  # gone after the count
+        pick_row("zqx-gone/")
+        keys("f")
+        s = wait_for(lambda s: "it is gone: not revealed" in footer(s), timeout=2)
+        record("files: f on a folder gone since the count: refused, nothing run", s is not None and revealed() == [], footer(cap()))
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-gone"), timeout=2)
+        pick_row("files here" if "files here" in [r[1] for r in counted_rows(disk_screen(cap()))] else "files in zqx-gone")
+        keys("Enter")
+        s = wait_for(lambda s: any("could not list the files: this folder is gone" in r for r in (disk_screen(s) or {"cnt": {"rows": []}})["cnt"]["rows"]), timeout=3)
+        record("files: listing a folder gone since the count: says so", s is not None, "")
+        keys("BSpace", "BSpace")
+        wait_for(lambda s: not (cnt_title(disk_screen(s)) or "/zqx-gone").endswith("/zqx-gone"), timeout=2)
+
+        pick_row("zqx-d/")
+        keys("f")
+        s = wait_for(lambda s: "folder shown in Finder (selected, not opened)" in footer(s), timeout=2)
+        time.sleep(0.5)
+        record("files: f on a folder row: open -R with its path", s is not None and revealed() == ["-R", d], str(revealed()))
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-d"), timeout=2)
+        keys("g", "f")
+        s = wait_for(lambda s: "pick a folder, or a file under files here" in footer(s), timeout=2)
+        record("files: f on 'files in …' (a summary row): refused", s is not None and len(revealed()) == 2, footer(cap()))
+        pick_row("files in zqx-d")
+        keys("Enter")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Files  in ") and file_rows_d(d_), timeout=3)
+        save("files-d-104", s if s is not None else cap())
+        dd = disk_screen(s)
+        want = expected_files(d)
+        got = file_rows_d(dd)
+        record("files: the files here, largest allocated first, logical apart, tags (sparse, hard links)",
+               [(g[1], g[2], g[3], g[4]) for g in got] == [(w[0], fsize(w[1]), fsize(w[2]), w[3]) for w in want], f"{got} want {want}")
+        total, state, notes = files_summary(dd)
+        record("files: totals of all the files (the hard-linked pair once); all shown; folders and links counted, not listed",
+               total == f"{fsize(sum(w[1] for w in want) - (512 << 10))} allocated · {fsize(sum(w[2] for w in want))} logical · {len(want)} files here" and state.startswith("read ") and "all shown" in state
+               and "2 hard-linked: blocks once in the total" in (notes or "") and "2 folders, links, or other entries not listed here" in (notes or ""), f"{total} | {state} | {notes}")
+        s2 = wait_for(lambda s: footer(s).startswith("⌫ back  f show in Finder  r read again"), timeout=4)  # after the last note's 3 s
+        record("files: footer: back, show in Finder, read again", s2 is not None, footer(cap()))
+        keys("f")
+        s = wait_for(lambda s: "file shown in Finder (selected, not opened)" in footer(s), timeout=2)
+        time.sleep(0.5)
+        record("files: f on the largest file: open -R with its exact path (mock: nothing opened)", revealed()[2:] == ["-R", f"{d}/zqx-big.bin"], str(revealed()[2:]))
+        keys("j")
+        os.rename(f"{d}/{want[1][0]}", f"{d}/zqx-renamed.bin")
+        keys("f")
+        s = wait_for(lambda s: "it is gone: not revealed" in footer(s), timeout=2)
+        record("files: a file renamed since it was listed: refused", s is not None and len(revealed()) == 4, footer(cap()))
+        os.remove(f"{d}/zqx-small.txt")
+        mk(f"{d}/zqx-small.txt", 10)
+        keys("G", "f")
+        s = wait_for(lambda s: "it was replaced since it was read: not revealed" in footer(s), timeout=2)
+        record("files: a file replaced since it was listed (new inode): refused", s is not None and len(revealed()) == 4, footer(cap()))
+        keys("r")
+        s = wait_for(lambda s: any(r[1] == "zqx-renamed.bin" for r in file_rows_d(disk_screen(s))), timeout=3)
+        record("files: r reads again: the new name listed", s is not None, "")
+        keys("BSpace")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Counted"), timeout=2)
+        record("files: back: the folder, 'files in zqx-d' still selected", s is not None and (sel_row(disk_screen(s)) or ("",) * 2)[1] == "files in zqx-d", str(sel_row(disk_screen(s))))
+        keys("BSpace")
+        s = wait_for(lambda s: (r := sel_row(disk_screen(s))) is not None and r[1] == "zqx-d/", timeout=2)
+        record("files: back again: the root, zqx-d still selected", s is not None, "")
+
+        pick_row("zqx-many/")
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-many"), timeout=2)
+        keys("Enter")
+        s = wait_for(lambda s: "largest 500 of 1,200 shown" in (files_summary(disk_screen(s))[1] or ""), timeout=4)
+        save("files-many-104", s if s is not None else cap())
+        exp = expected_files(f"{root}/zqx-many")
+        got = file_rows_d(disk_screen(s))
+        record("files: 1,200 files: the largest 500 kept, the count of all said", s is not None and got[0][1:3] == (exp[0][0], fsize(exp[0][1])) and "1,200 files here" in (files_summary(disk_screen(s))[0] or ""), str(got[:1]))
+        keys("G")
+        s = wait_for(lambda s: (r := [x for x in file_rows_d(disk_screen(s)) if x[0]]) and r[0][1] == exp[499][0], timeout=2)
+        record("files: G: the 500th largest", s is not None, str([x for x in file_rows_d(disk_screen(cap())) if x[0]]))
+        keys("BSpace", "BSpace")
+        resize(44, 34)
+        pick_row("zqx-d/")
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-d"), timeout=2)
+        pick_row("files here")
+        keys("Enter")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Files  in ") and boxes_ok(d_, 44) and any(r.startswith("▌") for r in d_["cnt"]["rows"]), timeout=3)
+        save("files-d-44", s if s is not None else cap())
+        record("files 44: the Files panel whole, rows fit, the selection shown", s is not None and all(len(l) <= 44 for l in s.splitlines()), "")
+        keys("BSpace", "BSpace")
+        resize(104, 44)
+        keys("q")
+        exited(pfx)
+
+        # A slow listing is left at once; the saved count lists files the same way.
+        pfx = start(104, 44, "files-slow", env=env + " ZMON_FILES_DELAY_MS=10", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2")
+        s = wait_for(lambda s: "saved" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=3)
+        record("files: restart: the saved count", s is not None, "")
+        pick_row("zqx-many/")
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-many"), timeout=2)
+        keys("Enter")
+        s = wait_for(lambda s: any("reading the files here" in r for r in (disk_screen(s) or {"cnt": {"rows": []}})["cnt"]["rows"]), timeout=2)
+        n_reading = threads(pfx)
+        t0 = time.monotonic()
+        keys("BSpace")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Counted"), timeout=2)
+        dt = time.monotonic() - t0
+        record("files: a slow read: 'reading', on its own thread; back at once", s is not None and n_reading == 2 and dt < 0.8, f"{n_reading} threads, back in {dt:.2f} s")
+        time.sleep(0.6)
+        record("files: the dropped read's thread is gone", threads(pfx) == 1, str(threads(pfx)))
+        keys("BSpace")
+        pick_row("zqx-d/")
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-d"), timeout=2)
+        pick_row("files in zqx-d")
+        keys("Enter")
+        s = wait_for(lambda s: any(r[1] == "zqx-renamed.bin" for r in file_rows_d(disk_screen(s))), timeout=4)
+        record("files: from the saved count, the files are read live", s is not None, "")
+        keys("BSpace")
+        s = wait_for(lambda s: (r := sel_row(disk_screen(s))) is not None and r[1] == "files in zqx-d", timeout=2)
+        record("files: back in the saved count: the row kept", s is not None, "")
+        keys("q")
+        exited(pfx)
+        blob = b"".join(open(os.path.join(CACHE, f), "rb").read() for f in cache_files())
+        record("files: no file names in the saved counts", b"zqx-big.bin" not in blob and b"zqx-renamed" not in blob and b"zqx-0001.bin" not in blob, "")
+    finally:
+        pass
+
+
+def scope_fixture(name):
+    """A disposable root for counting one folder again: zqx-proj (1 MiB kept, 2 MiB to
+    delete from outside, zqx-sub with 512 KiB, and a hard link to zqx-alt's 1 MiB file),
+    zqx-alt (the link's first path), zqx-sib (1 MiB; a 3 MiB file is added later that a
+    count of zqx-proj must not see), and a 100 KiB file at the top. Made fresh each run."""
+    root = os.path.realpath(os.path.join(OUT, name))
+    if os.path.exists(root):
+        shutil.rmtree(root)
+    def mk(p, n):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"z" * n)
+    mk(f"{root}/zqx-alt/zqx-shared.bin", 1 << 20)
+    mk(f"{root}/zqx-proj/zqx-keep.bin", 1 << 20)
+    mk(f"{root}/zqx-proj/zqx-gone.bin", 2 << 20)
+    mk(f"{root}/zqx-proj/zqx-sub/zqx-s.bin", 512 << 10)
+    os.link(f"{root}/zqx-alt/zqx-shared.bin", f"{root}/zqx-proj/zqx-shared-link.bin")
+    mk(f"{root}/zqx-sib/zqx-x.bin", 1 << 20)
+    mk(f"{root}/zqx-top.txt", 100 << 10)
+    return root
+
+
+def blocks(p):
+    return os.lstat(p).st_blocks * 512
+
+
+def scope_checks():
+    """s inside a folder counts that folder only, on a disposable root: a file deleted from
+    outside leaves the folder's rows and the Files list; a sibling changed meanwhile keeps
+    its last count (not read); the view, selections, and back stay; the folders above get
+    the difference and say they were counted at different times; a hard link counted on
+    both sides is flagged; the result is saved and shown after a restart; x and a gone
+    folder change nothing; s at the root still counts everything."""
+    root = scope_fixture("scope-root")
+    exp0 = expected_alloc(root)
+    total0 = sum(v["alloc"] for v in exp0.values())
+    proj = f"{root}/zqx-proj"
+    pfx = start(104, 44, "scope1", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2", "s")
+        s = wait_for(lambda s: "done" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=8)
+        d = disk_screen(s)
+        got = {r[0]: r for r in alloc_rows(d)}
+        record("scope: root count: zqx-proj 3.5M (the hard link's blocks in zqx-alt, its first path)", got.get("zqx-proj/", ("",) * 4)[1] == fsize(exp0["zqx-proj"]["alloc"]) == "3.5M"
+               and got.get("zqx-alt/", ("",) * 4)[1] == "1.0M" and cnt_summary_a(d)[0].startswith(fsize(total0)), str(got.get("zqx-proj/")))
+        record("scope: at the root, the footer names what s counts (the root)", d["footer"].endswith("s count scope-root/  1 processes  v layout  q quit"), d["footer"])
+        pick_row("zqx-proj/")
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-proj"), timeout=2)
+        record("scope: inside zqx-proj, the footer says s counts zqx-proj/", s is not None and "s count zqx-proj/" in disk_screen(s)["footer"], footer(s))
+        pick_row("files in zqx-proj")
+        keys("Enter")
+        s = wait_for(lambda s: any(r[1] == "zqx-gone.bin" for r in file_rows_d(disk_screen(s))), timeout=3)
+        record("scope: the Files list before: zqx-gone.bin listed", s is not None, "")
+        gone_blocks = blocks(f"{proj}/zqx-gone.bin")
+        os.remove(f"{proj}/zqx-gone.bin")  # deleted from outside, as in Finder
+        with open(f"{root}/zqx-sib/zqx-new.bin", "wb") as f:  # a change the folder count must not see
+            f.write(b"z" * (3 << 20))
+        s = wait_for(lambda s: "s count zqx-proj/" in footer(s), timeout=4)
+        record("scope: in the Files list, the footer says s counts zqx-proj/", s is not None, footer(cap()))
+        keys("s")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Files  in ") and (rows := file_rows_d(d_))
+                     and not any(r[1] == "zqx-gone.bin" for r in rows), timeout=4)
+        save("scope-files-after-s", s if s is not None else cap())
+        record("scope: s in the Files list: the deleted file is gone from the list; the view stays", s is not None and (cnt_title(disk_screen(s)) or "").endswith("/zqx-proj")
+               and [r[1] for r in file_rows_d(disk_screen(s))] == [e[0] for e in expected_files(proj)], str(file_rows_d(disk_screen(cap()))))
+        time.sleep(0.5)
+        keys("BSpace")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Counted") and re.match(r"^counted \d+s ago · 0 unreadable · s counts again$", cnt_summary_a(d_)[1] or ""), timeout=6)
+        save("scope-proj-after", s if s is not None else cap())
+        d = disk_screen(s)
+        rows = alloc_rows(d)
+        want_files = blocks(f"{proj}/zqx-keep.bin") + blocks(f"{proj}/zqx-shared-link.bin")
+        record("scope: zqx-proj counted again: the deleted file gone, the hard link's blocks now here", s is not None and [r[:2] for r in rows] == [("files in zqx-proj", fsize(want_files)), ("zqx-sub/", "512.0K")]
+               and cnt_summary_a(d)[0] == f"{fsize(want_files + (512 << 10))} allocated · {fsize(want_files + (512 << 10))} logical · 3 files", f"{rows} | {cnt_summary_a(d)}")
+        record("scope: back from Files: 'files in zqx-proj' still selected", (sel_row(d) or ("",) * 2)[1] == "files in zqx-proj", str(sel_row(d)))
+        keys("BSpace")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and (r := sel_row(d_)) is not None and r[1] == "zqx-proj/", timeout=2)
+        save("scope-root-after", s if s is not None else cap())
+        d = disk_screen(s)
+        got = {r[0]: r for r in alloc_rows(d)}
+        total1 = total0 - gone_blocks + blocks(f"{root}/zqx-alt/zqx-shared.bin")
+        record("scope: back at the root, zqx-proj still selected; zqx-proj new, zqx-sib not read (its new file not counted)", got.get("zqx-proj/", ("",) * 4)[1] == fsize(want_files + (512 << 10))
+               and got.get("zqx-sib/", ("",) * 4)[1:4] == ("1.0M", "1.0M", 1) and got.get("zqx-alt/", ("",) * 4)[1] == "1.0M", str(got))
+        total, state, notes = cnt_summary_a(d)
+        record("scope: the root's totals get the difference; it says which folder was counted apart", (total or "").startswith(f"{fsize(total1)} allocated")
+               and re.match(r"^zqx-proj/ counted \d+s ago · the rest \d+s ago$", state or "") is not None, f"{total} | {state}")
+        record("scope: the hard link counted on both sides is flagged at the root", "up to 1 hard-linked file counted twice" in (notes or ""), str(notes))
+        record("scope: compare line: counted at different times", "allocated under the root (counted at different times)" in d["compare"], d["compare"])
+        pick_row("zqx-sib/")
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-sib"), timeout=2)
+        record("scope: zqx-sib keeps its root count date, not marked new", s is not None and re.match(r"^counted \d+s ago · 0 unreadable", cnt_summary_a(disk_screen(s))[1] or "") is not None
+               and [r[:2] for r in alloc_rows(disk_screen(s))] == [("files in zqx-sib", "1.0M")], str(cnt_summary_a(disk_screen(s))))
+        keys("BSpace", "q")
+        exited(pfx)
+
+        # Restart: the saved count has zqx-proj's new numbers; a folder counted from the saved count.
+        pfx = start(104, 44, "scope2", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and "zqx-proj/ counted" in (cnt_summary_a(d_)[1] or ""), timeout=3)
+        save("scope-restart", s if s is not None else cap())
+        d = disk_screen(s)
+        got = {r[0]: r for r in alloc_rows(d)}
+        record("scope: restart: the saved count has zqx-proj's new count and zqx-sib's old one", s is not None and got.get("zqx-proj/", ("",) * 4)[1] == fsize(want_files + (512 << 10))
+               and got.get("zqx-sib/", ("",) * 4)[1] == "1.0M" and re.match(r"^zqx-proj/ counted \d+s ago · the rest \d+s ago$", cnt_summary_a(d)[1] or "") is not None
+               and d["cnt"]["right"] == "saved", str(cnt_summary_a(d)))
+        pick_row("zqx-alt/")
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alt"), timeout=2)
+        keys("s")
+        s = wait_for(lambda s: re.match(r"^counted \d+s ago", cnt_summary_a(disk_screen(s))[1] or ""), timeout=6)
+        record("scope: a folder counted from the saved count: it says counted, not saved", s is not None and (cnt_title(disk_screen(s)) or "").endswith("/zqx-alt"), str(cnt_summary_a(disk_screen(cap()))))
+        keys("BSpace")
+        s = wait_for(lambda s: re.match(r"^2 folders newer, last \d+s ago · the rest \d+s ago$", cnt_summary_a(disk_screen(s))[1] or ""), timeout=3)
+        record("scope: two folders counted apart: the root says so", s is not None, str(cnt_summary_a(disk_screen(cap()))))
+        keys("s")
+        s = wait_for(lambda s: "done" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=8)
+        d = disk_screen(s)
+        got = {r[0]: r for r in alloc_rows(d)}
+        record("scope: s at the root counts everything: zqx-sib's new file now counted, no mixed note", got.get("zqx-sib/", ("",) * 4)[1] == "4.0M" and "different times" not in d["compare"]
+               and "counted twice" not in (cnt_summary_a(d)[2] or ""), str(got.get("zqx-sib/")))
+        keys("q")
+        exited(pfx)
+
+        # x and a gone folder: nothing changes, the saved file stays as it was.
+        cpath = os.path.join(CACHE, next(f for f in cache_files() if open(os.path.join(CACHE, f), "rb").read().find(root.encode()) >= 0))
+        pfx = start(104, 44, "scope3", env="-u NO_COLOR LANG=en_US.UTF-8 ZMON_SCAN_DELAY_MS=400", args=["--scan-root", root])
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        keys("2")
+        wait_for(lambda s: "saved" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=3)
+        pick_row("zqx-proj/")
+        keys("Enter")
+        s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-proj"), timeout=2)
+        rows_before = alloc_rows(disk_screen(s))
+        blob, mtime = open(cpath, "rb").read(), os.stat(cpath).st_mtime_ns
+        n0 = threads(pfx)
+        keys("s")
+        s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and "counting this folder" in (cnt_summary_a(d_)[1] or "") and d_["footer"].startswith("x cancel"), timeout=3)
+        save("scope-counting", s if s is not None else cap())
+        d = disk_screen(s)
+        record("scope: while counting: the last count shown, '(last count)', x cancel in the footer, workers running", s is not None and alloc_rows(d) == rows_before
+               and (cnt_summary_a(d)[0] or "").endswith(" (last count)") and "s count" not in d["footer"] and threads(pfx) > n0, str(cnt_summary_a(d)))
+        keys("BSpace")
+        s = wait_for(lambda s: (cnt_summary_a(disk_screen(s))[1] or "").find("counting zqx-proj/") >= 0, timeout=2)
+        record("scope: back up while it counts: the root says which folder is counting", s is not None, str(cnt_summary_a(disk_screen(cap()))))
+        keys("Enter", "x")
+        s = wait_for(lambda s: "folder count cancelled: the last count kept" in footer(s), timeout=4)
+        d = disk_screen(s)
+        record("scope: x: cancelled, the last count kept as it was", s is not None and alloc_rows(d) == rows_before and (cnt_title(d) or "").endswith("/zqx-proj"), footer(cap()))
+        time.sleep(0.3)
+        record("scope: x left the saved file as it was", open(cpath, "rb").read() == blob and os.stat(cpath).st_mtime_ns == mtime, "")
+        pick_row("zqx-sub/")
+        keys("Enter")
+        wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-sub"), timeout=2)
+        os.rename(f"{proj}/zqx-sub", f"{proj}/zqx-sub-moved")
+        try:
+            keys("s")
+            s = wait_for(lambda s: "this folder is gone: the last count kept" in footer(s), timeout=4)
+            d = disk_screen(s)
+            record("scope: s in a folder gone since the count: says so, the last count kept", s is not None and [r[:2] for r in alloc_rows(d)] == [("files in zqx-sub", "512.0K")], footer(cap()))
+        finally:
+            os.rename(f"{proj}/zqx-sub-moved", f"{proj}/zqx-sub")
+        os.rename(proj, proj + "-real")
+        os.symlink("zqx-proj-real", proj)
+        try:
+            keys("s")
+            s = wait_for(lambda s: "a folder on its path is a symlink now: not counted" in footer(s), timeout=4)
+            record("scope: a folder on the path replaced by a symlink: not followed, nothing counted", s is not None and threads(pfx) == 1, footer(cap()))
+        finally:
+            os.remove(proj)
+            os.rename(proj + "-real", proj)
+        time.sleep(0.3)
+        record("scope: a failed folder count left the saved file as it was", open(cpath, "rb").read() == blob, "")
+        keys("q")
+        exited(pfx)
+    finally:
+        pass
 
 
 NET_C = r"""
@@ -2130,7 +3703,11 @@ def net_checks():
         save("net-104x40", s if s is not None else cap())
         i = insp(s)
         record("net: n opens the Network tab; it counts 6 sockets", i is not None and i["net"] == 6, i and i["tabs"][:50])
-        record("net: summary: 2 listening, 2 connected, 2 UDP, 2 unix not listed", i is not None and i["body"][0] == "2 listening   2 connected   2 UDP   2 unix, not listed", i and i["body"][0])
+        sp = pnl(i, "Sockets")
+        record("net: Sockets panel: 6 listed; 2 listening, 2 connected, 2 UDP, 2 unix not listed", sp is not None and sp["right"] == "6 listed" and sp["rows"] == ["2 listening   2 connected   2 UDP   2 unix, not listed"], str(sp))
+        record("net: panels: Sockets, Listening 2, Connections 2, UDP 2", [(p["title"], p["right"]) for p in i["panels"]] == [("Sockets", "6 listed"), ("Listening", "2"), ("Connections", "2"), ("UDP", "2")]
+               and all((pnl(i, g) or {"rows": [""]})["rows"][0].startswith("PROTO FD    STATE        LOCAL") for g in ("Listening", "Connections", "UDP")), str([(p["title"], p["right"]) for p in i["panels"]]))
+        record("net: title: live cpu and mem", i["live"] is not None, i["title"])
         rows = net_rows(i)
         lo4 = f"127.0.0.1:{P['l4']}"
         record("net: TCP listener on 127.0.0.1, LISTEN, loopback only", rows.get(P["fd_l4"]) == ("tcp4", "LISTEN", lo4, "loopback only"), str(rows.get(P["fd_l4"])))
@@ -2141,10 +3718,13 @@ def net_checks():
         record("net: connected UDP shows its peer, no TCP state", rows.get(P["fd_uc"]) == ("udp4", "-", f"127.0.0.1:{P['uc']}", f"127.0.0.1:{P['ub']}"), str(rows.get(P["fd_uc"])))
         order = list(rows)
         record("net: order: listening, then connections, then UDP", order == [P["fd_l4"], P["fd_l6"], P["fd_cl"], P["fd_ac"], P["fd_ub"], P["fd_uc"]], str(order))
+        record("net: each socket in its group's panel", [net_group(i, P[k]) for k in ("fd_l4", "fd_cl", "fd_ub", "fd_uc")] == ["Listening", "Connections", "UDP", "UDP"], "")
+        conn = next((r for r in pnl(i, "Connections")["rows"] if re.match(rf"^tcp4 +fd{P['fd_cl']} ", r)), "")
+        record("net: an arrow joins local and remote", re.search(rf"127\.0\.0\.1:{P['cl']} +→ 127\.0\.0\.1:{P['l4']}$", conn) is not None, conn)
         st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        y = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^tcp4 +fd{P['fd_cl']} ", l))
-        lyn = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^tcp4 +fd{P['fd_l4']} ", l))
-        record("net: ESTABLISHED green, LISTEN cyan", "fg32" in (attrs_at(st, y, 13, 24) or set()) and "fg36" in (attrs_at(st, lyn, 13, 19) or set()), "")
+        y = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^│ tcp4 +fd{P['fd_cl']} ", l))
+        lyn = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^│ tcp4 +fd{P['fd_l4']} ", l))
+        record("net: ESTABLISHED green, LISTEN cyan", "fg32" in (attrs_at(st, y, 14, 25) or set()) and "fg36" in (attrs_at(st, lyn, 14, 20) or set()), "")
         os.kill(pid, signal.SIGUSR1)
         wait_file(os.path.join(d, "closed"))
         keys("r")
@@ -2158,13 +3738,13 @@ def net_checks():
         keys("q")
         goto_pid(read(pfx + ".ppid"))  # the runner shell: no sockets
         keys("i", "n")
-        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and i["body"] and i["body"][0] in ("no sockets", "no TCP or UDP sockets"), timeout=3)
+        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and (p := pnl(i, "Sockets")) is not None and p["rows"][:1] in (["no sockets"], ["no TCP or UDP sockets"]) and len(i["panels"]) == 1, timeout=3)
         record("net: a process without IP sockets says so", s is not None)
         keys("q")
         goto_pid(1)  # only the words are checked; this screen is not saved
         keys("i", "n")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "network" and "snapshot" in i["right"], timeout=3)
-        record("net: another user's process: permission denied, not 'no sockets'", s is not None and "permission denied (another user's process)" in insp(s)["body"] and "no sockets" not in insp(s)["body"])
+        record("net: another user's process: permission denied, not 'no sockets'", s is not None and (pnl(insp(s), "Sockets") or {}).get("rows") == ["permission denied (another user's process)"])
         keys("q")
         resize(52, 30)
         goto_pid(pid)
@@ -2173,8 +3753,8 @@ def net_checks():
         save("net-52x30", s if s is not None else cap())
         i = insp(s)
         rows = list(net_rows(i).values())
-        record("net: 52 cols: narrow table (no FD column), listeners first", rows[:2] == [("tcp4", "LISTEN", lo4, "loopback only"), ("tcp6", "LISTEN", f"[::1]:{P['l6']}", "loopback only")]
-               and "PROTO STATE       LOCAL           REMOTE / SCOPE" in i["body"] and all(len(l) <= 52 for l in i["body"]), str(rows[:2]))
+        record("net: 52 cols: two rows per socket (state, then the ends), no header, listeners first", rows[:2] == [("tcp4", "LISTEN", lo4, "loopback only"), ("tcp6", "LISTEN", f"[::1]:{P['l6']}", "loopback only")]
+               and not any(r.startswith("PROTO") for r in pnl(i, "Listening")["rows"]) and len(pnl(i, "Listening")["rows"]) == 4 and boxes_ok(i, 52), str(rows[:2]))
         keys("q")
         resize(104, 40)
         keys("q")
@@ -2366,10 +3946,10 @@ def layout_checks():
     # keeping the selection, search, and inspector as they are.
     pfx = start(100, 30, "tiles-live", args=["--layout", "tiles"], kid=True)
     try:
-        s = wait_for(lambda s: big_decode(s.splitlines()[1:4], 0) not in (None, "-"), timeout=4)
+        s = wait_for(lambda s: (t := tiles_at(s, 100)) is not None and t[0]["big"] not in (None, "-"), timeout=4)
         save("tiles-live", s if s is not None else cap())
         rows = (s or cap()).splitlines()
-        nums = [big_decode(rows[1:4], x) for x in (0, 34, 68)]
+        nums = [t["big"] for t in (tiles_at(s, 100) or [{"big": None}] * 3)[:3]]
         total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / (1 << 30)
         mem = int(nums[1][:-1]) if nums[1] and nums[1].endswith("%") else None
         record("tiles live: CPU in 0..100", nums[0] is not None and nums[0].endswith("%") and 0 <= int(nums[0][:-1]) <= 100, str(nums))
@@ -2383,7 +3963,8 @@ def layout_checks():
         goto_pid(kid)
         keys("v")
         s = wait_for(lambda s: footer(s).startswith("layout: ticker") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
-        record("tiles live: v -> ticker (1 row at 100 cols)", s is not None and s.splitlines()[1].startswith(" PROCESS"), "")
+        record("tiles live: v -> ticker (1 row at 100 cols, disk at the end), then the list frame", s is not None and re.search(r"│ disk +\S+ free$", s.splitlines()[0]) is not None
+               and s.splitlines()[1].startswith("╭─ 1 Processes") and unframe(s.splitlines()[2]).startswith(" PROCESS"), (s or cap()).splitlines()[0])
         s = wait_for(lambda s: "v layout" in footer(s), timeout=4)  # the note goes after 3 s
         d = detail(cap())
         record("tiles live: selection kept through v (by identity)", d is not None and d[0] == kid, str(d))
@@ -2404,7 +3985,7 @@ def layout_checks():
         resize(100, 10)
         keys("v")
         s = wait_for(lambda s: footer(s).startswith("layout: tiles") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
-        record("tiles live: 10 rows: tiles fall back to the ticker, the list keeps 5 rows", s is not None and s.splitlines()[1].startswith(" PROCESS"), (s or cap()).splitlines()[0][:60])
+        record("tiles live: 10 rows: tiles fall back to the ticker, then the list frame", s is not None and s.splitlines()[1].startswith("╭─ 1 Processes") and unframe(s.splitlines()[2]).startswith(" PROCESS"), (s or cap()).splitlines()[0][:60])
         keys("q")
         code, same = exited(pfx)
         record("tiles live: q exits 0", code == "0" and same, f"exit={code}")
@@ -2465,17 +4046,22 @@ def list_layout(header, cols):
 def polish_checks():
     """The process list: the selection band and cursor, faint idle CPU, and memory bars."""
     pfx = start(104, 30, "polish", env="-u NO_COLOR LANG=en_US.UTF-8", kid=True)
+    # The list is framed: its rows are read without the frame sides (col 0: the gutter),
+    # and the columns inside are the pane's less 3.
+    ul = lambda s: [unframe(l) for l in (s or "").splitlines()]
+    ust = lambda raw: [unframe_st(r) for r in styled(raw)]
+    rows_end = lambda lines, h: next((i for i in range(h + 1, len(lines)) if lines[i].startswith("╰")), len(lines))
     try:
         wait_for(lambda s: detail(s) is not None and re.search(r"^.{60,}\d+\.\d ", s, re.M) is not None, timeout=5)
         time.sleep(1.2)
         lines, sel = cap_marked()
         save("polish-list-104", "\n".join(lines))
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        st = ust(tmux("capture-pane", "-e", "-p", "-t", "s"))
         h = next(i for i, l in enumerate(lines) if l.startswith(" PROCESS "))
-        L = list_layout(lines[h], 104)
-        body = [i for i in range(h + 1, len(lines)) if lines[i].strip() and not lines[i].startswith("pid ")][:20]
+        L = list_layout(lines[h], 101)
+        body = [i for i in range(h + 1, rows_end(lines, h)) if lines[i].strip()][:20]
         record("polish: one row has the cursor mark ▌ in the gutter", sel == h + 1 and sum(lines[i].startswith(CURSOR) for i in body) == 1, f"row {sel}")
-        sel_cells_st = [a for ch, a in st[sel][1:104]]
+        sel_cells_st = [a for ch, a in st[sel][1:]]
         record("polish: the selected row is a quiet band (256-color gray 237), not reverse video", all("bg:237" in a for a in sel_cells_st) and not any("rev" in a for a in sel_cells_st), "")
         name_attrs = attrs_at(st, sel, 1, 10) or set()
         record("polish: selected text bold on the band", "bold" in name_attrs and "dim" not in name_attrs, str(name_attrs))
@@ -2522,30 +4108,30 @@ def polish_checks():
             goto_pid(int(ws[0]))
             s = wait_for(lambda s: (c := sel_cells()) is not None and c[2].startswith("R "), timeout=12)
             lines, wsel = cap_marked()
-            st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+            st = ust(tmux("capture-pane", "-e", "-p", "-t", "s"))
             ba = attrs_at(st, wsel, L["bar"], L["bar"] + L["bar_w"]) or set()
             record("polish: an RSS row's bar is dim gray, not blue", s is not None and bar_of(lines[wsel], L["bar"], L["bar_w"]) > 0 and "dim" in ba and not ba & {"fg34", "fg:67"}, str(ba))
             keys("g")
-            wait_for(lambda s: next((i for i, l in enumerate(s.splitlines()) if l.startswith(CURSOR)), None) == sel, timeout=2)
+            wait_for(lambda s: next((i for i, l in enumerate(ul(s)) if l.startswith(CURSOR)), None) == sel, timeout=2)
         # Navigation moves the cursor mark by one row; the band follows.
         keys("j")
-        s = wait_for(lambda s: (x := next((i for i, l in enumerate(s.splitlines()) if l.startswith(CURSOR)), None)) == sel + 1, timeout=2)
+        s = wait_for(lambda s: (x := next((i for i, l in enumerate(ul(s)) if l.startswith(CURSOR)), None)) == sel + 1, timeout=2)
         record("polish: j moves the cursor mark down one row", s is not None)
         keys("k")
-        wait_for(lambda s: next((i for i, l in enumerate(s.splitlines()) if l.startswith(CURSOR)), None) == sel, timeout=2)
+        wait_for(lambda s: next((i for i, l in enumerate(ul(s)) if l.startswith(CURSOR)), None) == sel, timeout=2)
         # Tree: tree memory bars; kernel_task and launchd get none.
         keys("t", "g")
         s = wait_for(lambda s: (x := tree_line(s, "kernel_task")) is not None, timeout=2)
-        lines = s.splitlines()
+        lines = ul(s)
         save("polish-tree-104", s)
         h = next(i for i, l in enumerate(lines) if l.startswith(" PROCESS "))
-        L = list_layout(lines[h], 104)
-        rows_t = [(i, norm(lines[i])) for i in range(h + 1, len(lines)) if lines[i].strip() and not lines[i].startswith("pid ")]
+        L = list_layout(lines[h], 101)
+        rows_t = [(i, norm(lines[i])) for i in range(h + 1, rows_end(lines, h)) if lines[i].strip()]
         top2 = [i for i, l in rows_t if re.match(r"^ *[▾▸ ] (kernel_task|launchd) ", l)]
         record("polish: tree: no bar for kernel_task and launchd", len(top2) == 2 and all(bar_of(lines[i], L["bar"], L["bar_w"]) == 0 for i in top2), "")
         deep = [i for i, l in rows_t if i not in top2 and to_bytes(lines[i][L["mem"]:L["mem"] + L["mem_w"]].strip().lstrip("≥").replace("R ", "")) or 0]
         record("polish: tree: deeper rows have bars on the tree memory scale", deep and any(bar_of(lines[i], L["bar"], L["bar_w"]) == 96 for i in deep), str(len(deep)))
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+        st = ust(tmux("capture-pane", "-e", "-p", "-t", "s"))
         kt = top2[0]
         record("polish: unknown CPU ('-') is dim, not the faint idle gray", lines[kt][L["cpu"]:L["cpu"] + L["cpu_w"]].strip() == "-" and "fg:240" not in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or {"fg:240"})
                and "dim" in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or set()), "")
@@ -2553,12 +4139,12 @@ def polish_checks():
         # Widths: bars only while the numbers keep room.
         for wd, bar_w, pid in ((64, 8, True), (40, 0, True), (30, 0, False)):
             resize(wd, 30)
-            s = wait_for(lambda s: (hl := next((l for l in s.splitlines() if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd and (" PID" in hl) == pid
+            s = wait_for(lambda s: (hl := next((l for l in ul(s) if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd and (" PID" in hl) == pid
                          and "MEM ↓" in hl and (" USER" in hl) == (wd >= 60), timeout=3)
-            lines = (s or cap()).splitlines()
+            lines = ul(s or cap())
             save(f"polish-list-{wd}", "\n".join(lines))
             hi = next((i for i, l in enumerate(lines) if l.startswith(" PROCESS")), None)
-            L = list_layout(lines[hi], wd) if hi is not None else {"bar_w": -1}
+            L = list_layout(lines[hi], wd - 3 if wd >= 30 else wd) if hi is not None else {"bar_w": -1}
             got = max((bar_of(lines[i], L["bar"], L["bar_w"]) for i in range(hi + 1, hi + 6)), default=0) if hi is not None and L["bar_w"] else 0
             record(f"polish: {wd} cols: bars {bar_w} cells{' (max full)' if bar_w else ' (none)'}, PID {'kept' if pid else 'dropped'}, numbers kept",
                    s is not None and L["bar_w"] == bar_w and (got == bar_w * 8 if bar_w else not any(ch in BAR_CHARS for l in lines[hi + 1:hi + 6] for ch in l[1:])) and re.search(r"MEM ↓", lines[hi]) is not None, lines[hi] if hi is not None else "")
@@ -2569,7 +4155,7 @@ def polish_checks():
         pfx = start(104, 30, "polish-nocolor", env="LANG=en_US.UTF-8 NO_COLOR=1")
         wait_for(lambda s: detail(s) is not None, timeout=5)
         raw = tmux("capture-pane", "-e", "-p", "-t", "s")
-        st = styled(raw)
+        st = ust(raw)
         lines, sel = cap_marked()
         save("polish-nocolor", "\n".join(lines))
         record("polish: NO_COLOR: the cursor mark, bold text, no color or reverse", sel is not None and "bold" in (attrs_at(st, sel, 1, 10) or set())
@@ -2668,6 +4254,14 @@ def main():
     column_checks()
     inspector_checks()
     width_checks()
+    details_body_checks()
+    boundary_checks()
+    disk_checks()
+    nav_checks()
+    cache_checks()
+    files_checks()
+    scope_checks()
+    selected_checks()
     net_checks()
     slow_checks()
     layout_checks()

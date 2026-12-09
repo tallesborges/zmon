@@ -57,6 +57,18 @@ Pair :: enum c.short {
 	Hot_S,
 	Mem_S,
 	Faint_S,
+	Busy_S, // the inspector's title and footer bars
+	// Disk: the volume (xterm-256 109, else cyan) and the scan's counted sizes (180, else
+	// yellow); on the track and the selection band.
+	Disk,
+	Disk_T,
+	Count,
+	Count_S,
+}
+
+Top_View :: enum u8 {
+	Processes,
+	Disk,
 }
 
 // Pair p on the selection band.
@@ -74,6 +86,8 @@ on_sel :: proc(p: Pair) -> Pair {
 		return .Mem_S
 	case .Faint:
 		return .Faint_S
+	case .Count:
+		return .Count_S
 	}
 	return p
 }
@@ -91,6 +105,8 @@ on_track :: proc(p: Pair) -> Pair {
 		return .Mem_T
 	case .Swap:
 		return .Swap_T
+	case .Disk:
+		return .Disk_T
 	case .None:
 		return .Track
 	}
@@ -119,9 +135,19 @@ Glyphs :: struct {
 	up:     string, // "in parent < grandparent" in the search detail line
 	cursor: string, // the selected row's mark in the process list gutter
 	hline:  string, // 100% rule
+	enter:  string, // the open key in footers
+	back:   string, // the back key in footers
+	heavy:  string, // the current view's part of the view rule
 	times:   string, // group count, "zsh ×7"
 	down:    string, // active sort, "MEM ↓"
 	atleast: string, // partial group total
+	// inspector panels
+	tl, tr, bl, br: string, // box corners
+	vline:          string,
+	bullet:         string, // the title's alive mark
+	square:         string, // a kind's mark in the Kinds legend
+	arrow:          string, // local to remote
+	block:          string, // the kind bar
 }
 
 UNICODE_GLYPHS :: Glyphs {
@@ -136,9 +162,21 @@ UNICODE_GLYPHS :: Glyphs {
 	up     = "‹",
 	cursor = "▌",
 	hline  = "─",
+	enter  = "↵",
+	back   = "⌫",
+	heavy  = "━",
 	times   = "×",
 	down    = "↓",
 	atleast = "≥",
+	tl      = "╭",
+	tr      = "╮",
+	bl      = "╰",
+	br      = "╯",
+	vline   = "│",
+	bullet  = "●",
+	square  = "▪",
+	arrow   = "→",
+	block   = "█",
 }
 
 ASCII_GLYPHS :: Glyphs {
@@ -153,9 +191,21 @@ ASCII_GLYPHS :: Glyphs {
 	up     = "<",
 	cursor = ">",
 	hline  = "-",
+	enter  = "enter",
+	back   = "bksp",
+	heavy  = "=",
 	times   = "x",
 	down    = "v",
 	atleast = ">",
+	tl      = "+",
+	tr      = "+",
+	bl      = "+",
+	br      = "+",
+	vline   = "|",
+	bullet  = "*",
+	square  = "#",
+	arrow   = "->",
+	block   = "#",
 }
 
 // Sample history, oldest first. The newest sample is always buf[SAMPLES-1]; the valid
@@ -200,6 +250,25 @@ App :: struct {
 	layout_note: i64, // show "layout: ..." in the footer until this time
 	track:       bool, // 256 colors: the gray track, the selection band, faint gray
 	insp:        Inspector, // live only: i, details and open files of one process
+	view:        Top_View, // live only: 1 processes, 2 disk
+	vol:         Volume, // live only: the scan root's volume
+	cache:       Disk_Cache, // live only: the scan root's last complete count, saved
+	merged:      Disk_Cache, // live only: the tree shown after a folder count (see disk_scope.odin)
+	scan_shown:  bool, // Disk shows the live root count (one started this session)
+	sub:         ^Scan, // live only: a count of the folder shown (s inside a folder)
+	sub_names:   [dynamic]string, // that folder's names under the root, owned
+	sub_node:    int, // its node in the Disk source sub_src, while it counts
+	sub_src:     int,
+	sub_done:    int, // the folder count generation already used
+	start_ms:    i64, // unix milliseconds when zmon started: a count from before is "saved"
+	files:       Disk_Files, // live only: a folder's files, read on demand
+	reveal:      Child, // live only: open -R, revealing a file or folder in Finder
+	disk_levels: [dynamic]Disk_Level, // Disk: the folders opened, the root first
+	disk_gen:    int, // the scan generation disk_levels belong to
+	disk_page:   int, // rows the folder list showed at the last draw
+	disk_note:   string, // a short answer to a key (static text), until disk_note_ns
+	disk_note_ns: i64,
+	disk_note_good: bool,
 	tree:        ptree.Tree,
 	procs_ok:    bool, // the last process read succeeded
 	tree_h:      int, // tree rows shown at the last draw, for page keys
@@ -582,8 +651,10 @@ draw :: proc(app: ^App) {
 	if app.live {
 		if app.searching {
 			draw_prompt(app, rows - 1, cols)
+		} else if app.view == .Disk {
+			draw_disk_footer(app, rows - 1, cols)
 		} else if app.insp.open {
-			put(app, rows - 1, 0, inspector_footer(app), cols, nc.A_DIM)
+			draw_inspector_footer(app, rows - 1, cols)
 		} else if !draw_end_footer(app, rows - 1, cols) && !draw_layout_note(app, rows - 1, cols) {
 			view := app.tree.flat ? "" : fmt.tprintf("%s fold  ", app.g.fold)
 			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  i inspect  / search  %sq quit  K end process  v layout", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
@@ -597,21 +668,27 @@ draw :: proc(app: ^App) {
 		}
 	}
 
-	if app.scan_on && body_h >= 2 {
+	if app.scan_on && app.view == .Processes && body_h >= 2 {
 		draw_scan_line(app, body_y, cols)
 		body_y += 1
 		body_h -= 1
 	}
 	// The top band (tiles or ticker) takes what the list leaves: live, the list keeps
-	// BAND_LIST_MIN rows; demo, the whole table.
-	band_room := app.live ? body_h - BAND_LIST_MIN : body_h - (1 + len(app.procs))
-	used := draw_band(app, body_y, band_room, cols)
-	if app.live && app.searching {
-		draw_matches(app, body_y + used, body_h - used, cols)
-	} else if app.live && app.insp.open {
-		draw_inspector(app, body_y + used, body_h - used, cols)
-	} else if app.live {
+	// BAND_LIST_MIN rows (the framed list PROC_LIST_MIN); demo, the whole table. The
+	// framed list carries the view tabs, so the band has no rule above it.
+	framed := app.live && app.view == .Processes && !app.searching && !app.insp.open && cols >= PROC_FRAME_MIN_COLS
+	band_room := app.live ? body_h - (framed ? PROC_LIST_MIN : BAND_LIST_MIN) : body_h - (1 + len(app.procs))
+	used := draw_band(app, body_y, band_room, cols, rule = !framed)
+	if framed {
+		draw_processes(app, body_y + used, body_h - used, cols)
+	} else if app.live && app.view == .Processes && !app.searching && !app.insp.open {
 		draw_tree(app, body_y + used, body_h - used, cols)
+	} else if app.live && app.view == .Disk {
+		draw_disk(app, body_y + used, body_h - used, cols)
+	} else if app.live && app.searching {
+		draw_matches(app, body_y + used, body_h - used, cols)
+	} else if app.live {
+		draw_inspector(app, body_y + used, body_h - used, cols)
 	} else {
 		draw_table(app, body_y + used, body_h - used, cols)
 	}
@@ -628,6 +705,12 @@ draw_layout_note :: proc(app: ^App, y, cols: int) -> bool {
 	return true
 }
 
+// v: the other band layout, named in the footer for 3 s.
+next_layout :: proc(app: ^App) {
+	app.layout = Layout((int(app.layout) + 1) % len(Layout))
+	app.layout_note = mono_ns(app) + 3_000_000_000
+}
+
 // Handle one key. Returns false to quit.
 handle_key :: proc(app: ^App, ch: c.int) -> bool {
 	if app.searching {
@@ -638,6 +721,26 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		end_key(app, ch) // a K step is open: every key answers it, q included
 		return true
 	}
+	if app.live {
+		switch ch {
+		case '1':
+			app.view = .Processes
+			return true
+		case '2':
+			disk_open(app)
+			return true
+		case '\t':
+			if app.view == .Disk {
+				app.view = .Processes
+			} else {
+				disk_open(app)
+			}
+			return true
+		}
+		if app.view == .Disk {
+			return disk_key(app, ch)
+		}
+	}
 	if app.insp.open {
 		inspector_key(app, ch) // q, esc, i: back; no list keys, no K
 		return true
@@ -647,15 +750,15 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 		return false
 	case 's', 'S':
 		if app.scan_on {
-			scan_start(app.scan)
+			disk_count_root(app)
 		}
 	case 'x', 'X':
 		if app.scan_on {
 			scan_cancel(app.scan)
+			scan_cancel(app.sub)
 		}
 	case 'v':
-		app.layout = Layout((int(app.layout) + 1) % len(Layout))
-		app.layout_note = mono_ns(app) + 3_000_000_000
+		next_layout(app)
 	}
 	if app.live {
 		t := &app.tree
@@ -729,6 +832,7 @@ take_sample :: proc(app: ^App) {
 	}
 	push_memory(app)
 	sample_procs(app)
+	volume_tick(app)
 }
 
 // Poll timeout in ms: until the next live sample, and at most 100 ms while a scan runs.
@@ -742,7 +846,7 @@ poll_timeout :: proc(app: ^App) -> c.int {
 		lm := int(left / 1_000_000) + 1 // redraw when the layout note ends
 		ms = ms < 0 ? lm : min(ms, lm)
 	}
-	if scan_active(app.scan) || ps_active(&app.psq) || end_active(app) || insp_busy(app) {
+	if scan_active(app.scan) || scan_active(app.sub) || ps_active(&app.psq) || end_active(app) || insp_busy(app) || files_busy(&app.files) || child_active(&app.reveal) {
 		ms = ms < 0 ? 100 : min(ms, 100) // also catches the ps timeout and its reaping
 	}
 	return c.int(ms)
@@ -759,6 +863,8 @@ run :: proc(app: ^App, wake_rd: posix.FD) {
 		service_ps(app) // before sampling, so a finished query feeds this sample
 		service_end(app)
 		service_inspector(app)
+		files_service(&app.files)
+		service_reveal(app)
 		if app.live && time.tick_diff(app.next_sample, time.tick_now()) >= 0 {
 			take_sample(app)
 			app.next_sample = time.tick_add(app.next_sample, SAMPLE_INTERVAL)
@@ -772,6 +878,15 @@ run :: proc(app: ^App, wake_rd: posix.FD) {
 		}
 		if !scan_active(app.scan) {
 			scan_reap(app.scan) // join finished workers right away
+			if app.live && scan_state(app.scan) == .Complete && app.cache.saved != app.scan.gen {
+				cache_save(&app.cache, app.scan) // only a complete count replaces the saved one
+			}
+		}
+		if !scan_active(app.sub) {
+			scan_reap(app.sub)
+			if st := scan_state(app.sub); (st == .Complete || st == .Cancelled) && app.sub_done != app.sub.gen {
+				disk_folder_done(app)
+			}
 		}
 		got := false
 		for {
@@ -847,6 +962,13 @@ main :: proc() {
 			fmt.eprintfln("zmon: --scan-root %q %s", root_arg, root_err)
 			os.exit(2)
 		}
+	} else if !demo {
+		// The Disk view's root without --scan: your home folder, else "/".
+		home_err: string
+		root, home_err = resolve_root(os.get_env("HOME", context.temp_allocator))
+		if home_err != "" {
+			root = strings.clone("/")
+		}
 	}
 
 	pipe_fds: [2]posix.FD
@@ -862,18 +984,26 @@ main :: proc() {
 	scan := Scan {
 		root = root,
 	}
+	sub: Scan // a folder under the root, counted on its own; its root is set on each s
 	if ms, ms_ok := strconv.parse_int(os.get_env("ZMON_SCAN_DELAY_MS", context.temp_allocator)); ms_ok && ms > 0 {
 		scan.delay = time.Duration(ms) * time.Millisecond
+		sub.delay = scan.delay
 	}
 
 	app := App {
 		live = !demo,
 		scan = &scan,
+		sub = &sub,
 		scan_on = scan_on,
 		layout = layout,
 		home = os.get_env("HOME", context.allocator),
+		start_ms = unix_ms(),
 	}
 	app.psq.fd = -1
+	app.reveal.fd = -1
+	if ms, ok := strconv.parse_int(os.get_env("ZMON_FILES_DELAY_MS", context.temp_allocator)); ok && ms > 0 {
+		app.files.delay = time.Duration(ms) * time.Millisecond // test hook: a slow listing
+	}
 	app.my_uid = u32(posix.getuid())
 	insp_delay: time.Duration
 	if ms, ok := strconv.parse_int(os.get_env("ZMON_INSPECT_DELAY_MS", context.temp_allocator)); ok && ms > 0 {
@@ -896,6 +1026,8 @@ main :: proc() {
 		collector_init(&app.col)
 		app.tree.flat = true // memory-first list; the first update selects its top row
 		sample_procs(&app)
+		volume_read(&app.vol, root)
+		cache_load(&app.cache, root) // the last complete count shows until s
 		app.next_sample = time.tick_add(time.tick_now(), SAMPLE_INTERVAL)
 	} else {
 		app.procs = DEMO_PROCS[:]
@@ -951,16 +1083,37 @@ main :: proc() {
 		nc.init_pair(c.short(Pair.Hot_S), nc.COLOR_RED, band)
 		nc.init_pair(c.short(Pair.Mem_S), nc.COLOR_BLUE, band)
 		nc.init_pair(c.short(Pair.Faint_S), faint, band)
+		nc.init_pair(c.short(Pair.Busy_S), nc.COLOR_CYAN, band)
+		dk, cnt := c.short(nc.COLOR_CYAN), c.short(nc.COLOR_YELLOW)
+		if app.track {
+			dk, cnt = 109, 180 // xterm-256 slate blue and tan
+		}
+		nc.init_pair(c.short(Pair.Disk), dk, -1)
+		nc.init_pair(c.short(Pair.Disk_T), dk, track_bg)
+		nc.init_pair(c.short(Pair.Count), cnt, -1)
+		nc.init_pair(c.short(Pair.Count_S), cnt, band)
 		app.colors = true
 	}
 
 	run(&app, pipe_fds[0])
 
-	scan_stop(&scan) // q or a signal mid-scan: cancel, then join the workers
+	scan_destroy(&scan) // q or a signal mid-scan: cancel, then join the workers
+	scan_destroy(&sub)
+	delete(sub.root)
+	for n in app.sub_names {
+		delete(n)
+	}
+	delete(app.sub_names)
+	cache_free(&app.merged)
 	ps_destroy(&app.psq) // a running ps query is killed and reaped
 	end_destroy(&app) // and a running app helper
 	inspector_quit(&app)
 	user_names_destroy(&app.users)
+	volume_destroy(&app.vol)
+	cache_free(&app.cache)
+	files_destroy(&app.files)
+	child_kill(&app.reveal)
+	delete(app.disk_levels)
 	restore_terminal()
 	if quit_signal != .NONE {
 		os.exit(128 + int(quit_signal))

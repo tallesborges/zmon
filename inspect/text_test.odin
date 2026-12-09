@@ -43,6 +43,38 @@ test_wrap_soft :: proc(tt: ^testing.T) {
 	for l in out {
 		testing.expect(tt, runes(l) <= 10)
 	}
+	clear(&out)
+	wrap_soft(": zqx-abcdef /zqx/dir/file.txt", 18, &out, " ") // spaces only: a path stays whole
+	testing.expect_value(tt, len(out), 2)
+	testing.expect_value(tt, out[0], ": zqx-abcdef ")
+	testing.expect_value(tt, out[1], "/zqx/dir/file.txt")
+}
+
+@(test)
+test_shell_script :: proc(tt: ^testing.T) {
+	Case :: struct {
+		args:          []string,
+		exe:           string,
+		flag, script:  int,
+		ok:            bool,
+	}
+	cases := []Case {
+		{{"/bin/sh", "-c", ": zqx-a; : zqx-b"}, "/bin/bash", 1, 2, true},
+		{{"bash", "-lc", ": zqx-a", "zqx-name", "zqx-arg"}, "", 1, 2, true},
+		{{"-zsh", "-c", ": zqx-a"}, "", 1, 2, true}, // a login shell's argv[0]
+		{{"bash", "--norc", "-o", "pipefail", "-c", ": zqx-a"}, "", 4, 5, true},
+		{{"sh", "-c", "--", ": zqx-a"}, "", 1, 3, true},
+		{{"zqx-alias", "-c", ": zqx-a"}, "/bin/zsh", 1, 2, true}, // renamed: the executable says shell
+		{{"sh", "zqx-script.sh"}, "", 0, 0, false}, // a script file
+		{{"sh", "-e"}, "", 0, 0, false},
+		{{"sh", "-c"}, "", 0, 0, false}, // no script
+		{{"zqx-tool", "-c", ": zqx-a"}, "/opt/zqx-tool", 0, 0, false}, // not a shell
+		{{}, "/bin/sh", 0, 0, false},
+	}
+	for c, n in cases {
+		flag, script, ok := shell_script(c.args, c.exe)
+		testing.expectf(tt, ok == c.ok && (!ok || (flag == c.flag && script == c.script)), "case %d: %v %d %d", n, ok, flag, script)
+	}
 }
 
 @(test)

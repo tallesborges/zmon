@@ -156,17 +156,20 @@ fmt_age :: proc(us: i64, long := false) -> string {
 	return fmt.tprintf("%ds", s)
 }
 
-// Live process tree: optional header, rows, and a detail line for the selection.
-draw_tree :: proc(app: ^App, y, h, cols: int) {
+// Live process tree: optional header, rows, and (with detail) a detail line for the
+// selection, in w columns from x0. pad: blank columns kept at the right (inside a frame);
+// the selected row's band still spans w.
+draw_tree :: proc(app: ^App, y, h, w: int, x0 := 0, pad := 0, detail := true) {
 	t := &app.tree
 	if h <= 0 {
 		return
 	}
+	cols := w - pad
 	if !app.procs_ok && len(t.rows) == 0 {
-		put(app, y, 0, "process list unavailable", cols, nc.A_DIM)
+		put(app, y, x0, "process list unavailable", cols, nc.A_DIM)
 		return
 	}
-	has_detail, has_header := h >= 2, h >= 4
+	has_detail, has_header := detail && h >= 2, h >= 4
 	visible := h - int(has_detail) - int(has_header)
 	app.tree_h = visible
 
@@ -204,7 +207,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
 		mem_h := t.sort == .Mem ? fmt.tprintf("%s %s", mem_name, app.g.down) : mem_name
 		hdr := strings.concatenate({" ", fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit("", bar_w), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
-		put(app, row_y, 0, hdr, cols, nc.A_BOLD)
+		put(app, row_y, x0, hdr, cols, nc.A_BOLD)
 		row_y += 1
 	}
 
@@ -231,8 +234,8 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 		if sel {
 			// A quiet band (256 colors) and the cursor mark in the gutter, so the row
 			// stays clear without color too.
-			put(app, yy, 0, strings.repeat(" ", cols, context.temp_allocator), cols, attr_of(app, .Sel))
-			put(app, yy, 0, app.g.cursor, 1, attr_of(app, .Mem_S) | nc.A_BOLD)
+			put(app, yy, x0, strings.repeat(" ", w, context.temp_allocator), w, attr_of(app, .Sel))
+			put(app, yy, x0, app.g.cursor, 1, attr_of(app, .Mem_S) | nc.A_BOLD)
 		}
 		label: string
 		if t.flat {
@@ -245,7 +248,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 			indent := strings.repeat(" ", min(r.depth * step, name_w / 2), context.temp_allocator)
 			label = fit(strings.concatenate({indent, marker, " ", ptree.name(p)}, context.temp_allocator), name_w)
 		}
-		x := GUTTER_W
+		x := x0 + GUTTER_W
 		put(app, yy, x, label, name_w, cell(app, .None, sel))
 		x += name_w
 		if pid_w > 0 {
@@ -288,11 +291,18 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	if !has_detail {
 		return
 	}
-	dy := y + h - 1
-	i, ok := ptree.selected(t)
-	if !ok {
-		put(app, dy, 0, "no process selected", cols, nc.A_DIM)
-		return
+	text, ok := detail_text(app)
+	put(app, y + h - 1, x0, text, cols, ok ? nc.A_BOLD : nc.A_DIM)
+}
+
+// The selected process in one line, most useful first so a narrow pane cuts the least
+// useful part: "pid 123 · up 2d04h · 0 children · ppid 99 · user someone"; the tree adds
+// self, desc, and tree memory. ok = false: nothing is selected.
+detail_text :: proc(app: ^App) -> (text: string, ok: bool) {
+	t := &app.tree
+	i, sel := ptree.selected(t)
+	if !sel {
+		return "no process selected", false
 	}
 	p := &t.procs[i]
 	k := ptree.kid_count(t, i)
@@ -311,7 +321,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 			tree = fmt.tprintf("%s %s %d of %d unread", tree, d, u, all.n)
 		}
 	}
-	text := fmt.tprintf("pid %d %s up %s%s %s %d %s %s ppid %d %s user %s", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), tree, d, k, k == 1 ? "child" : "children", d, p.ppid, d, user_name(&app.users, p.uid))
+	text = fmt.tprintf("pid %d %s up %s%s %s %d %s %s ppid %d %s user %s", p.key.pid, d, fmt_age(t.now_us - p.key.start_us, long = true), tree, d, k, k == 1 ? "child" : "children", d, p.ppid, d, user_name(&app.users, p.uid))
 	switch {
 	case p.ps:
 		text = fmt.tprintf("%s %s via ps: MEM is RSS, CPU over 5 s", text, d)
@@ -323,7 +333,7 @@ draw_tree :: proc(app: ^App, y, h, cols: int) {
 	if !app.procs_ok {
 		text = fmt.tprintf("%s %s stale: read failed", text, d)
 	}
-	put(app, dy, 0, text, cols, nc.A_BOLD)
+	return text, true
 }
 
 // Search prompt on the footer row: "/query_  12 matches  enter show  esc cancel".

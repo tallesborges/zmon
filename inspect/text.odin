@@ -108,9 +108,57 @@ from_app :: proc(path: string) -> string {
 	return strings.concatenate({app_of(path), path[i + 4:]}, context.temp_allocator)
 }
 
-// Splits s into lines of at most w runes, at a space, "/" or "," in the last part of the
-// line when there is one (the break character stays on the first line), else at w.
-wrap_soft :: proc(s: string, width: int, out: ^[dynamic]string) {
+SHELLS :: [?]string{"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "csh", "tcsh"}
+
+is_shell :: proc(path: string) -> bool {
+	name := strings.trim_left(base_name(path), "-") // "-bash": a login shell
+	for s in SHELLS {
+		if name == s {
+			return true
+		}
+	}
+	return false
+}
+
+// For a shell given its script with -c ("sh -c 'script' ...", "bash -lc 'script'",
+// "bash --norc -o pipefail -c 'script'"): the index of the -c option and of the script.
+// args[0] or exe must name a shell. ok is false for anything else, such as a script file.
+shell_script :: proc(args: []string, exe: string) -> (flag, script: int, ok: bool) {
+	if len(args) == 0 || !(is_shell(args[0]) || is_shell(exe)) {
+		return
+	}
+	flag = -1
+	for k := 1; k < len(args); k += 1 {
+		a := args[k]
+		switch {
+		case a == "--":
+			if flag > 0 && k + 1 < len(args) {
+				return flag, k + 1, true
+			}
+			return
+		case strings.has_prefix(a, "--"):
+		// a long option: --norc, --login
+		case len(a) > 1 && (a[0] == '-' || a[0] == '+'):
+			if a[0] == '-' && strings.index_byte(a, 'c') >= 0 {
+				flag = k
+			}
+			if strings.index_any(a[1:], "oO") >= 0 {
+				k += 1 // -o pipefail: the option's value
+			}
+		case:
+			if flag > 0 {
+				return flag, k, true
+			}
+			return
+		}
+	}
+	return
+}
+
+// Splits s into lines of at most w runes, at one of `breaks` (a space, "/" or "," by
+// default) in the last part of the line when there is one (the break character stays on
+// the first line), else at w. Joined again, the lines are s.
+wrap_soft :: proc(s: string, width: int, out: ^[dynamic]string, breaks := " /,") {
 	w := max(width, 1)
 	rest := s
 	for runes(rest) > w {
@@ -119,7 +167,7 @@ wrap_soft :: proc(s: string, width: int, out: ^[dynamic]string) {
 		k := 0
 		lo := w * 45 / 100
 		for r, i in line {
-			if k >= lo && (r == ' ' || r == '/' || r == ',') {
+			if k >= lo && strings.contains_rune(breaks, r) {
 				cut_at = i + 1
 			}
 			k += 1
