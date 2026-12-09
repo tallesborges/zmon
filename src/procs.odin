@@ -5,6 +5,7 @@ import "core:c"
 import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 
 import "../endproc"
 import "../ptree"
@@ -49,12 +50,15 @@ BSD_NAME :: 64 // pbi_name, [32]u8
 BSD_START_SEC :: 120 // pbi_start_tvsec, u64
 BSD_START_USEC :: 128 // pbi_start_tvusec, u64
 
-// struct rusage_info_v0 (<sys/resource.h>). Times are in mach absolute time units.
-RUSAGE_INFO_V0 :: 0
-RUSAGE_V0_SIZE :: 96
+// struct rusage_info_v4 (<sys/resource.h>), the first with ri_runnable_time. Times are
+// in mach absolute time units. Offsets checked with offsetof on macOS 26.
+RUSAGE_INFO_V4 :: 4
+RUSAGE_V4_SIZE :: 296
 RU_USER :: 16
 RU_SYSTEM :: 24
 RU_FOOTPRINT :: 72
+// ri_diskio_bytesread and ri_diskio_byteswritten: RU_DISK_READ, RU_DISK_WRITTEN (inspector.odin)
+RU_RUNNABLE :: 288 // ri_runnable_time: ready to run, on a core or waiting for one
 
 Collector :: struct {
 	buf:   [dynamic]u8, // reused sysctl buffer
@@ -121,6 +125,9 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 			ppid   = load(i32, k, KI_PPID),
 			cpu_ns = ptree.UNKNOWN,
 			mem    = ptree.UNKNOWN,
+			run_ns = ptree.UNKNOWN,
+			rd     = ptree.UNKNOWN,
+			wr     = ptree.UNKNOWN,
 			uid    = load(u32, k, KI_EUID),
 		}
 		ptree.set_name(&p, cstr(k[KI_COMM:KI_COMM + 17]))
@@ -130,7 +137,7 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 	return true
 }
 
-// Long name, CPU time, and memory, only when libproc answers for the same process (same
+// Long name, CPU time, memory, runnable time, and disk bytes, only when libproc answers for the same process (same
 // start time, so not a new process that reused the PID). A refusal (EPERM) marks the
 // process denied, for the ps fallback; an exit race (ESRCH) or a start time mismatch
 // does not.
@@ -147,14 +154,20 @@ add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	if long := cstr(bsd[BSD_NAME:BSD_NAME + 32]); long != "" {
 		ptree.set_name(p, long)
 	}
-	ru: [RUSAGE_V0_SIZE]u8
-	if proc_pid_rusage(c.int(p.key.pid), RUSAGE_INFO_V0, &ru) != 0 {
+	ru: [RUSAGE_V4_SIZE]u8
+	if proc_pid_rusage(c.int(p.key.pid), RUSAGE_INFO_V4, &ru) != 0 {
 		p.denied = posix.errno() == .EPERM
 		return
 	}
-	ticks := load(u64, ru[:], RU_USER) + load(u64, ru[:], RU_SYSTEM)
-	p.cpu_ns = i64(ticks / col.denom * col.numer + ticks % col.denom * col.numer / col.denom)
+	p.read_ns = i64(time.tick_now()._nsec)
+	to_ns :: proc(col: ^Collector, ticks: u64) -> i64 {
+		return i64(ticks / col.denom * col.numer + ticks % col.denom * col.numer / col.denom)
+	}
+	p.cpu_ns = to_ns(col, load(u64, ru[:], RU_USER) + load(u64, ru[:], RU_SYSTEM))
+	p.run_ns = to_ns(col, load(u64, ru[:], RU_RUNNABLE))
 	p.mem = i64(load(u64, ru[:], RU_FOOTPRINT))
+	p.rd = i64(load(u64, ru[:], RU_DISK_READ))
+	p.wr = i64(load(u64, ru[:], RU_DISK_WRITTEN))
 }
 
 // A fresh reading of one process for the end-process checks and the inspector:

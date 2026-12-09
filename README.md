@@ -81,14 +81,34 @@ act as commands.
 
 | Part | Live mode (default) | `--demo` |
 |------|---------------------|----------|
-| CPU | live: whole-system busy share, 1 s samples, 60 s window | fixture |
+| CPU | live: whole-system busy share and the E-core and P-core shares, 1 s samples, 60 s window | fixture |
 | MEM and swap | live: "Memory Used" as % of `hw.memsize`, GiB, swap history | fixture, % of a 16 GiB total |
 | Process tree | live, refreshed every 1 s | not shown (flat fixture table instead) |
-| Disk | free space: statfs on the scan root's volume, every 5 s; folder sizes on `s` | not shown |
+| Disk | free space: statfs on the scan root's volume, every 5 s; folder sizes on `s`; the internal disk's activity, every 1 s | not shown |
+| Wait and disk per process | live, from the same per-process read as CPU time, every 1 s | not shown |
 | Folder scan | Disk view, on `s`; `--scan` also shows the `SCAN` line | hidden; `--scan` shows it |
 
 - CPU: `host_statistics(HOST_CPU_LOAD_INFO)`. The share of non-idle ticks between two
   readings, so the first value appears after 1 s.
+- E and P: the same share per core cluster, from the per-core ticks
+  (`host_processor_info(PROCESSOR_CPU_LOAD_INFO)`), grouped by each CPU's
+  `cluster-type` (`E` or `P`) and `logical-cpu-id` in `IODeviceTree:/cpus`, read once
+  at start. Background-priority work runs only on E-cores, so `E 100%` can show while
+  the total is low. Not shown when the map cannot be read or a Mac has one cluster type.
+- Disk activity (`DISK io`): the `Statistics` of `disk0`'s `IOBlockStorageDriver`
+  (IOKit, no privileges), the internal SSD: read and write MB/s (10^6 bytes), the
+  average time per read in the last second (`read 0.15 ms`; `no reads` when there were
+  none), and busy: the read and write time of the operations in the second, as a share
+  of the second. Operations overlap, so busy can pass 100%. It is the whole disk; it
+  does not say which process caused it, and it cannot see throttled I/O.
+- Wait and disk per process: `proc_pid_rusage(RUSAGE_INFO_V4)`, the same call that
+  gives CPU time and memory. `WAIT/s` is the time per second the process was ready to
+  run but had no core: the change in `ri_runnable_time` (which includes the time on a
+  core) less the change in CPU time. Several threads can wait at once, so it can pass
+  1 s. `READ/s` and `WRITE/s` are `ri_diskio_bytesread` and `ri_diskio_byteswritten`
+  per second, in MB (10^6 bytes). Each rate uses that process's own two reading times.
+  macOS only answers for your own processes: another user's or root's (`mds_stores`,
+  `WindowServer`, `kernel_task`) show `·`, and the ps fallback has no such values.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
   compressor pages) x page size, from `host_statistics64(HOST_VM_INFO64)`. File cache
   does not count. Shown as a percent of `hw.memsize` and as GiB used of total.
@@ -102,7 +122,9 @@ act as commands.
   before 60 s of history, the left part is empty. A value above 0 shows at least one
   dot; a sample that could not be read shows a dim `?`.
 - Colors: CPU is green, yellow at 50% or more, red at 75% or more (each cell by its
-  higher value). Memory is blue, swap magenta. List CPU cells use the same colors.
+  higher value); E and P use the same. Memory is blue, swap magenta. List CPU cells use
+  the same colors. Disk busy: green, yellow from 60%, red from 100%. `WAIT/s`: yellow
+  from 100 ms, red from 500 ms. MB/s (list and `DISK io`): yellow from 10, red from 100.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
 
@@ -117,27 +139,35 @@ saved.
 
 - Live tiles are boxed: each tile a titled frame (`╭─ CPU ───── peak 44% ─╮`), the label
   in the top border and the context at its right (left out when it does not fit), the
-  number, the second context, and the line inside: 6 rows from 80 columns, 4 boxes side
-  by side; below, 2x2 boxes titled `CPU 38%`, 8 rows. The boxes are used only when the
-  view below keeps 4 rows more than its minimum; a shorter pane gets the bare tiles
-  below, then the ticker.
-- tiles: CPU, MEM, swap, and (live) DISK, each with a large number (a 3x5 dot font in
-  half blocks, 3 rows), its context (`peak 81%`, `9.4 of 16G` and `+1.4G/60s`, `peak
-  1.2G` and `of 2G`, or `none in 60 s`; `DISK free` and `of 926G`), and one row under
-  it: the CPU history as a braille line (0-100%), the MEM share as a meter whose end is
-  100%, the swap history on its GiB scale, and the share of the volume that is not free
-  as a meter. 5 rows. A context that does not fit its tile is left out.
-  - Live, below 80 columns the four tiles sit 2x2, 2 rows each: `CPU 38%  pk 44% │MEM
-    68%  21.8/32G`, then the line or meter.
+  number, the second context, and the line inside: 6 rows from 135 columns, 5 boxes side
+  by side. From 90 columns, 5 compact boxes of 4 rows titled `CPU 38%`, with a short
+  context (`E 100% · P 6%`, `24.2/32G`, `free/926G`, `R 4.4 W 2.1M/s`) and the line;
+  below, the compact boxes 3 per row (8 rows; 2 per row, 12 rows, below 48 columns). The
+  boxes are used only when the view below keeps 4 rows more than its minimum; a shorter
+  pane gets the bare tiles below, then the ticker.
+- tiles: CPU, MEM, swap, and (live) DISK free and DISK io, each with a large number (a
+  3x5 dot font in half blocks, 3 rows), its context (`peak 81%`, `9.4 of 16G` and
+  `+1.4G/60s`, `peak 1.2G` and `of 2G`, or `none in 60 s`; `DISK free` and `of 926G`;
+  `DISK io` and `read 0.15 ms`), and one row under it: the CPU history as a braille line
+  (0-100%), the MEM share as a meter whose end is 100%, the swap history on its GiB
+  scale, the share of the volume that is not free as a meter, and the disk busy history
+  (0-200%). Beside the CPU number, `E 100%` and `P 6%` (with a small bar per core when
+  the tile is wide enough); beside the busy number, `R` and `W` MB/s. 5 rows. A context
+  that does not fit its tile is left out.
+  - Live, below 135 columns the five tiles are small, 2 rows each: `CPU 38%  E100 P6
+    │MEM 68%  21.8/32G`, then the line or meter; 5 across from 90 columns, else 3 (from
+    48) or 2 per row.
   - `--demo` has no DISK tile; below 54 columns its three tiles stack, 3 rows each, with
     the number on the left.
 - ticker: everything on one line, like a status bar: `CPU 22% ⣀⣄⣶ pk 81% │ MEM 59%
-  ███··· 9.4/16G │ swap 600M ⣀⣤`, live with `│ disk 65G free` at the end. Two rows
+  ███··· 9.4/16G │ swap 600M ⣀⣤`, live with `E100 P6` before the peak when it fits and
+  `│ disk 65G free io 6%` at the end. Two rows
   below 96 columns, three below 50; the disk part ends the last row.
 - Live, on Disk, the inspector, search, and a bare list, the view rule follows the band:
   `━━ 1 processes ━━━━  ── 2 disk ──`. The current view is heavy and bold, the other
-  light and faint, the keys cyan. With wide tiles the processes part spans the CPU,
-  MEM, and swap tiles and the disk part the DISK tile; otherwise they split the width.
+  light and faint, the keys cyan. With 5 tiles across the processes part spans the CPU,
+  MEM, and swap tiles and the disk part the two DISK tiles; otherwise they split the
+  width.
   On the framed process list the views are in the frame's top border instead.
 - The lines and meters sit on a gray track (xterm-256 color 236) when the terminal has
   256 colors; otherwise the meter's empty part is dim dots. Unknown values are `-`.
@@ -501,19 +531,21 @@ other key cancel, and nothing is sent.
 Layout (P3 with a Selected panel), live:
 
 ```
-╭─ CPU ───── peak 44% ─╮╭─ MEM ── 21.8 of 32G ─╮╭─ swap  none in 60 s ─╮╭─ DISK free  of 926G ─╮
-│ ▀▀█ █▀█ ▀ █          ││ █▀▀ █▀█ ▀ █          ││ █▀█                  ││ ▀▀█ █▀█ ▀▀█ █▀▀      │
+╭─ CPU ───────── peak 44% ─╮╭─ MEM ────── 21.8 of 32G ─╮╭─ swap ──── none in 60 s ─╮╭─ DISK free ──── of 926G ─╮╭─ DISK io ─ read 0.15 ms ─╮
+│ ▀▀█ █▀▀ ▀ █  E 100%      ││ █▀▀ █▀█ ▀ █              ││ █▀█                      ││ ▀▀█ █▀█ ▀▀█ █▀▀          ││ █▀▀ ▀ █ R   4.4          │
+│ ▀▀█ ▀▀█ ▄▀   P   6%      ││ …                        ││ …                        ││ …                        ││ █▀█ ▄▀  W   2.1          │
   …
-╰──────────────────────╯╰──────────────────────╯╰──────────────────────╯╰──────────────────────╯
-╭─ 1 Processes   2 Disk ─────────────────────────────────────────────────────── 842 processes ─╮
-│ PROCESS                                          PID USER      CPU%  MEM ↓                UP │
-│▌node                                           27831 someone    1.9   147M █████████▎     2d │
+╰──────────────────────────╯╰──────────────────────────╯╰──────────────────────────╯╰──────────────────────────╯╰──────────────────────────╯
+╭─ 1 Processes   2 Disk ─────────────────────────────────────────────────────────────────────────────────────────────────── 842 processes ─╮
+│ PROCESS                                                               PID USER     CPU ↓ WAIT/s READ/s WRITE/s    MEM                 UP │
+│▌node                                                                27831 someone    1.9  704ms   8.2M    0.2M   147M █████████▎      2d │
+│ mds_stores                                                            512 _mds_sto   9.1      ·      ·       · R 340M ██▏             2d │
   …
-╰──────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ node  pid 27831 ──────────────────────────────────────────────────────────────── i inspect ─╮
-│ cpu 1.9%   mem 147M   up 2d 04h   user someone (you)   0 children   ppid 27790               │
-│ in zsh ‹ login ‹ zmux ‹ launchd      self 147M · desc none · tree 147M                       │
-╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ node  pid 27831 ──────────────────────────────────────────────────────────────────────────────────────────────────────────── i inspect ─╮
+│ cpu 1.9%   wait 704 ms/s   disk R 8.2 · W 0.2 MB/s   mem 147M   up 2d 04h   user someone (you)   0 children   ppid 27790                 │
+│ in zsh ‹ login ‹ zmux ‹ launchd                                                                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
 - The list or tree sits in a frame: the views (`1 Processes   2 Disk`, the current one
@@ -521,13 +553,17 @@ Layout (P3 with a Selected panel), live:
   below 60 columns). The view rule is not drawn above it.
 - Selected panel, under the frame: the highlighted row's process, following every move
   in the list and the tree. Title: its name and PID, `i inspect` at the right. Rows: `cpu`
-  (in the CPU colors; `-` unknown), `mem` (bold blue footprint, `R 230M` RSS from the ps
-  fallback with a dim R, `-` unknown), `up`, `user` (`(you)`), children, `ppid`; then a
-  note when there is one (`via ps: MEM is RSS, CPU over 5 s`, `metrics: no access`,
-  `stale: read failed`), its parents nearest first (`in zsh ‹ login ‹ …`, up to 4), and
-  in the tree `self · desc · tree` with the same notes as the detail line. From 80
-  columns it takes 2 rows inside; narrower, 3 (4 in the tree): `cpu mem up`, `user ·
-  children · ppid`, the note and the parents, then the tree memory. A row too long is
+  (in the CPU colors; `-` unknown), `wait` (`704 ms/s`) and `disk` (`R 8.2 · W 0.2
+  MB/s`), `·` for a process macOS does not let you read and `-` before its second
+  reading, `mem` (bold blue footprint, `R 230M` RSS from the ps fallback with a dim R,
+  `-` unknown), `up`, `user` (`(you)`), children, `ppid`; then a note when there is one
+  (`via ps: MEM is RSS, CPU over 5 s`, `metrics: no access`, `stale: read failed`, and
+  `wait, disk: no access (_mds_stores)` with the owner's name), its parents nearest
+  first (`in zsh ‹ login ‹ …`, up to 4), and in the tree `self · desc · tree` with the
+  same notes as the detail line. From 80 columns it takes 2 rows inside (when the first
+  row does not fit, `user`, children, and `ppid` start the second, and the tree memory
+  comes before the parents); narrower, 3 (4 in the tree): `cpu mem up wait disk`, `user
+  · children · ppid`, the note and the parents, then the tree memory. A row too long is
   cut with `…`. Nothing in it is new data; it replaces the detail line.
 - Short panes: the panel shows only when the frame keeps 6 rows (2 borders, the header,
   3 processes). Without it, the detail line moves into the frame's bottom border
@@ -573,13 +609,14 @@ Layout (P3 with a Selected panel), live:
   where it can.
 - Search `enter` selects the process in the current view: in the list it moves to its
   row; in the tree its ancestors expand.
-- Rows: a 1-column gutter, the name, PID and USER, CPU%, MEM, a memory bar, UP:
+- Rows: a 1-column gutter, the name, PID and USER, CPU%, WAIT/s, READ/s, WRITE/s, MEM, a
+  memory bar, UP:
 
   ```
-   PROCESS                         PID USER      CPU%  MEM ↓                 UP
-  ▌Brave Origin Helper (Aperitif) 1005 someone     14   1.2G ████████████    3h
-   OrbStack Helper                1139 someone    0.4   676M ██████▌         3h
-   WindowServer                    408 _windows    47 R 230M ██▎             6d
+   PROCESS                    PID USER      CPU% WAIT/s READ/s WRITE/s  MEM ↓                 UP
+  ▌Brave Origin Helper (Ape  1005 someone     14    6ms      0       0   1.2G ████████████    3h
+   OrbStack Helper           1139 someone    0.4   28ms   0.5M     36M   676M ██████▌         3h
+   WindowServer               408 _windows    47      ·      ·       · R 230M ██▎             6d
   ```
 
 - Selection: a quiet band (256-color gray 237) across the row, bold text, and a blue
@@ -598,13 +635,18 @@ Layout (P3 with a Selected panel), live:
   USER.
 - PID and USER (the effective owner; names looked up once per UID with `getpwuid_r`,
   the number when there is no name; cut to 8 characters, other users dimmed) follow the
-  name. As the pane narrows, USER goes first (below about 60 columns in the list), then
-  PID (below about 30, or 33 in the frame). Both are in the Selected panel (or the
+  name, and WAIT/s, READ/s, WRITE/s follow CPU%. As the pane narrows, USER goes first
+  (below about 74 columns in the list), then those three (below about 65), then PID
+  (below about 30, or 33 in the frame). Both are in the Selected panel (or the
   detail line: `pid 1 · … · user root`) and in the inspector. The frame takes 3 columns
   (2 borders and a blank one at the right), so each step comes 3 columns sooner.
-- Columns: CPU% (percent of one core, like `top`; can pass 100), MEM (physical
-  footprint, as Activity Monitor's Memory column), UP (time since start). Below 40
-  columns UP is dropped; the Selected panel or detail line still has it.
+- Columns: CPU% (percent of one core, like `top`; can pass 100), WAIT/s (`0`, `4ms`,
+  `709ms`, `1.2s`: time ready to run with no free core, per second; yellow from 100 ms,
+  red from 500 ms), READ/s and WRITE/s (disk MB per second, `0.4M`, `36M`; yellow from
+  10, red from 100), MEM (physical footprint, as Activity Monitor's Memory column), UP
+  (time since start). `·` in the three: macOS does not let you read that process
+  (another user's or root's); `-`: no second reading yet. They are not sort keys. Below
+  40 columns UP is dropped; the Selected panel or detail line still has it.
 - The bottom line shows the selection: `pid · up · children · ppid · user`, plus `via ps: MEM
   is RSS, CPU over 5 s` for a process read by the ps fallback, or `metrics: no access`
   when CPU and memory cannot be read (`no access (ps failed)` when the last ps query
@@ -777,15 +819,19 @@ siblings holding until the rerank.
 18x5 and back), `q` and `ctrl-c` exit with the termios restored, the C-locale fallback,
 and that the curses symbols bind to Homebrew `libncursesw` 6.6; plain `--demo` showing
 the tiles (`22%`, `59%`, `600M`) and the ticker fallback at 40x12. On the live screen
-(plain `zmon`): the four boxed tiles on row 0 (no title line) and the list frame under
-them with the views and the process count, no demo data, no scan row, `s` starting no hidden scan thread,
-CPU and its peak in 0..100, MEM total equal to
+(plain `zmon`, 140 columns): the five boxed tiles on row 0 (no title line) and the list
+frame under them with the views and the process count, no demo data, no scan row, `s`
+starting no hidden scan thread, CPU and its peak in 0..100, the E and P shares in
+0..100 that, weighted by `hw.perflevelN.logicalcpu`, give the total within 3 points,
+`DISK io` with a busy percent, `read N.NN ms` or `no reads`, and R and W MB/s, the
+`WAIT/s READ/s WRITE/s` header between CPU and MEM, MEM total equal to
 `hw.memsize`, MEM used within 1 GiB of an independent `vm_stat` reading, MEM % equal to
 used / total and within 3 points of `vm_stat`, the meter filled to the percent, swap
 equal to `sysctl vm.swapusage`, its scale equal to the swap file size in whole GiB, the
-CPU line growing from the right, the 2x2 boxes at 52x30, the bare 2x2 band and the list
-frame at 40x12, the bare list under the rule at 22 columns, and the 3-row ticker with
-its disk part and the list frame at 40x10. Sort and view, with
+CPU line growing from the right, the 5 compact boxes with `E N% · P N%` at 90 columns,
+the compact boxes 3 per row at 60 and 2 per row at 44x34, the bare band 2 per row and
+the list frame at 40x14, the bare list under the rule at 22 columns, and the 3-row
+ticker with its disk part and the list frame at 40x10. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
 MEM column non-increasing with `-` last right after `m`, the top row selected (checked
 by its gutter mark), `c` giving `CPU ↓` with a non-increasing CPU column at once and
@@ -874,9 +920,10 @@ bottom edge, the pane filled), pairs side by side from 80 and stacked below, the
 age form, the tab row, the arguments, both paths in full, the cpu time split, the
 footer's short form, the Kinds bar and legend, middle-cut file names that keep the file
 name, and an empty network view. Columns: PID and USER on every visible row matching
-`ps`, `root` for launchd (`user root` in the panel), the WindowServer user, and which
-columns remain at 100, 60, 40, 33, 30, and 24 columns (the frame takes 3 from 30) and in
-the tree at 60.
+`ps`, `root` for launchd (`user root` in the panel) with `·` in WAIT/s, READ/s, and
+WRITE/s and `wait, disk: no access (root)` in the panel, the WindowServer user, and
+which columns remain at 100, 80, 60, 40, 33, 30, and 24 columns (the frame takes 3
+from 30) and in the tree at 90.
 
 Details panels, on disposable processes with synthetic arguments: `/bin/sh -c` with a
 580-character script and two more arguments, and the fixture started with `exec -a` under
@@ -970,13 +1017,15 @@ saying `this folder is gone` with nothing changed; a folder on the path replaced
 symlink refused with no count started.
 
 Process list frame and Selected panel, in `pty_zmon.py`, on the test shell's `/bin/sleep`
-child: the frame's views and process count (within 5% or 20 of `ps -ax`), the boxed
-tiles above it with no view rule, the panel's name, PID, and `i inspect`, `cpu`, `mem`,
+child: the frame's views and process count (within 5% or 20 of `ps -ax`), the compact
+boxed tiles above it with no view rule, the panel's name, PID, and `i inspect`, `cpu`,
+`wait`, `disk`, `mem`,
 `up`, `user … (you)`, `0 children`, `ppid` = the runner shell, its parents (`in bash ‹`),
 no bare detail line; in an ANSI capture the name bold, `i` cyan, and footprint memory
 bold blue; `j` moving the panel to the highlighted row's PID; the tree adding `self ·
 desc none · tree`, `h` to the parent with `2 children` and its desc and tree memory; at
-44x34 the 2x2 boxes and a 3-row panel (4 in the tree) with every row fitting; at 104x14
+44x34 the compact boxes 2 per row and a 3-row panel (4 in the tree) with every row
+fitting; at 104x11
 no panel and the detail in the frame's bottom border; search with the rule and no frame;
 `i` from the panel's process with the rule above the inspector; `esc`, `2`, and `1`
 keeping the selection; and with `NO_COLOR` at 80 columns the boxes, frame, and panel
@@ -996,8 +1045,9 @@ rows `zqx-alpha/ 3.0M 2 files`, `zqx-beta/ ≥512.0K 1 file`, `files here 100.0K
 `1 unreadable`, `1 link or other entry not followed`, the compare line, the scan threads gone, the Counted title in color 180;
 `j` moving the selection; `1` keeping the selected process; `tab` back with the Disk
 selection kept; `esc`; `2` from the inspector's Files tab and `1` back to it with the
-rule above; at 80 columns four wide tiles and side-by-side panels, at 79, 60, and 44 the
-2x2 band and stacked panels, every panel whole once drawn at that width; `q` from Disk.
+rule above; at 80 columns compact boxes 3 per row and side-by-side panels, at 79 and 60
+the same boxes and stacked panels, at 44 the boxes 2 per row, every panel whole once
+drawn at that width; `q` from Disk.
 With `ZMON_SCAN_DELAY_MS=30` and 300 more files, at 72 columns with `NO_COLOR`: `so
 far` totals and the counting line, `x` leaving partial totals under all 304 files, the
 threads gone, and no color codes. With `--layout ticker`: the disk part within 1 GiB
@@ -1031,7 +1081,8 @@ tiles at 40 columns; the ticker at 100, 70, and 40 columns (1, 2, 3 rows); the C
 cells green, yellow, and red by value in an ANSI capture. Live: the tile numbers against
 `vm_stat` and `vm.swapusage`, `v` to the ticker with the disk part at its end and the
 rule under it, `v` keeping the selected process, the `v layout` hint, `v` as search
-text, `v` doing nothing in the inspector, the ticker and rule fallback at 10 rows,
+text, `v` doing nothing in the inspector, the bare small tiles at 100x10 and the ticker
+at 100x8,
 `--layout nope` and `--layout charts` exiting 2, and the usage naming `tiles|ticker`.
 
 Process list polish, in `pty_zmon.py`, live at 104 columns: one row with the `▌` mark,

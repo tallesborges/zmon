@@ -12,17 +12,20 @@ import "../disk"
 // layouts. tiles is the default; --layout ticker starts with the other, and v switches.
 // Both read the same histories, so switching keeps everything else as it is.
 //
-//   tiles (J): CPU, MEM, swap, and live also DISK (free space on the scan root's volume),
-//     each with a large number (a 3x5 dot font in half blocks, 3 rows), its context, and
-//     one row under it: the CPU and swap history as a braille line on a gray track, the
-//     MEM share and the disk's share not free as meters, swap on its own GiB scale (see
-//     swap_ceiling_gib). 5 rows. Narrower than TILES4_WIDE_MIN (live) the four tiles sit
-//     2x2, 2 rows each; narrower than TILES_WIDE_MIN (demo) the three stack, 3 rows each.
+//   tiles (J): CPU, MEM, swap, and live also DISK free (free space on the scan root's
+//     volume) and DISK io (the internal disk's activity), each with a large number (a 3x5
+//     dot font in half blocks, 3 rows), its context, and one row under it: the CPU, swap,
+//     and disk busy history as a braille line on a gray track, the MEM share and the
+//     disk's share not free as meters, swap on its own GiB scale (see swap_ceiling_gib).
+//     Live, the CPU tile shows the E-core and P-core shares beside its number. 5 rows.
+//     Narrower than TILES5_WIDE_MIN (live) the five tiles are small, 2 rows each;
+//     narrower than TILES_WIDE_MIN (demo) the three stack, 3 rows each.
 //   ticker (K): everything on one line (two below 96 columns, three below 50), like a
 //     status bar, so the process list gets the rows back.
 //
-// Live, tiles are boxed (P3): each tile a titled frame, 6 rows (4 boxes side by side) or
-// 8 (2x2 below TILES4_WIDE_MIN); a short pane falls back to the unboxed tiles, then the
+// Live, tiles are boxed (P3): each tile a titled frame, 6 rows (5 boxes side by side),
+// 4 (5 compact boxes, below TILES5_WIDE_MIN), or 8 or 12 (compact boxes 3 or 2 per row,
+// below TILES5_COMPACT_MIN); a short pane falls back to the unboxed tiles, then the
 // ticker. On Disk, the inspector, and search a rule under the band names the two views,
 // 1 processes and 2 disk; the current one is heavy. On the process list the views are
 // in the list's top border instead. If the pane is too short for a layout, the next
@@ -48,7 +51,9 @@ layout_of :: proc(name: string) -> (Layout, bool) {
 }
 
 TILES_WIDE_MIN :: 54
-TILES4_WIDE_MIN :: 80 // four tiles of 17 columns: "DISK free of 926G"
+TILES5_WIDE_MIN :: 135 // five boxes of 27: "100%" and "E 100%", "172%" and "R 670.5"
+TILES5_COMPACT_MIN :: 90 // five compact boxes of 18: "DISK io 172%", "R 28 W 670M/s"
+TILES_GRID3_MIN :: 48 // below TILES5_COMPACT_MIN: 3 boxes per row, 2 rows (else 2 per row)
 BOXED_SLACK :: 4
 TICKER_ONE_MIN :: 96
 TICKER_TWO_MIN :: 50
@@ -182,6 +187,10 @@ Band_Values :: struct {
 	swap_pk:  f64,
 	ceil_gib: int,
 	vol:      ^Volume,
+	split:    ^Cpu_Split,
+	dio:      ^Disk_Io,
+	busy:     []f64, // disk busy %, summed operation time over wall time (can pass 100)
+	busy_now: f64,
 }
 
 band_values :: proc(app: ^App) -> (v: Band_Values) {
@@ -220,7 +229,109 @@ band_values :: proc(app: ^App) -> (v: Band_Values) {
 	}
 	v.ceil_gib = swap_ceiling_gib(app.swap_total, v.swap_pk)
 	v.vol = &app.vol
+	v.split = &app.split
+	v.dio = &app.dio
+	v.busy = samples(&app.dio.busy)
+	v.busy_now = len(v.busy) > 0 ? v.busy[len(v.busy) - 1] : -1
 	return
+}
+
+// Disk busy: green, yellow from 60%, red from 100% (operations overlap: more than one at
+// a time on average).
+busy_pair :: proc(v: f64) -> Pair {
+	switch {
+	case v >= 100:
+		return .Hot
+	case v >= 60:
+		return .Warn
+	}
+	return .Ok
+}
+
+// MB/s in a tile: "4.4", "670.5", "1234".
+@(private = "file")
+fmt_mbs :: proc(v: f64) -> string {
+	switch {
+	case v < 0:
+		return "-"
+	case v < 999.95:
+		return fmt.tprintf("%.1f", v)
+	}
+	return fmt.tprintf("%.0f", v)
+}
+
+// MB/s in a compact tile: "4.4", "28", "670".
+@(private = "file")
+fmt_mbs_short :: proc(v: f64) -> string {
+	switch {
+	case v < 0:
+		return "-"
+	case v == 0:
+		return "0"
+	case v < 9.95:
+		return fmt.tprintf("%.1f", v)
+	}
+	return fmt.tprintf("%.0f", v)
+}
+
+// Per-process and per-disk throughput: yellow from 10 MB/s, red from 100 MB/s.
+io_pair :: proc(mbs: f64) -> Pair {
+	switch {
+	case mbs >= 100:
+		return .Hot
+	case mbs >= 10:
+		return .Warn
+	}
+	return .None
+}
+
+// "E 100% · P 6%" (or "E100 P6" with short), "" when the split is not known.
+ep_segs :: proc(app: ^App, v: ^Band_Values, short := false) -> []Seg {
+	sp := v.split
+	if !sp.ok || sp.e < 0 || sp.p < 0 {
+		return nil
+	}
+	dim := nc.A_DIM
+	if short {
+		return part({"E", dim}, {fmt.tprintf("%.0f", sp.e), nc.A_BOLD | attr_of(app, cpu_pair(sp.e))}, {" P", dim}, {fmt.tprintf("%.0f", sp.p), nc.A_BOLD | attr_of(app, cpu_pair(sp.p))})
+	}
+	return part({"E ", dim}, {fmt.tprintf("%.0f%%", sp.e), nc.A_BOLD | attr_of(app, cpu_pair(sp.e))}, {fmt.tprintf(" %s ", app.g.dot), dim}, {"P ", dim}, {fmt.tprintf("%.0f%%", sp.p), nc.A_BOLD | attr_of(app, cpu_pair(sp.p))})
+}
+
+// The E and P rows right of the CPU tile's number: "E 100%" and "P   6%", each with a
+// small bar per core when the tile is wide enough. x..x+w is the room right of the number.
+@(private = "file")
+draw_ep_rows :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
+	sp := v.split
+	if !sp.ok || w < 6 {
+		return
+	}
+	low := [9]string{" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
+	per_core := w >= 7 + max(sp.ne, sp.np) && app.g.braille
+	for cl in 0 ..< 2 {
+		e := cl == 0
+		pct := e ? sp.e : sp.p
+		put(app, y + cl, x, e ? "E " : "P ", w, nc.A_DIM)
+		if pct < 0 {
+			put(app, y + cl, x + 2, fit("-", 4, right = true), w - 2, nc.A_DIM)
+			continue
+		}
+		put(app, y + cl, x + 2, fit(fmt.tprintf("%.0f%%", pct), 4, right = true), w - 2, nc.A_BOLD | attr_of(app, cpu_pair(pct)))
+		if !per_core {
+			continue
+		}
+		cx := x + 7
+		for i in 0 ..< sp.ncpu {
+			if sp.is_e[i] != e {
+				continue
+			}
+			c := sp.core[i]
+			k := clamp(int(c / 100 * 8 + 0.5), 0, 8)
+			attr := k > 0 ? attr_of(app, on_track(cpu_pair(c))) : attr_of(app, .Track)
+			put(app, y + cl, cx, low[k], 1, attr)
+			cx += 1
+		}
+	}
 }
 
 @(private = "file")
@@ -236,12 +347,13 @@ Tile :: struct {
 		Mem,
 		Swap,
 		Disk,
+		Io,
 	},
-	mini_label, mini_ctx:  string, // in the 2x2 band
+	mini_label, mini_ctx:  string, // in the small boxes and the bare grid
 }
 
 @(private = "file")
-tiles_of :: proc(app: ^App, v: ^Band_Values) -> [4]Tile {
+tiles_of :: proc(app: ^App, v: ^Band_Values) -> [5]Tile {
 	cpu_pr := v.cpu_now >= 0 ? cpu_pair(v.cpu_now) : Pair.None
 	mem_ctx := v.used_gib >= 0 ? fmt.tprintf("%.1f of %.0fG", v.used_gib, v.tot_gib) : "not read"
 	mem_ctx2 := v.has_delta ? fmt.tprintf("%+.1fG/60s", v.delta) : ""
@@ -264,6 +376,38 @@ tiles_of :: proc(app: ^App, v: ^Band_Values) -> [4]Tile {
 		{"MEM", mem_ctx, mem_ctx2, pct_text(v.mem_pct), nc.A_BOLD | attr_of(app, .Mem), attr_of(app, .Mem), .Mem, "MEM", v.used_gib >= 0 ? fmt.tprintf("%.1f/%.0fG", v.used_gib, v.tot_gib) : "not read"},
 		{"swap", swap_ctx, fmt.tprintf("of %dG", v.ceil_gib), fmt_swap_short(v.swap_now), nc.A_BOLD | (v.swap_pk > 0 ? attr_of(app, .Swap) : nc.A_DIM), swap_attr, .Swap, "swap", v.swap_pk > 0 ? fmt.tprintf("pk %s", fmt_swap_short(v.swap_pk)) : (v.swap_pk == 0 ? "none 60s" : "not read")},
 		{"DISK free", disk_ctx, "", disk_big, nc.A_BOLD | attr_of(app, .Disk), vol.ok ? attr_of(app, .Disk) : nc.A_DIM, .Disk, "DISK", disk_mini},
+		io_tile(app, v),
+	}
+}
+
+// DISK io: the internal disk's busy share now as the number, read time per operation as
+// the context, read and write MB/s beside the number, and the busy history.
+@(private = "file")
+io_tile :: proc(app: ^App, v: ^Band_Values) -> Tile {
+	d := v.dio
+	busy := v.busy_now
+	big := busy < 0 ? "-" : fmt.tprintf("%.0f%%", min(busy, 999))
+	ctx := d.rd_ms >= 0 ? fmt.tprintf("read %.2f ms", d.rd_ms) : (busy < 0 ? "not read" : "no reads")
+	mini := busy < 0 ? "not read" : fmt.tprintf("R %s W %sM/s", fmt_mbs_short(d.rd_mbs), fmt_mbs_short(d.wr_mbs))
+	pr := busy < 0 ? Pair.None : busy_pair(busy)
+	return {"DISK io", ctx, "", big, nc.A_BOLD | attr_of(app, .Disk), busy < 0 ? nc.A_DIM : attr_of(app, pr), .Io, "DISK io", mini}
+}
+
+// "R  28.5" and "W 670.5" right of the io tile's number, and "MB/s" under them.
+@(private = "file")
+draw_io_rows :: proc(app: ^App, y, x, w: int, v: ^Band_Values, unit_row := true) {
+	d := v.dio
+	if w < 4 {
+		return
+	}
+	vw := min(5, w - 2)
+	for r in 0 ..< 2 {
+		mbs := r == 0 ? d.rd_mbs : d.wr_mbs
+		put(app, y + r, x, r == 0 ? "R " : "W ", w, nc.A_DIM)
+		put(app, y + r, x + 2, fit(fmt_mbs(mbs), max(vw, len(fmt_mbs(mbs))), right = true), w - 2, mbs < 0 ? nc.A_DIM : attr_of(app, io_pair(mbs)))
+	}
+	if unit_row {
+		put(app, y + 2, x + w - 4, "MB/s", 4, nc.A_DIM)
 	}
 }
 
@@ -282,12 +426,15 @@ tile_line :: proc(app: ^App, y, x, w: int, t: ^Tile, v: ^Band_Values) {
 		} else {
 			draw_meter(app, y, x, w, 0, .Disk)
 		}
+	case .Io:
+		draw_braille(app, y, x, w, 1, v.busy, 0, 200, .Ok, busy_pair, track = true)
 	}
 }
 
-// n tiles side by side (3, or 4 with DISK), 5 rows: label and context, the number (3
-// rows; the second context on its last row), and the line or meter. Returns the tile
-// width and the gap, for the view rule.
+// n tiles side by side (3 in the demo; live, 5: CPU, MEM, swap, DISK free, DISK io), 5
+// rows: label and context, the number (3 rows; the second context on its last row, or
+// the CPU's E and P rows, or the disk's R and W rows), and the line or meter. Returns
+// the tile width and the gap, for the view rule.
 @(private = "file")
 draw_tiles_wide :: proc(app: ^App, y, cols, n: int, v: ^Band_Values) -> (tw, gap: int) {
 	gap = 3
@@ -305,25 +452,65 @@ draw_tiles_wide :: proc(app: ^App, y, cols, n: int, v: ^Band_Values) -> (tw, gap
 			put(app, y, x + tw - strings.rune_count(t.ctx), t.ctx, tw, nc.A_DIM)
 		}
 		bw := draw_big(app, y + 1, x, t.big, t.big_attr)
-		if t.ctx2 != "" && bw + 2 + strings.rune_count(t.ctx2) <= tw {
-			put(app, y + 3, x + tw - strings.rune_count(t.ctx2), t.ctx2, tw, nc.A_DIM)
-		}
+		tile_side(app, y + 1, x + bw, tw - bw, &t, v)
 		tile_line(app, y + 4, x, tw, &t, v)
 	}
 	return
 }
 
-// Live, narrower than TILES4_WIDE_MIN: the four tiles 2x2, 2 rows each: "CPU 38%" with
-// the context at the right, then the line or meter. A rule between the columns.
+// What sits right of a tile's number (x..x+w), 3 rows: the CPU's E and P rows, the
+// disk's R and W rows, else the second context on the last row.
+@(private = "file")
+tile_side :: proc(app: ^App, y, x, w: int, t: ^Tile, v: ^Band_Values) {
+	#partial switch t.which {
+	case .Cpu:
+		gap := w >= 8 ? 2 : 1
+		draw_ep_rows(app, y, x + gap, w - gap, v)
+	case .Io:
+		draw_io_rows(app, y, x + 1, w - 1, v)
+	case:
+		if t.ctx2 != "" && 2 + strings.rune_count(t.ctx2) <= w {
+			put(app, y + 2, x + w - strings.rune_count(t.ctx2), t.ctx2, w, nc.A_DIM)
+		}
+	}
+}
+
+// The context line of a small tile: the CPU's "E 100% · P 6%" (or "E100 P6"), else
+// short (the compact context) or the tile's context. The DISK free tile says "free".
+@(private = "file")
+small_ctx :: proc(app: ^App, t: ^Tile, v: ^Band_Values, w: int, short: bool) -> []Seg {
+	if t.which == .Cpu {
+		if s := ep_segs(app, v); s != nil && seg_len(s) <= w {
+			return s
+		}
+		if s := ep_segs(app, v, short = true); s != nil && seg_len(s) <= w {
+			return s
+		}
+	}
+	text := short ? t.mini_ctx : t.ctx
+	if !short && t.which == .Disk && v.vol.ok {
+		text = fmt.tprintf("free %s", t.ctx)
+	}
+	if !short && t.which == .Io {
+		text = t.mini_ctx
+	}
+	return part({text, nc.A_DIM})
+}
+
+// Bare small tiles, 2 rows each ("CPU 38%" with the context at the right, then the line):
+// 5 across from TILES5_COMPACT_MIN columns, else 3 (from TILES_GRID3_MIN) or 2 per row.
 @(private = "file")
 draw_tiles_mini :: proc(app: ^App, y, cols: int, v: ^Band_Values) {
-	tw := (cols - 2) / 2
 	tiles := tiles_of(app, v)
+	per := mini_per_row(cols)
 	for &t, i in tiles {
-		x := (i % 2) * (tw + 2)
-		ty := y + 2 * (i / 2)
-		w := i % 2 == 0 ? tw : cols - x
-		if i % 2 == 1 {
+		row, col := i / per, i % per
+		in_row := min(per, len(tiles) - row * per)
+		tw := (cols - 2 * (in_row - 1)) / in_row
+		x := col * (tw + 2)
+		ty := y + 2 * row
+		w := col == in_row - 1 ? cols - x : tw
+		if col > 0 {
 			for r in 0 ..< 2 {
 				put(app, ty + r, x - 1, app.g.braille ? "│" : "|", 1, nc.A_DIM)
 			}
@@ -332,54 +519,101 @@ draw_tiles_mini :: proc(app: ^App, y, cols: int, v: ^Band_Values) {
 		vx := x + len(t.mini_label) + 1
 		put(app, ty, vx, t.big, x + w - vx, nc.A_BOLD | t.big_attr)
 		cx := vx + len(t.big)
-		if cx + 1 + strings.rune_count(t.mini_ctx) <= x + w {
-			put(app, ty, x + w - strings.rune_count(t.mini_ctx), t.mini_ctx, w, nc.A_DIM)
+		ctx := small_ctx(app, &t, v, x + w - cx - 1, true)
+		if n := seg_len(ctx); cx + 1 + n <= x + w {
+			draw_segs(app, ty, x + w - n, x + w, ctx)
 		}
 		tile_line(app, ty + 1, x, w, &t, v)
 	}
 }
 
-// Live tiles in titled frames. Wide: 4 boxes of 6 rows, the label in the top border and
-// the context at its right; inside, the number (with the second context on its last
-// row) and the line. Narrow: 2x2 boxes of 4 rows titled "CPU 38%", the context, then
-// the line. Returns the rows used.
+mini_per_row :: proc(cols: int) -> int {
+	switch {
+	case cols >= TILES5_COMPACT_MIN:
+		return 5
+	case cols >= TILES_GRID3_MIN:
+		return 3
+	}
+	return 2
+}
+
+// Rows of the bare live tiles.
+tiles_bare_h :: proc(cols: int) -> int {
+	if cols >= TILES5_WIDE_MIN {
+		return 5
+	}
+	per := mini_per_row(cols)
+	return 2 * ((5 + per - 1) / per)
+}
+
+// Rows of the boxed live tiles.
+tiles_boxed_h :: proc(cols: int) -> int {
+	switch {
+	case cols >= TILES5_WIDE_MIN:
+		return 6
+	case cols >= TILES5_COMPACT_MIN:
+		return 4
+	}
+	per := mini_per_row(cols)
+	return 4 * ((5 + per - 1) / per)
+}
+
+@(private = "file")
+box_title :: proc(app: ^App, t: ^Tile, with_big: bool) -> []Seg {
+	segs := make([dynamic]Seg, context.temp_allocator)
+	switch t.which {
+	case .Disk:
+		append(&segs, Seg{"DISK", t.label_attr})
+		if !with_big {
+			append(&segs, Seg{" free", nc.A_DIM})
+		}
+	case .Io:
+		append(&segs, Seg{"DISK", t.label_attr}, Seg{" io", nc.A_DIM})
+	case .Cpu, .Mem, .Swap:
+		append(&segs, Seg{with_big ? t.mini_label : t.label, t.label_attr})
+	}
+	if with_big {
+		append(&segs, Seg{fmt.tprintf(" %s", t.big), nc.A_BOLD | t.big_attr})
+	}
+	return segs[:]
+}
+
+// Live tiles in titled frames. From TILES5_WIDE_MIN: 5 boxes of 6 rows, the label in the
+// top border and the context at its right; inside, the number with its side rows and
+// the line. From TILES5_COMPACT_MIN: 5 compact boxes of 4 rows titled "CPU 38%", the
+// short context, then the line. Narrower: the compact boxes 3 (or 2) per row, with the
+// longer context. Returns the rows used.
 @(private = "file")
 draw_tiles_boxed :: proc(app: ^App, y, cols: int, v: ^Band_Values) -> int {
 	tiles := tiles_of(app, v)
-	if cols >= TILES4_WIDE_MIN {
-		w := cols / 4
+	if cols >= TILES5_WIDE_MIN {
+		w := cols / 5
 		for &t, i in tiles {
 			x := i * w
-			bw := i == 3 ? cols - x : w
+			bw := i == 4 ? cols - x : w
 			iw := bw - 4
-			title := []Seg{{t.label, t.label_attr}}
-			if t.which == .Disk {
-				title = {{"DISK", t.label_attr}, {" free", nc.A_DIM}}
-			}
-			draw_frame(app, y, x, bw, 6, title, {{t.ctx, nc.A_DIM}}, nil)
+			draw_frame(app, y, x, bw, 6, box_title(app, &t, false), {{t.ctx, nc.A_DIM}}, nil)
 			bwid := draw_big(app, y + 1, x + 2, t.big, t.big_attr)
-			if t.ctx2 != "" && bwid + 2 + strings.rune_count(t.ctx2) <= iw {
-				put(app, y + 3, x + 2 + iw - strings.rune_count(t.ctx2), t.ctx2, iw, nc.A_DIM)
-			}
+			tile_side(app, y + 1, x + 2 + bwid, iw - bwid, &t, v)
 			tile_line(app, y + 4, x + 2, iw, &t, v)
 		}
 		return 6
 	}
-	w := cols / 2
+	short := cols >= TILES5_COMPACT_MIN
+	per := short ? 5 : mini_per_row(cols)
 	for &t, i in tiles {
-		x := (i % 2) * w
-		ty := y + 4 * (i / 2)
-		bw := i % 2 == 1 ? cols - w : w
+		row, col := i / per, i % per
+		in_row := min(per, len(tiles) - row * per)
+		w := cols / in_row
+		x := col * w
+		ty := y + 4 * row
+		bw := col == in_row - 1 ? cols - x : w
 		iw := bw - 4
-		draw_frame(app, ty, x, bw, 4, {{t.mini_label, t.label_attr}, {fmt.tprintf(" %s", t.big), nc.A_BOLD | t.big_attr}}, nil, nil)
-		ctx := t.ctx
-		if t.which == .Disk && v.vol.ok {
-			ctx = fmt.tprintf("free %s", t.ctx)
-		}
-		put(app, ty + 1, x + 2, ctx, iw, nc.A_DIM)
+		draw_frame(app, ty, x, bw, 4, box_title(app, &t, true), nil, nil)
+		draw_segs(app, ty + 1, x + 2, x + 2 + iw, small_ctx(app, &t, v, iw, short))
 		tile_line(app, ty + 2, x + 2, iw, &t, v)
 	}
-	return 8
+	return tiles_boxed_h(cols)
 }
 
 // Narrow panes: the tiles stack, 3 rows each: the number on the left; the label and
@@ -417,12 +651,20 @@ ticker_cpu :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 	put(app, y, x, "CPU", w, nc.A_BOLD | attr_of(app, pr))
 	put(app, y, x + 3, fit(pct_text(v.cpu_now), 5, right = true), w - 3)
 	tail := v.cpu_peak >= 0 ? fmt.tprintf(" pk %.0f%%", v.cpu_peak) : ""
-	gw := w - 9 - 8
+	ep := ep_segs(app, v, short = true)
+	epw := ep != nil ? seg_len(ep) + 1 : 0
+	gw := w - 9 - 8 - epw
+	if gw < 4 {
+		ep, epw, gw = nil, 0, w - 9 - 8
+	}
 	if gw < 4 {
 		tail, gw = "", w - 9
 	}
 	if gw >= 4 {
 		draw_braille(app, y, x + 9, gw, 1, v.cpu, 0, 100, .Ok, cpu_pair, track = true)
+	}
+	if ep != nil {
+		draw_segs(app, y, x + 9 + gw + 1, x + w, ep)
 	}
 	if tail != "" {
 		put(app, y, x + w - 8, tail, 8, nc.A_DIM)
@@ -444,20 +686,30 @@ ticker_mem :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 	put(app, y, x + w - strings.rune_count(tail), tail, strings.rune_count(tail), nc.A_DIM)
 }
 
-// "disk 70G free": free space on the scan root's volume.
+// "disk 70G free io 6%": free space on the scan root's volume, then the internal disk's
+// busy share.
 @(private = "file")
 ticker_disk :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 	put(app, y, x, "disk", w, nc.A_BOLD | attr_of(app, .Disk))
-	if !v.vol.ok {
-		put(app, y, x + 4, " -", w - 4, nc.A_DIM)
-		return
+	ix := x + 4
+	if v.vol.ok {
+		t := strings.concatenate({" ", disk.fmt_short(v.vol.n.avail)}, context.temp_allocator)
+		put(app, y, ix, t, x + w - ix)
+		put(app, y, ix + len(t), " free", x + w - ix - len(t), nc.A_DIM)
+		ix += len(t) + 5
+	} else {
+		put(app, y, ix, " -", x + w - ix, nc.A_DIM)
+		ix += 2
 	}
-	t := strings.concatenate({" ", disk.fmt_short(v.vol.n.avail)}, context.temp_allocator)
-	put(app, y, x + 4, t, w - 4)
-	put(app, y, x + 4 + len(t), " free", w - 4 - len(t), nc.A_DIM)
+	put(app, y, ix, " io ", x + w - ix, nc.A_DIM)
+	if v.busy_now < 0 {
+		put(app, y, ix + 4, "-", x + w - ix - 4, nc.A_DIM)
+	} else {
+		put(app, y, ix + 4, fmt.tprintf("%.0f%%", min(v.busy_now, 999)), x + w - ix - 4, attr_of(app, busy_pair(v.busy_now)))
+	}
 }
 
-DISK_TICKER_W :: 14 // "disk 1.2T free"
+DISK_TICKER_W :: 22 // "disk 1.2T free io 172%"
 
 // "swap 1.0G ⣀⣤⣶" (a short line only when the window had swap), or "swap 0".
 @(private = "file")
@@ -573,24 +825,26 @@ draw_band :: proc(app: ^App, y, room, cols: int, rule := true) -> int {
 draw_band_live :: proc(app: ^App, y, room, cols: int, v: ^Band_Values, rule: bool) -> int {
 	split := (cols - 2) / 2
 	r := int(rule)
-	wide := cols >= TILES4_WIDE_MIN
 	if app.layout == .Tiles {
-		// Boxes cost 1 to 4 rows more than bare tiles: only when the view below keeps
+		// Boxes cost 0 to 6 rows more than bare tiles: only when the view below keeps
 		// BOXED_SLACK rows more than its minimum.
-		if h := wide ? 6 : 8; h + r + BOXED_SLACK <= room {
+		if h := tiles_boxed_h(cols); h + r + BOXED_SLACK <= room {
 			draw_tiles_boxed(app, y, cols, v)
 			if rule {
-				draw_view_rule(app, y + h, cols, wide ? 3 * (cols / 4) - 1 : cols / 2 - 1)
+				draw_view_rule(app, y + h, cols, cols >= TILES5_COMPACT_MIN ? 3 * (cols / 5) - 1 : cols / 2 - 1)
 			}
 			return h + r
 		}
-		h := wide ? 5 : 4
+		h := tiles_bare_h(cols)
 		if h + r <= room {
-			if wide {
-				tw, gap := draw_tiles_wide(app, y, cols, 4, v)
+			if cols >= TILES5_WIDE_MIN {
+				tw, gap := draw_tiles_wide(app, y, cols, 5, v)
 				split = 3 * tw + 2 * gap
 			} else {
 				draw_tiles_mini(app, y, cols, v)
+				if cols >= TILES5_COMPACT_MIN {
+					split = 3 * ((cols - 8) / 5) + 4
+				}
 			}
 			if rule {
 				draw_view_rule(app, y + h, cols, split)

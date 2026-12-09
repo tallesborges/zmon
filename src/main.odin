@@ -235,6 +235,8 @@ App :: struct {
 	ram:         History, // MiB; -1 = not read. Pushed together with swap, so they align.
 	swap:        History, // MiB in use; -1 = not read
 	swap_total:  f64, // MiB of swap files now; -1 = not read
+	split:       Cpu_Split, // live only: E-core and P-core busy shares
+	dio:         Disk_Io, // live only: the internal disk's activity
 	procs:       []Proc, // demo only; empty when live
 	t0:          time.Tick,
 	col:         Collector, // live only, with snap and tree
@@ -830,6 +832,8 @@ take_sample :: proc(app: ^App) {
 	if pct, ok := sample_cpu(&app.sampler); ok {
 		push(&app.cpu, pct)
 	}
+	cpu_split_sample(&app.split, app.sampler.host)
+	disk_io_sample(&app.dio, mono_ns(app))
 	push_memory(app)
 	sample_procs(app)
 	volume_tick(app)
@@ -1023,6 +1027,9 @@ main :: proc() {
 		app.mem_total = f64(app.sampler.mem_total) / (1 << 20)
 		push_memory(&app) // CPU needs two readings; memory is instant
 		app.t0 = time.tick_now()
+		cpu_split_init(&app.split, app.sampler.host)
+		disk_io_init(&app.dio)
+		disk_io_sample(&app.dio, mono_ns(&app))
 		collector_init(&app.col)
 		app.tree.flat = true // memory-first list; the first update selects its top row
 		sample_procs(&app)
@@ -1110,6 +1117,7 @@ main :: proc() {
 	inspector_quit(&app)
 	user_names_destroy(&app.users)
 	volume_destroy(&app.vol)
+	disk_io_destroy(&app.dio)
 	cache_free(&app.cache)
 	files_destroy(&app.files)
 	child_kill(&app.reveal)

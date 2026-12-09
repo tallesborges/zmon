@@ -17,6 +17,10 @@ BAR_WIDE_MIN :: 90
 BAR_NAME_MIN :: 14 // bars only while the name keeps this many columns
 PID_W :: 6 // " 99999"
 USER_W :: 9 // " " + 8 characters of the user name
+WAIT_W :: 7 // " 999ms", " 12.3s"
+READ_W :: 7 // " 670M"
+WRITE_W :: 8
+IO_W :: WAIT_W + READ_W + WRITE_W
 
 // Monotonic time for the process model: CPU %, rerank cadence, and navigation holds.
 mono_ns :: proc(app: ^App) -> i64 {
@@ -118,6 +122,49 @@ fmt_cpu :: proc(pct: f64) -> string {
 	return fmt.tprintf("%.0f", pct)
 }
 
+// Wait per second: "0", "4ms", "709ms", "1.2s" (several threads can wait at once).
+fmt_wait :: proc(ms: f64) -> string {
+	switch {
+	case ms < 0:
+		return "-"
+	case ms < 0.5:
+		return "0"
+	case ms < 999.5:
+		return fmt.tprintf("%.0fms", ms)
+	}
+	return fmt.tprintf("%.1fs", ms / 1000)
+}
+
+// MB/s (10^6 bytes) in a list cell: "0", "0.4M", "36M", "666M".
+fmt_rate :: proc(mbs: f64) -> string {
+	switch {
+	case mbs < 0:
+		return "-"
+	case mbs == 0:
+		return "0"
+	case mbs < 9.95:
+		return fmt.tprintf("%.1fM", mbs)
+	}
+	return fmt.tprintf("%.0fM", mbs)
+}
+
+// MB/s without the unit: "0", "0.4", "666".
+fmt_rate_plain :: proc(mbs: f64) -> string {
+	return strings.trim_suffix(fmt_rate(mbs), "M")
+}
+
+// Wait per second: yellow from 100 ms (a tenth of each second ready but not on a core),
+// red from 500 ms.
+wait_pair :: proc(ms: f64) -> Pair {
+	switch {
+	case ms >= 500:
+		return .Hot
+	case ms >= 100:
+		return .Warn
+	}
+	return .None
+}
+
 fmt_mem :: proc(b: i64) -> string {
 	mib := f64(b) / (1 << 20)
 	switch {
@@ -186,16 +233,20 @@ draw_tree :: proc(app: ^App, y, h, w: int, x0 := 0, pad := 0, detail := true) {
 	}
 	// A 1-column gutter holds the cursor mark of the selected row.
 	name_w := cols - GUTTER_W - cpu_w - mem_w - up_w
-	// PID and USER after the name, while the name keeps room: USER goes first when the
-	// pane narrows, then PID. Both are also on the detail line.
-	pid_w, user_w := 0, 0
+	// PID and USER after the name, and WAIT/s, READ/s, WRITE/s after CPU, while the name
+	// keeps room: USER goes first when the pane narrows, then the three, then PID. All
+	// are also in the Selected panel.
+	pid_w, io_w, user_w := 0, 0, 0
 	if name_w - PID_W >= 12 {
 		pid_w = PID_W
-		if name_w - PID_W - USER_W >= 14 {
+		if name_w - PID_W - IO_W >= BAR_NAME_MIN {
+			io_w = IO_W
+		}
+		if io_w > 0 && name_w - PID_W - io_w - USER_W >= 14 {
 			user_w = USER_W
 		}
 	}
-	name_w -= pid_w + user_w
+	name_w -= pid_w + io_w + user_w
 	// Memory bars after MEM, only when the name keeps room: the numbers go before bars.
 	bar_w := 0
 	if want := cols >= BAR_WIDE_MIN ? BAR_W_WIDE : BAR_W; name_w - want >= BAR_NAME_MIN {
@@ -206,7 +257,8 @@ draw_tree :: proc(app: ^App, y, h, w: int, x0 := 0, pad := 0, detail := true) {
 	if has_header {
 		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
 		mem_h := t.sort == .Mem ? fmt.tprintf("%s %s", mem_name, app.g.down) : mem_name
-		hdr := strings.concatenate({" ", fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), fit(mem_h, mem_w, true), fit("", bar_w), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
+		io_h := io_w > 0 ? strings.concatenate({fit("WAIT/s", WAIT_W, true), fit("READ/s", READ_W, true), fit("WRITE/s", WRITE_W, true)}, context.temp_allocator) : ""
+		hdr := strings.concatenate({" ", fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), io_h, fit(mem_h, mem_w, true), fit("", bar_w), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
 		put(app, row_y, x0, hdr, cols, nc.A_BOLD)
 		row_y += 1
 	}
@@ -275,6 +327,34 @@ draw_tree :: proc(app: ^App, y, h, w: int, x0 := 0, pad := 0, detail := true) {
 		}
 		put(app, yy, x, fit(fmt_cpu(pct), cpu_w, true), cpu_w, cell(app, cpu_pr, sel, cpu_flags))
 		x += cpu_w
+		if io_w > 0 {
+			readable := p.run_ns >= 0
+			io_cells := [3]struct {
+				v:    f64,
+				w:    int,
+				text: string,
+				pr:   Pair,
+			}{{t.wait_ms[r.idx], WAIT_W, "", .None}, {t.rd_bps[r.idx] / 1e6, READ_W, "", .None}, {t.wr_bps[r.idx] / 1e6, WRITE_W, "", .None}}
+			for &ic, k in io_cells {
+				flags := c.int(0)
+				switch {
+				case ic.v < 0:
+					ic.text, flags = readable ? "-" : app.g.dot, nc.A_DIM
+				case k == 0:
+					ic.text, ic.pr = fmt_wait(ic.v), wait_pair(ic.v)
+				case:
+					ic.text, ic.pr = fmt_rate(ic.v), io_pair(ic.v)
+				}
+				if ic.v >= 0 && ic.text == "0" {
+					ic.pr = .Faint
+					if !app.track {
+						ic.pr, flags = .None, nc.A_DIM
+					}
+				}
+				put(app, yy, x, fit(ic.text, ic.w, true), ic.w, cell(app, ic.pr, sel, flags))
+				x += ic.w
+			}
+		}
 		draw_mem_cell(app, yy, x, mem_w, t, r, sel)
 		x += mem_w
 		if bar_w > 0 {

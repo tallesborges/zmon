@@ -82,6 +82,42 @@ test_cpu_unknown_vs_zero :: proc(tt: ^testing.T) {
 }
 
 @(test)
+test_wait_and_disk_rates :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	s := base()
+	s[3].run_ns, s[3].rd, s[3].wr = SEC, 1000, 0
+	update(&t, s[:], 1 * SEC, 1000)
+	for v in t.wait_ms {
+		testing.expect(tt, v < 0) // first sample: no delta yet
+	}
+	s = base()
+	// build, over 2 s: 0.5 s on a core, 1.3 s runnable, so 0.8 s waiting for one.
+	s[3].cpu_ns, s[3].run_ns, s[3].rd, s[3].wr = SEC / 2, SEC + SEC * 13 / 10, 5000, 4000
+	update(&t, s[:], 3 * SEC, 3000)
+	at :: proc(a: [dynamic]f64, t: ^Tree, pid: i32) -> f64 {return a[t.by_pid[pid]]}
+	testing.expect_value(tt, at(t.wait_ms, &t, 20), 400) // ms per second
+	testing.expect_value(tt, at(t.rd_bps, &t, 20), 2000)
+	testing.expect_value(tt, at(t.wr_bps, &t, 20), 2000)
+	testing.expect_value(tt, at(t.wait_ms, &t, 21), 0) // measured zero
+	testing.expect(tt, at(t.wait_ms, &t, 1) < 0) // no access stays unknown, not zero
+	testing.expect(tt, at(t.rd_bps, &t, 1) < 0)
+	// Runnable time below CPU time (seen once in ~570 processes) is not a negative wait.
+	s2 := base()
+	s2[3].cpu_ns, s2[3].run_ns, s2[3].rd, s2[3].wr = SEC, SEC + SEC * 13 / 10, 5000, 4000
+	update(&t, s2[:], 4 * SEC, 4000)
+	testing.expect_value(tt, at(t.wait_ms, &t, 20), 0)
+	// With its own reading times (0.5 s apart in a 1 s update), a process's rates use them.
+	s3 := base()
+	s3[3].cpu_ns, s3[3].run_ns, s3[3].rd, s3[3].wr, s3[3].read_ns = SEC, SEC + SEC * 13 / 10, 5000, 4000, 10 * SEC
+	update(&t, s3[:], 5 * SEC, 5000)
+	s3[3].cpu_ns, s3[3].run_ns, s3[3].rd, s3[3].read_ns = SEC + SEC / 10, SEC + SEC * 18 / 10, 6000, 10 * SEC + SEC / 2
+	update(&t, s3[:], 6 * SEC, 6000)
+	testing.expect_value(tt, at(t.wait_ms, &t, 20), 800) // (0.5 - 0.1) s in 0.5 s
+	testing.expect_value(tt, at(t.rd_bps, &t, 20), 2000)
+}
+
+@(test)
 test_selection_survives_insert_above :: proc(tt: ^testing.T) {
 	t: Tree
 	defer destroy(&t)
