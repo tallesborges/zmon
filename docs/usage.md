@@ -593,8 +593,8 @@ Layout (P3 with a Selected panel), live:
 - PID and USER (the effective owner; names looked up once per UID with `getpwuid_r`,
   the number when there is no name; cut to 8 characters, other users dimmed) follow the
   name, and WAIT and DISK follow CPU%. As the pane narrows, USER goes first (below
-  about 66 columns in the list), then WAIT and DISK (below about 57), then PID (below
-  about 30, or 33 in the frame). Both are in the Selected panel (or the
+  about 66 columns in the list), then WAIT and DISK (below about 57), then PID (below 34
+  columns, so the bare list under 30 columns has none). Both are in the Selected panel (or the
   detail line: `pid 1 · … · user root`) and in the inspector. The frame takes 3 columns
   (2 borders and a blank one at the right), so each step comes 3 columns sooner.
 - Columns: CPU% (percent of one core, like `top`; can pass 100), WAIT (`4ms`, `709ms`,
