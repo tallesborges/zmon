@@ -1714,6 +1714,74 @@ def e_color_checks():
             p.wait()
 
 
+def mem_level():
+    """kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical."""
+    return int(subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True).stdout.strip())
+
+
+def free_color(avail, total):
+    """The DISK free color: red below 5% or 15G free, yellow below 10% or 35G."""
+    pct = 100 * avail / total
+    return "fg31" if pct < 5 or avail < 15 * (1 << 30) else "fg33" if pct < 10 or avail < 35 * (1 << 30) else "fg32"
+
+
+def mem_disk_color_checks():
+    """The MEM value and meter in the memory pressure color (green normal, yellow warn,
+    red critical, read from the same sysctl) and the DISK free value and meter in the free
+    space color (against df on the home folder), in the wide boxes (140), the compact
+    boxes (104), and the ticker. The labels keep MEM blue and DISK in the volume color."""
+    pfx = start(140, 30, "memcolor", env="-u NO_COLOR LANG=en_US.UTF-8")
+    want_mem = lambda: {1: "fg32", 2: "fg33", 4: "fg31"}.get(mem_level())
+    total, _, avail, _ = df_k(os.path.expanduser("~"))
+    want_disk = free_color(avail, total)
+
+    def grab(ready):
+        for _ in range(3):
+            before = want_mem()
+            s = wait_for(ready, timeout=4)
+            st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
+            if want_mem() == before:
+                return s, st, before
+        return s, st, None
+
+    def has(st, y, x0, x1, color):
+        a = attrs_at(st, y, x0, x1)
+        return a is not None and color in a, a
+
+    s, st, wm = grab(lambda s: (t := tiles_at(s, 140)) is not None and t[1]["big"] not in (None, "-") and t[3]["big"] not in (None, "-"))
+    w = 140 // 5
+    for name, i, color in (("MEM", 1, wm), ("DISK free", 3, want_disk)):
+        x = i * w
+        big_ok, big_a = has(st, 1, x + 2, x + w - 2, color)
+        line_ok, line_a = has(st, 4, x + 2, x + w - 2, color)
+        record(f"memcolor 140: {name} number and meter are {color}", s is not None and big_ok and line_ok, f"{big_a} {line_a}")
+    lab_m = attrs_at(st, 0, w + 3, w + 6) or set()
+    lab_d = attrs_at(st, 0, 3 * w + 3, 3 * w + 7) or set()
+    record("memcolor 140: labels keep MEM blue and DISK in the volume color (109)", "fg34" in lab_m and "fg:109" in lab_d, f"{lab_m} {lab_d}")
+
+    resize(104, 30)
+    s, st, wm = grab(lambda s: re.search(r"MEM \d+%", s.splitlines()[0]) and re.search(r"DISK [\d.]+[GMT]", s.splitlines()[0]))
+    top = s.splitlines()[0] if s else ""
+    for name, rx, i, color in (("MEM", r"MEM (\d+%)", 1, wm), ("DISK", r"DISK ([\d.]+[GMT])", 3, want_disk)):
+        m = re.search(rx, top)
+        x = i * (104 // 5)
+        big_ok, big_a = has(st, 0, m.start(1), m.end(1), color) if m else (False, None)
+        line_ok, line_a = has(st, 2, x + 2, x + 104 // 5 - 2, color)
+        record(f"memcolor 104: compact {name} number and meter are {color}", big_ok and line_ok, f"{big_a} {line_a}")
+
+    keys("v")
+    s, st, wm = grab(lambda s: re.search(r"MEM +\d+%", s.splitlines()[0]) and re.search(r"disk [\d.]+[GMT] free", s.splitlines()[0]))
+    top = s.splitlines()[0] if s else ""
+    m = re.search(r"MEM +(\d+%)", top)
+    d = re.search(r"disk ([\d.]+[GMT]) free", top)
+    mem_ok, mem_a = has(st, 0, m.start(1), m.end(1), wm) if m else (False, None)
+    meter_ok, meter_a = has(st, 0, m.start() + 9, m.start() + 13, wm) if m else (False, None)
+    disk_ok, disk_a = has(st, 0, d.start(1), d.end(1), want_disk) if d else (False, None)
+    record(f"memcolor ticker: MEM number and meter {wm}, disk free {want_disk}", mem_ok and meter_ok and disk_ok, f"{mem_a} {meter_a} {disk_a}")
+    keys("q")
+    exited(pfx)
+
+
 def long_name_checks():
     """A process whose executable name is longer than the 31 bytes of proc_pidinfo: zmon
     shows the executable's full name (an ad hoc signed copy of /bin/sleep under a long
@@ -4451,6 +4519,7 @@ def main():
     column_checks()
     long_name_checks()
     e_color_checks()
+    mem_disk_color_checks()
     inspector_checks()
     width_checks()
     details_body_checks()

@@ -235,6 +235,7 @@ App :: struct {
 	ram:         History, // MiB; -1 = not read. Pushed together with swap, so they align.
 	swap:        History, // MiB in use; -1 = not read
 	swap_total:  f64, // MiB of swap files now; -1 = not read
+	mem_press:   int, // live only: sample_pressure's level; 0 = not read
 	split:       Cpu_Split, // live only: E-core and P-core busy shares
 	dio:         Disk_Io, // live only: the internal disk's activity
 	procs:       []Proc, // demo only; empty when live
@@ -831,6 +832,7 @@ push_memory :: proc(app: ^App) {
 	swap, swap_total, swap_ok := sample_swap()
 	push(&app.swap, swap_ok ? f64(swap) / (1 << 20) : -1)
 	app.swap_total = swap_ok ? f64(swap_total) / (1 << 20) : -1
+	app.mem_press = sample_pressure()
 }
 
 take_sample :: proc(app: ^App) {

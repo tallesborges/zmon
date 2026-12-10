@@ -84,7 +84,7 @@ act as commands.
 | Part | Live mode (default) | `--demo` |
 |------|---------------------|----------|
 | CPU | live: whole-system busy share and the E-core and P-core shares, 1 s samples, 60 s window | fixture |
-| MEM and swap | live: "Memory Used" as % of `hw.memsize`, GiB, swap history | fixture, % of a 16 GiB total |
+| MEM and swap | live: "Memory Used" as % of `hw.memsize`, GiB, memory pressure (color), swap history | fixture, % of a 16 GiB total |
 | Process tree | live, refreshed every 1 s | not shown (flat fixture table instead) |
 | Disk | free space: statfs on the scan root's volume, every 5 s; folder sizes on `s`; the internal disk's activity, every 1 s | not shown |
 | Wait and disk per process | live, from the same per-process read as CPU time, every 1 s | not shown |
@@ -103,6 +103,10 @@ act as commands.
   none), and busy: the read and write time of the operations in the second, as a share
   of the second. Operations overlap, so busy can pass 100%. It is the whole disk; it
   does not say which process caused it, and it cannot see throttled I/O.
+- Memory pressure: `kern.memorystatus_vm_pressure_level`, the level the kernel gives
+  apps (1 normal, 2 warn, 4 critical), every 1 s with the memory sample (one sysctl,
+  about 1 µs). The kernel goes to warn when the compressor holds about as much memory as
+  is left uncompressed, and to critical when it runs out of room to compress or swap.
 - Wait and disk per process: `proc_pid_rusage(RUSAGE_INFO_V4)`, the same call that
   gives CPU time and memory. `WAIT` is the time per second the process was ready to
   run but had no core: the change in `ri_runnable_time` (which includes the time on a
@@ -125,8 +129,13 @@ act as commands.
   dot; a sample that could not be read shows a dim `?`.
 - Colors: CPU is green, yellow at 50% or more, red at 75% or more (each cell by its
   higher value); P uses the same. E is green, yellow from 80%, red from 95%, so red
-  means the E-cores are full and background work waits. Memory is blue, swap magenta. List CPU cells use
-  the same colors. Disk busy: green, yellow from 60%, red from 100%. `WAIT`: yellow
+  means the E-cores are full and background work waits. The MEM value and meter follow
+  memory pressure: green normal, yellow warn, red critical (blue when not read, as in
+  `--demo`). The number stays "Memory Used", which counts compressed memory, so 80% can
+  be green or yellow; the color says whether macOS is short. The DISK free value and
+  meter are green, yellow below 10% free or 35G, red below 5% or 15G (the floors are
+  roughly what a major and a minor macOS update need to stage). The MEM and DISK labels
+  keep their blue and slate colors; swap is magenta. List CPU cells use the same colors. Disk busy: green, yellow from 60%, red from 100%. `WAIT`: yellow
   from 100 ms, red from 500 ms. MB/s (list and `DISK io`): yellow from 10, red from 100.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
@@ -785,7 +794,7 @@ odin test ptree -vet -strict-style       # tree model, synthetic snapshots
 odin test fallback -vet -strict-style    # ps fallback: parse, CPU delta, staleness
 odin test endproc -vet -strict-style     # end-process checks
 odin test inspect -vet -strict-style     # inspector: args parsing, text cleaning, caps
-odin test disk -vet -strict-style        # disk: statfs checks, sizes, volume attrs, folder order
+odin test disk -vet -strict-style        # disk: statfs checks, sizes, free level, volume attrs, folder order
 taskpolicy -a uv run tests/pty_zmon.py   # screen; private tmux server, never touches your sessions
 taskpolicy -a uv run tests/pty_scan.py    # scan, on a disposable fixture under $TMPDIR
 ```
@@ -941,7 +950,11 @@ from 30) and in the tree at 90. Names: an ad hoc signed copy of `/bin/sleep` und
 39-character name shown in full in the Selected panel title and its list row at 104
 columns. E colors, at 140 columns in an ANSI capture: the E share green below 80%, yellow
 below 95%, red from 95%, and P by the CPU colors, now and with six background-priority
-`yes` processes (E at least 95%, red).
+`yes` processes (E at least 95%, red). MEM and DISK free colors, in ANSI captures at 140
+(wide boxes), 104 (compact boxes), and in the ticker: the MEM number and meter in the
+color of `kern.memorystatus_vm_pressure_level` read around the capture, the DISK free
+number and meter by the free-space rule against `df -k ~`, and the labels still blue and
+109.
 
 Details panels, on disposable processes with synthetic arguments: `/bin/sh -c` with a
 580-character script and two more arguments, and the fixture started with `exec -a` under

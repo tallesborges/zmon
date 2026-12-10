@@ -191,6 +191,8 @@ Band_Values :: struct {
 	dio:      ^Disk_Io,
 	busy:     []f64, // disk busy %, summed operation time over wall time (can pass 100)
 	busy_now: f64,
+	mem_pr:   Pair, // the MEM value and meter: mem_pair
+	free_pr:  Pair, // the DISK free value and meter: free_pair
 }
 
 band_values :: proc(app: ^App) -> (v: Band_Values) {
@@ -233,7 +235,41 @@ band_values :: proc(app: ^App) -> (v: Band_Values) {
 	v.dio = &app.dio
 	v.busy = samples(&app.dio.busy)
 	v.busy_now = len(v.busy) > 0 ? v.busy[len(v.busy) - 1] : -1
+	v.mem_pr = mem_pair(app.mem_press)
+	v.free_pr = free_pair(&app.vol)
 	return
+}
+
+// MEM: macOS memory pressure, as the kernel reports it to apps: green normal, yellow
+// warn (the compressor holds about as much as is left uncompressed), red critical. Blue
+// when not read (--demo). Used % alone is not the signal: compressed memory counts as
+// used, and macOS fills memory on purpose.
+mem_pair :: proc(press: int) -> Pair {
+	switch press {
+	case 4:
+		return .Hot
+	case 2:
+		return .Warn
+	case 1:
+		return .Ok
+	}
+	return .Mem
+}
+
+// DISK free: green, yellow below 10% or 35G free, red below 5% or 15G (disk.free_level).
+// The volume color when not read.
+free_pair :: proc(vol: ^Volume) -> Pair {
+	if !vol.ok {
+		return .Disk
+	}
+	switch disk.free_level(vol.n) {
+	case .Critical:
+		return .Hot
+	case .Low:
+		return .Warn
+	case .Ok:
+	}
+	return .Ok
 }
 
 // Disk busy: green, yellow from 60%, red from 100% (operations overlap: more than one at
@@ -387,9 +423,9 @@ tiles_of :: proc(app: ^App, v: ^Band_Values) -> [5]Tile {
 	}
 	return {
 		{"CPU", v.cpu_now >= 0 ? fmt.tprintf("peak %.0f%%", v.cpu_peak) : "sampling", "", pct_text(v.cpu_now), nc.A_BOLD | attr_of(app, cpu_pr), attr_of(app, cpu_pr), .Cpu, "CPU", v.cpu_now >= 0 ? fmt.tprintf("pk %.0f%%", v.cpu_peak) : "sampling"},
-		{"MEM", mem_ctx, mem_ctx2, pct_text(v.mem_pct), nc.A_BOLD | attr_of(app, .Mem), attr_of(app, .Mem), .Mem, "MEM", v.used_gib >= 0 ? fmt.tprintf("%.1f/%.0fG", v.used_gib, v.tot_gib) : "not read"},
+		{"MEM", mem_ctx, mem_ctx2, pct_text(v.mem_pct), nc.A_BOLD | attr_of(app, .Mem), attr_of(app, v.mem_pr), .Mem, "MEM", v.used_gib >= 0 ? fmt.tprintf("%.1f/%.0fG", v.used_gib, v.tot_gib) : "not read"},
 		{"swap", swap_ctx, fmt.tprintf("of %dG", v.ceil_gib), fmt_swap_short(v.swap_now), nc.A_BOLD | (v.swap_pk > 0 ? attr_of(app, .Swap) : nc.A_DIM), swap_attr, .Swap, "swap", v.swap_pk > 0 ? fmt.tprintf("pk %s", fmt_swap_short(v.swap_pk)) : (v.swap_pk == 0 ? "none 60s" : "not read")},
-		{"DISK free", disk_ctx, "", disk_big, nc.A_BOLD | attr_of(app, .Disk), vol.ok ? attr_of(app, .Disk) : nc.A_DIM, .Disk, "DISK", disk_mini},
+		{"DISK free", disk_ctx, "", disk_big, nc.A_BOLD | attr_of(app, .Disk), vol.ok ? attr_of(app, v.free_pr) : nc.A_DIM, .Disk, "DISK", disk_mini},
 		io_tile(app, v),
 	}
 }
@@ -431,12 +467,12 @@ tile_line :: proc(app: ^App, y, x, w: int, t: ^Tile, v: ^Band_Values) {
 	case .Cpu:
 		draw_braille(app, y, x, w, 1, v.cpu, 0, 100, .Ok, cpu_pair, track = true)
 	case .Mem:
-		draw_meter(app, y, x, w, max(v.mem_pct, 0) / 100, .Mem)
+		draw_meter(app, y, x, w, max(v.mem_pct, 0) / 100, v.mem_pr)
 	case .Swap:
 		draw_braille(app, y, x, w, 1, v.swap, 0, f64(v.ceil_gib) * 1024, .Swap, track = true)
 	case .Disk:
 		if v.vol.ok {
-			draw_meter(app, y, x, w, disk.not_free(v.vol.n), .Disk)
+			draw_meter(app, y, x, w, disk.not_free(v.vol.n), v.free_pr)
 		} else {
 			draw_meter(app, y, x, w, 0, .Disk)
 		}
@@ -688,14 +724,14 @@ ticker_cpu :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 @(private = "file")
 ticker_mem :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 	put(app, y, x, "MEM", w, nc.A_BOLD | attr_of(app, .Mem))
-	put(app, y, x + 3, fit(pct_text(v.mem_pct), 5, right = true), w - 3)
+	put(app, y, x + 3, fit(pct_text(v.mem_pct), 5, right = true), w - 3, v.mem_pct < 0 ? nc.A_DIM : attr_of(app, v.mem_pr))
 	tail := v.used_gib >= 0 ? fmt.tprintf(" %.1f/%.0fG", v.used_gib, v.tot_gib) : ""
 	gw := w - 9 - strings.rune_count(tail)
 	if gw < 4 {
 		tail, gw = "", w - 9
 	}
 	if gw >= 4 {
-		draw_meter(app, y, x + 9, gw, max(v.mem_pct, 0) / 100, .Mem)
+		draw_meter(app, y, x + 9, gw, max(v.mem_pct, 0) / 100, v.mem_pr)
 	}
 	put(app, y, x + w - strings.rune_count(tail), tail, strings.rune_count(tail), nc.A_DIM)
 }
@@ -708,7 +744,7 @@ ticker_disk :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 	ix := x + 4
 	if v.vol.ok {
 		t := strings.concatenate({" ", disk.fmt_short(v.vol.n.avail)}, context.temp_allocator)
-		put(app, y, ix, t, x + w - ix)
+		put(app, y, ix, t, x + w - ix, attr_of(app, v.free_pr))
 		put(app, y, ix + len(t), " free", x + w - ix - len(t), nc.A_DIM)
 		ix += len(t) + 5
 	} else {

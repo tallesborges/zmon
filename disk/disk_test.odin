@@ -53,6 +53,22 @@ test_formats :: proc(tt: ^testing.T) {
 }
 
 @(test)
+test_free_level :: proc(tt: ^testing.T) {
+	big :: 926 * GIB
+	testing.expect_value(tt, free_level({146 * GIB, big}), Free_Level.Ok) // 15.8%
+	testing.expect_value(tt, free_level({93 * GIB, big}), Free_Level.Ok) // 10.04%
+	testing.expect_value(tt, free_level({92 * GIB, big}), Free_Level.Low) // 9.9%
+	testing.expect_value(tt, free_level({47 * GIB, big}), Free_Level.Low) // 5.08%
+	testing.expect_value(tt, free_level({46 * GIB, big}), Free_Level.Critical) // 4.97%
+	small :: 228 * GIB
+	testing.expect_value(tt, free_level({35 * GIB, small}), Free_Level.Ok) // 15.4%
+	testing.expect_value(tt, free_level({34 * GIB, small}), Free_Level.Low) // the 35G floor
+	testing.expect_value(tt, free_level({15 * GIB, small}), Free_Level.Low)
+	testing.expect_value(tt, free_level({15 * GIB - 1, small}), Free_Level.Critical) // the 15G floor
+	testing.expect_value(tt, free_level({0, 0}), Free_Level.Critical)
+}
+
+@(test)
 test_vol_name :: proc(tt: ^testing.T) {
 	name := "Example Volume"
 	buf: [64]u8

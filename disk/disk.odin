@@ -51,6 +51,25 @@ not_free :: proc(n: Numbers) -> f64 {
 	return 1 - f64(n.avail) / f64(n.total)
 }
 
+Free_Level :: enum {
+	Ok,
+	Low,
+	Critical,
+}
+
+// Low below 10% of the volume or 35G free, Critical below 5% or 15G, whichever is more
+// free. The floors are about what a major and a minor macOS update need to stage.
+free_level :: proc(n: Numbers) -> Free_Level {
+	pct := n.total > 0 ? 100 * f64(n.avail) / f64(n.total) : 0
+	switch {
+	case pct < 5 || n.avail < 15 * GIB:
+		return .Critical
+	case pct < 10 || n.avail < 35 * GIB:
+		return .Low
+	}
+	return .Ok
+}
+
 KIB :: 1024
 MIB :: 1024 * KIB
 GIB :: 1024 * MIB

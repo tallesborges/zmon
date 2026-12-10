@@ -108,6 +108,16 @@ sample_mem_used :: proc(s: ^Sampler) -> (bytes: u64, ok: bool) {
 	return min(pages * s.page_size, s.mem_total), true
 }
 
+// The kernel's memory pressure level as apps get it: 1 normal, 2 warn, 4 critical (the
+// DISPATCH_MEMORYPRESSURE_* values); 0 when it cannot be read. One sysctl, about 1 µs.
+sample_pressure :: proc() -> int {
+	v: i32
+	if !unix.sysctlbyname("kern.memorystatus_vm_pressure_level", &v) {
+		return 0
+	}
+	return int(v)
+}
+
 // struct xsw_usage (<sys/sysctl.h>)
 Swap_Usage :: struct {
 	total:    u64,

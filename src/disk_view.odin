@@ -363,7 +363,7 @@ volume_panel :: proc(app: ^App, wide: bool, iw: int) -> Panel {
 		append(&p.lines, L({"could not be read: ", attr_of(app, .Warn)}, {v.err, attr_of(app, .Warn)}))
 		return p
 	}
-	free := Seg{disk.fmt_size(v.n.avail), nc.A_BOLD | attr_of(app, .Disk)}
+	free := Seg{disk.fmt_size(v.n.avail), nc.A_BOLD | attr_of(app, free_pair(v))}
 	total := disk.fmt_size(v.n.total)
 	where_ := fmt.tprintf("%s %s %s", disk.device(v.from), app.g.dot, v.fstype)
 	if !v.local {
@@ -371,7 +371,7 @@ volume_panel :: proc(app: ^App, wide: bool, iw: int) -> Panel {
 	}
 	if wide {
 		kv(&p, "free", VOL_LABEL_W, free, {fmt.tprintf("  of %s", total), nc.A_DIM})
-		append(&p.lines, Insp_Line{meter_segs(app, iw, disk.not_free(v.n), .Disk), 0})
+		append(&p.lines, Insp_Line{meter_segs(app, iw, disk.not_free(v.n), free_pair(v)), 0})
 		if v.used_ok {
 			kv(&p, "used", VOL_LABEL_W, {disk.fmt_size(v.used), 0}, {"  by this volume", nc.A_DIM})
 		} else {
@@ -389,7 +389,7 @@ volume_panel :: proc(app: ^App, wide: bool, iw: int) -> Panel {
 	}
 	used := v.used_ok ? part({"used ", nc.A_DIM}, {disk.fmt_size(v.used), 0}, {" by this volume", nc.A_DIM}) : part({"used: not read", nc.A_DIM})
 	flow(&p.lines, {part({"free ", nc.A_DIM}, free, {fmt.tprintf(" of %s", total), nc.A_DIM}), used}, iw, fmt.tprintf(" %s ", app.g.dot))
-	append(&p.lines, Insp_Line{meter_segs(app, iw, disk.not_free(v.n), .Disk), 0})
+	append(&p.lines, Insp_Line{meter_segs(app, iw, disk.not_free(v.n), free_pair(v)), 0})
 	flow(&p.lines, {part({where_, nc.A_DIM}), part({inspect.mid(v.mount, max(1, iw)), nc.A_DIM})}, iw, fmt.tprintf(" %s ", app.g.dot))
 	if v.fstype == "apfs" {
 		append(&p.lines, L({"APFS: the container's volumes share its free space", nc.A_DIM}))
