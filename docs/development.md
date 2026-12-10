@@ -328,7 +328,8 @@ column. Slow reads, with
 `ZMON_INSPECT_DELAY_MS=2500` (a test hook that makes each read wait): `reading` at once,
 `esc` and navigation during the read, one worker thread, a new read waiting, refreshes
 not adding threads, the stale first read dropped and the second process shown, the
-worker gone when idle, `esc` from a files read, and `q` during a read exiting at once.
+worker gone when idle, `esc` from a files read, and `q` during a read exiting at once
+(`esc` and `q` in under half the read).
 
 Layouts, in `pty_zmon.py`: on `--demo` at 100 columns, the 3 tiles and separators,
 titles and context, the big numbers decoded with a copy of the font (`22%`, `59%`,

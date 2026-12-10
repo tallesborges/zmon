@@ -3773,9 +3773,10 @@ def files_checks():
         keys("BSpace")
         s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and d_["cnt"]["title"].startswith("Counted"), timeout=2)
         dt = time.monotonic() - t0
-        record("files: a slow read: 'reading', on its own thread; back at once", s is not None and n_reading == 2 and dt < 0.8, f"{n_reading} threads, back in {dt:.2f} s")
-        time.sleep(0.6)
-        record("files: the dropped read's thread is gone", threads(pfx) == 1, str(threads(pfx)))
+        # The listing takes about 12 s (1,200 files, 10 ms each); a busy Mac can add a few
+        # hundred ms to any key's round trip through tmux.
+        record("files: a slow read: 'reading', on its own thread; back at once", s is not None and n_reading == 2 and dt < 1.5, f"{n_reading} threads, back in {dt:.2f} s")
+        record("files: the dropped read's thread is gone", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
         keys("BSpace")
         pick_row("zqx-d/")
         keys("Enter")
@@ -4172,8 +4173,10 @@ def slow_checks():
         record("slow: i shows 'reading' at once", s is not None, insp_title(s))
         t0 = time.monotonic()
         keys("Escape")
-        s = wait_for(lambda s: insp(s) is None and detail(s) is not None, timeout=1)
-        record("slow: esc during the read returns to the list at once", s is not None and time.monotonic() - t0 < 0.6, f"{time.monotonic() - t0:.2f} s")
+        s = wait_for(lambda s: insp(s) is None and detail(s) is not None, timeout=1.25)
+        # "At once" is judged against the 2.5 s read: a blocked key would wait for it,
+        # while a busy Mac can add a few hundred ms to any key's round trip through tmux.
+        record("slow: esc during the read returns to the list at once (under half the read)", s is not None and time.monotonic() - t0 < 1.25, f"{time.monotonic() - t0:.2f} s")
         before = detail(cap())
         keys("j")
         s = wait_for(lambda s: (x := detail(s)) is not None and before is not None and x[0] != before[0], timeout=1)
@@ -4205,7 +4208,7 @@ def slow_checks():
         keys("q", "q")
         code, same = exited(pfx, timeout=3)
         dt = time.monotonic() - t0
-        record("slow: q, q during a read exits 0 at once (the read is left)", code == "0" and same and dt < 1.0, f"exit={code} in {dt:.2f} s")
+        record("slow: q, q during a read exits 0 at once (under half the read; the read is left)", code == "0" and same and dt < 1.25, f"exit={code} in {dt:.2f} s")
     finally:
         for p in pids:
             try:
