@@ -4156,21 +4156,18 @@ def demo_checks():
            and len(curses_syms) == 5 and all("(from libncursesw)" in l for l in curses_syms), f"{loaded} {len(curses_syms)} symbols")
 
 
+# The default run: every group that does not wait on zmon's own timers.
 GROUPS = (
     "demo_checks",
     "live_checks",
     "sort_checks",
     "tree_checks",
     "tree_mem_checks",
-    "ps_fake_checks",
-    "ps_real_checks",
     "search_checks",
-    "end_checks",
     "demo_end_check",
     "column_checks",
     "long_name_checks",
     "e_color_checks",
-    "pe_checks",
     "mem_disk_color_checks",
     "inspector_checks",
     "width_checks",
@@ -4183,19 +4180,28 @@ GROUPS = (
     "scope_checks",
     "selected_checks",
     "net_checks",
-    "slow_checks",
     "layout_checks",
     "polish_checks",
 )
+# Groups bound to zmon's timers (a ps query every 5 s, the 6.5 s no-force wait, a 2.5 s
+# read hook) or to the CPU load (P/E). Run them when a change touches their area.
+AREA_GROUPS = {
+    "ps_fake_checks": "the ps fallback",
+    "ps_real_checks": "the ps fallback",
+    "end_checks": "ending a process",
+    "slow_checks": "slow inspector reads",
+    "pe_checks": "the P/E split",
+}
 
 
 def main():
-    """Every group in order, or only the groups named as arguments:
+    """The default groups, --all for those and the area groups, or only the named groups:
     uv run tests/pty_zmon.py sort_checks pe_checks"""
-    names = sys.argv[1:] or list(GROUPS)
-    unknown = [n for n in names if n not in GROUPS]
+    args = sys.argv[1:]
+    names = list(GROUPS) + list(AREA_GROUPS) if args == ["--all"] else args or list(GROUPS)
+    unknown = [n for n in names if n not in GROUPS and n not in AREA_GROUPS]
     if unknown:
-        sys.exit(f"unknown group {' '.join(unknown)}; groups: {' '.join(GROUPS)}")
+        sys.exit(f"unknown group {' '.join(unknown)}; default groups: {' '.join(GROUPS)}; area groups: {' '.join(AREA_GROUPS)}")
     setup()
     for n in names:
         print(f"== {n}", flush=True)
