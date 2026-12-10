@@ -10,7 +10,7 @@ import "../inspect"
 // The volume that holds the scan root: free space and size from one statfs call, and
 // this volume's own use from getattrlist (no scan). Read at start, every VOLUME_EVERY samples, and when the
 // Disk view opens. statfs runs on the UI thread: on a local volume it returns at once;
-// a hung network mount would stall it (see README).
+// a hung network mount would stall it (see "Disk limits" in docs/design.md).
 VOLUME_EVERY :: 5
 
 MFSTYPENAMELEN :: 16
