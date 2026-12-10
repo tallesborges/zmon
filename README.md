@@ -51,6 +51,8 @@ Processes (live):
 | `home`/`end`, `g`/`G` | first/last row |
 | `m` | sort by memory, highest first (the default) |
 | `c` | sort by CPU, highest first |
+| `w` | sort by WAIT (ready to run, no free core), highest first |
+| `d` | sort by DISK (read + write per second), highest first |
 | `t` | switch between the list (the default) and the tree |
 | `right`, `l` | tree: expand; on an expanded process, go to its first child |
 | `left`, `h` | tree: collapse; on a collapsed process or a leaf, go to its parent |
@@ -571,8 +573,8 @@ Layout (P3 with a Selected panel), live:
   columns, or when the frame does not fit, the list is bare as before, with the view
   rule and the detail line.
 - zmon starts with a flat list of every process, sorted by memory, highest first, with
-  the top row selected. The header marks the sort column: `MEM ↓` or `CPU ↓`. Unknown
-  values (`-`) sort last; equal values are in PID order, so rows do not swap at random.
+  the top row selected. The header marks the sort column: `MEM ↓`, `CPU ↓`, `WAIT ↓`, or
+  `DISK ↓`. Unknown values (`-`, and `·` for WAIT and DISK) sort last; equal values are in PID order, so rows do not swap at random.
 - `t` switches to the tree and back. The selection stays on the same process: in the
   tree, its ancestors expand so it is visible. Everything else in the tree starts
   collapsed. `▸` marks a collapsed process with children, `▾` an expanded one.
@@ -600,7 +602,9 @@ Layout (P3 with a Selected panel), live:
   each process keeps the place it was ranked at (a process that started since is placed
   by its value when first seen). Exited processes leave at once and new ones show at
   once. In the tree, the same applies to siblings.
-- `m` and `c` rerank at once, also when that sort is already active; the next
+- `w` and `d` also move the selection to the first row, so the process that waits or
+  uses the disk most is in view; `m` and `c` keep the selection on its process.
+- `m`, `c`, `w`, and `d` rerank at once, also when that sort is already active; the next
   automatic rerank is 5 s later.
 - Row navigation (`up`/`down`, `j`/`k`, `pgup`/`pgdn`, `g`/`G`, `home`/`end`, and in
   the tree `h`/`l`, arrows, `enter`, `space`) holds the automatic rerank until 5 s after
@@ -842,7 +846,9 @@ at the bottom): the order held over 2 refreshes with the burner not on top, `j` 
 1.2 s holding the rerank past 5 s, the selection kept through the rerank, the burner
 first (by `g`) 6.5 s after the last `j`, `c` again
 reranking at once (the in-order checks capture before the next refresh, retried up to 5
-times), `/PID enter`
+times), `w` and `d` giving `WAIT ↓` and `DISK ↓` with that column non-increasing and
+`·` last, and with a disposable writer (fsync'd writes to a file under the test's
+folder) `d` putting it on the first row, `/PID enter`
 selecting the child in the list, the selection kept over two refreshes as CPU ranks
 move, `t` showing the same child in the tree with its ancestors expanded, `m` ordering
 the tree siblings by memory (`zmon` before `sleep`), and `t` back to the list. Tree

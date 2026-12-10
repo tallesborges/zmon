@@ -659,7 +659,7 @@ draw :: proc(app: ^App) {
 			draw_inspector_footer(app, rows - 1, cols)
 		} else if !draw_end_footer(app, rows - 1, cols) && !draw_layout_note(app, rows - 1, cols) {
 			view := app.tree.flat ? "" : fmt.tprintf("%s fold  ", app.g.fold)
-			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c sort  t %s  i inspect  / search  %sq quit  K end process  v layout", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
+			put(app, rows - 1, 0, fmt.tprintf("%s select  %sm/c/w/d sort  t %s  i inspect  / search  %sq quit  K end process  v layout", app.g.keys, view, app.tree.flat ? "tree" : "list", scan_keys), cols, nc.A_DIM)
 		}
 	} else {
 		put(app, 0, 0, fmt.tprintf("DEMO DATA %s fixture, not live", app.g.dot), cols, attr_of(app, .Warn))
@@ -776,6 +776,11 @@ handle_key :: proc(app: ^App, ch: c.int) -> bool {
 			ptree.set_sort(t, .Mem, mono_ns(app))
 		case 'c':
 			ptree.set_sort(t, .Cpu, mono_ns(app))
+		case 'w', 'd':
+			// These find the process that waits or uses the disk most: the selection goes
+			// to the first row, so the top of the new order is in view.
+			ptree.set_sort(t, ch == 'w' ? .Wait : .Disk, mono_ns(app))
+			ptree.select_row(t, 0)
 		case 't':
 			ptree.set_flat(t, !t.flat, mono_ns(app))
 		}

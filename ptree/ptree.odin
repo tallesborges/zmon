@@ -57,6 +57,8 @@ RERANK_NS :: i64(5_000_000_000)
 Sort :: enum {
 	Mem,
 	Cpu,
+	Wait, // wait_ms: ready to run, no free core
+	Disk, // rd_bps + wr_bps
 }
 
 Tree :: struct {
@@ -436,6 +438,11 @@ sort_value :: proc(t: ^Tree, i: int) -> f64 {
 		return t.cpu_pct[i]
 	case .Mem:
 		return t.flat ? f64(t.procs[i].mem) : tree_value(t.sub[i])
+	case .Wait:
+		return t.wait_ms[i]
+	case .Disk:
+		rd, wr := t.rd_bps[i], t.wr_bps[i]
+		return rd < 0 || wr < 0 ? -1 : rd + wr
 	}
 	return -1
 }

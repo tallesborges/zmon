@@ -118,6 +118,30 @@ test_wait_and_disk_rates :: proc(tt: ^testing.T) {
 }
 
 @(test)
+test_sort_by_wait_and_disk :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	t.flat = true
+	io :: proc(s: [dynamic]Proc, run, rd, wr: [4]i64) {
+		// build, editor, cc, ld (indexes 3..6) get readable I/O; root and daemon do not.
+		for k in 0 ..< 4 {
+			s[3 + k].run_ns, s[3 + k].rd, s[3 + k].wr = run[k], rd[k], wr[k]
+		}
+	}
+	s := base()
+	io(s, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0})
+	update(&t, s[:], 1 * SEC, 1000)
+	s = base()
+	// Over 1 s (no CPU time): waits 100, 0, 300, 50 ms; disk 0, 5000, 1000+1000, 0 B/s.
+	io(s, {SEC / 10, 0, SEC * 3 / 10, SEC / 20}, {0, 5000, 1000, 0}, {0, 0, 1000, 0})
+	update(&t, s[:], 2 * SEC, 2000)
+	set_sort(&t, .Wait, 2 * SEC)
+	expect_rows(tt, &t, {"cc", "build", "ld", "shell", "editor", "root", "daemon"})
+	set_sort(&t, .Disk, 2 * SEC)
+	expect_rows(tt, &t, {"editor", "cc", "shell", "build", "ld", "root", "daemon"})
+}
+
+@(test)
 test_selection_survives_insert_above :: proc(tt: ^testing.T) {
 	t: Tree
 	defer destroy(&t)

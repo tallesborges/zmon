@@ -267,7 +267,9 @@ draw_tree :: proc(app: ^App, y, h, w: int, x0 := 0, pad := 0, detail := true) {
 	if has_header {
 		cpu_h := t.sort == .Cpu ? fmt.tprintf("CPU %s", app.g.down) : "CPU%"
 		mem_h := t.sort == .Mem ? fmt.tprintf("%s %s", mem_name, app.g.down) : mem_name
-		io_h := io_w > 0 ? strings.concatenate({fit("WAIT", WAIT_W, true), fit("DISK", DISK_W, true)}, context.temp_allocator) : ""
+		wait_h := t.sort == .Wait ? fmt.tprintf("WAIT %s", app.g.down) : "WAIT"
+		disk_h := t.sort == .Disk ? fmt.tprintf("DISK %s", app.g.down) : "DISK"
+		io_h := io_w > 0 ? strings.concatenate({fit(wait_h, WAIT_W, true), fit(disk_h, DISK_W, true)}, context.temp_allocator) : ""
 		hdr := strings.concatenate({" ", fit("PROCESS", name_w), fit(pid_w > 0 ? "PID" : "", pid_w, true), fit(user_w > 0 ? " USER" : "", user_w), fit(cpu_h, cpu_w, true), io_h, fit(mem_h, mem_w, true), fit("", bar_w), fit(up_w > 0 ? "UP" : "", up_w, true)}, context.temp_allocator)
 		put(app, row_y, x0, hdr, cols, nc.A_BOLD)
 		row_y += 1

@@ -518,6 +518,34 @@ def sort_now(key, header, _unused):
     return lines, rows, tries
 
 
+WRITER = """
+import os, sys, time
+p, end, buf = sys.argv[1], time.time() + float(sys.argv[2]), b"z" * (1 << 20)
+try:
+    while time.time() < end:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        for _ in range(64):
+            os.write(fd, buf)
+        os.fsync(fd)
+        os.close(fd)
+finally:
+    if os.path.exists(p):
+        os.unlink(p)
+"""
+
+
+def io_value(v):
+    """A WAIT or DISK cell as a number (ms or MB/s); empty is 0; None for "·" or "-"."""
+    if v in ("·", "-"):
+        return None
+    if v == "":
+        return 0.0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|M|G)", v)
+    if m is None:
+        return None
+    return float(m.group(1)) * {"ms": 1, "s": 1000, "M": 1, "G": 1000}[m.group(2)]
+
+
 def order_of(rows):
     return [r[0] for r in rows]
 
@@ -583,6 +611,38 @@ def sort_checks():
         burner.kill()
         lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
         record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
+
+        # w and d rank by WAIT and by DISK (read + write) at once, unknown ("·", "-") last.
+        # A disposable writer (fsync'd writes to a file under OUT) must come to the top
+        # with d, from wherever it was.
+        wpath = os.path.join(OUT, "zqx-writer.bin")
+        writer = subprocess.Popen([sys.executable, "-c", WRITER, wpath, "20"])
+        spawned.append(writer)
+        time.sleep(3)
+        for key, name, col in (("w", "WAIT", 0), ("d", "DISK", 1)):
+            got = None
+            for tries in range(1, 6):
+                keys(key)
+                wait_for(lambda s: f"{name} ↓" in s, timeout=1)
+                time.sleep(0.15)
+                lines, _ = cap_marked()
+                h, rows = list_rows(lines)
+                cells = [io_cells(lines, i) for i in range(h + 1, h + 1 + len(rows))] if h is not None else []
+                vals = [io_value(c[col]) for c in cells if c is not None]
+                if vals and ordered([v if v is not None else "-" for v in vals], float):
+                    got = (lines, rows, vals)
+                    break
+                time.sleep(0.3)
+            record(f"sort: {key} sorts by {name} at once ({name} ↓), unknown last", got is not None, f"{tries} tries: {vals[:10]}")
+            if key == "d":
+                save("sort-disk", "\n".join(got[0] if got else cap_marked()[0]))
+                top = got[1][0] if got and got[1] else None
+                record("sort: d puts the disposable writer on the first row", top is not None and top[3] == writer.pid, f"top {top and top[3]} writer {writer.pid}")
+        writer.kill()
+        writer.wait()
+        if os.path.exists(wpath):
+            os.unlink(wpath)
+        keys("c")
 
         s = goto_pid(kid)
         record("sort: / PID enter selects it in the list, view stays a list", s is not None and "t tree" in s and tree_line(s, "sleep") is None, str(detail(cap())))
