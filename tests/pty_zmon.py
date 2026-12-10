@@ -1053,8 +1053,7 @@ def demo_swap(i):
 FAKE_PS = r"""#!/bin/sh
 d='@DIR@'
 n=$(/bin/cat "$d/n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$d/n"
-t=$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')
-echo "start $n $t $$ $LC_ALL $*" >> "$d/log"
+echo "start $n $ZQX_T $$ $LC_ALL $*" >> "$d/log"
 case $(/bin/cat "$d/mode") in
 count)
     cs=$((n * 250))
@@ -1069,12 +1068,40 @@ echo "end $n" >> "$d/log"
 """
 
 
+# The fake ps is this program, which notes the time first and then runs the script: the
+# start-up of a shell and a timer program can take a second on a busy Mac and would shift
+# the logged start of one query against the next. With no arguments it only exits: the
+# first run of a new binary takes about 0.3 s more (macOS checks it), so fake_ps runs it
+# once before zmon does.
+STAMP_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    struct timeval tv;
+    char t[32];
+    char *args[64] = {"/bin/sh", SCRIPT};
+    if (argc < 2) return 0;
+    gettimeofday(&tv, 0);
+    snprintf(t, sizeof t, "%ld.%03d", (long)tv.tv_sec, (int)(tv.tv_usec / 1000));
+    setenv("ZQX_T", t, 1);
+    for (int i = 1; i < argc && i < 62; i++) args[i + 1] = argv[i];
+    execv("/bin/sh", args);
+    return 127;
+}
+"""
+
+
 def fake_ps(mode):
     d = tempfile.mkdtemp(prefix="zmon-fakeps.", dir=OUT)
     path = os.path.join(d, "ps")
-    with open(path, "w") as f:
+    with open(path + ".sh", "w") as f:
         f.write(FAKE_PS.replace("@DIR@", d))
-    os.chmod(path, 0o755)
+    with open(path + ".c", "w") as f:
+        f.write(STAMP_C)
+    subprocess.run(["cc", f"-DSCRIPT=\"{path}.sh\"", "-o", path, path + ".c"], check=True)
+    subprocess.run([path], check=True)
     set_mode(d, mode)
     return d, path
 
@@ -1126,8 +1153,8 @@ def ps_fake_checks():
         c = sel_cells()
         log = ps_log(d)
         dt = float(log[1][2]) - float(log[0][2]) if len(log) >= 2 else 0
-        # dt is measured inside the fake ps, after its own start-up (which varies); zmon
-        # measures from its spawn, so allow 12%.
+        # dt is measured inside the fake ps, right after its exec; zmon measures from its
+        # spawn, so allow 12%.
         want = 2.5 / dt * 100 if dt else 0
         record("psfake: second query 5 s later", 4.5 <= dt <= 6.2, f"{dt:.2f} s")
         record("psfake: CPU = CPU time change / real interval", c is not None and c[1] != "-" and abs(float(c[1]) - want) <= max(4, want * 0.12), f"{c and c[1]} want {want:.1f}")

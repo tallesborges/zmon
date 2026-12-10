@@ -112,7 +112,9 @@ prompt), exact PID first and a duplicate's PID as one row, every match exiting, 
 30x12 layout with the group count kept. The other users' group gets CPU and an `R` MEM
 total via ps.
 
-ps fallback, with a fake ps (`ZMON_PS_BIN`, a shell script that logs each call): the
+ps fallback, with a fake ps (`ZMON_PS_BIN`: a small C program that notes the time at its
+exec and runs a shell script that logs each call; run once before zmon, since the first
+run of a new binary takes about 0.3 s more): the
 query arguments and `LC_ALL=C`, denied PIDs only (1 in; 0 and zmon out), RSS at the
 first query and CPU `-` until the second, the second query about 5 s later, CPU equal
 to the CPU time change over the real interval, bad output keeping values and then `-`
