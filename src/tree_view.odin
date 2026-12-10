@@ -7,6 +7,7 @@ import "core:time"
 
 import nc "../curses"
 import "../fallback"
+import "../level"
 import "../ptree"
 
 TREE_WIDE_MIN :: 40 // narrower panes drop the UP column; the detail line still has it
@@ -163,16 +164,8 @@ fmt_rate_plain :: proc(mbs: f64) -> string {
 	return strings.trim_suffix(fmt_rate(mbs), "M")
 }
 
-// Wait per second: yellow from 100 ms (a tenth of each second ready but not on a core),
-// red from 500 ms.
 wait_pair :: proc(ms: f64) -> Pair {
-	switch {
-	case ms >= 500:
-		return .Hot
-	case ms >= 100:
-		return .Warn
-	}
-	return .None
+	return level_pair(level.wait(ms))
 }
 
 fmt_mem :: proc(b: i64) -> string {

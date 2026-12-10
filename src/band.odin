@@ -7,6 +7,7 @@ import "core:strings"
 
 import nc "../curses"
 import "../disk"
+import "../level"
 
 // The top band: CPU, memory, and swap over the last 60 s (1 s samples), in one of two
 // layouts. tiles is the default; --layout ticker starts with the other, and v switches.
@@ -240,20 +241,9 @@ band_values :: proc(app: ^App) -> (v: Band_Values) {
 	return
 }
 
-// MEM: macOS memory pressure, as the kernel reports it to apps: green normal, yellow
-// warn (the compressor holds about as much as is left uncompressed), red critical. Blue
-// when not read (--demo). Used % alone is not the signal: compressed memory counts as
-// used, and macOS fills memory on purpose.
+// MEM: memory pressure (level.pressure); blue when not read (--demo).
 mem_pair :: proc(press: int) -> Pair {
-	switch press {
-	case 4:
-		return .Hot
-	case 2:
-		return .Warn
-	case 1:
-		return .Ok
-	}
-	return .Mem
+	return level_pair(level.pressure(press), .Mem)
 }
 
 // DISK free: green, yellow below 10% or 35G free, red below 5% or 15G (disk.free_level).
@@ -272,16 +262,8 @@ free_pair :: proc(vol: ^Volume) -> Pair {
 	return .Ok
 }
 
-// Disk busy: green, yellow from 60%, red from 100% (operations overlap: more than one at
-// a time on average).
 busy_pair :: proc(v: f64) -> Pair {
-	switch {
-	case v >= 100:
-		return .Hot
-	case v >= 60:
-		return .Warn
-	}
-	return .Ok
+	return level_pair(level.busy(v))
 }
 
 // MB/s in a tile: "4.4", "670.5", "1234".
@@ -310,28 +292,12 @@ fmt_mbs_short :: proc(v: f64) -> string {
 	return fmt.tprintf("%.0f", v)
 }
 
-// Per-process and per-disk throughput: yellow from 10 MB/s, red from 100 MB/s.
 io_pair :: proc(mbs: f64) -> Pair {
-	switch {
-	case mbs >= 100:
-		return .Hot
-	case mbs >= 10:
-		return .Warn
-	}
-	return .None
+	return level_pair(level.io(mbs))
 }
 
-// E-core load: green, yellow from 80%, red from 95%. In normal use the E-cores often
-// pass the CPU thresholds (50%, 75%) with nothing wrong, so red here means "the E-cores
-// are full and background work waits".
 e_pair :: proc(v: f64) -> Pair {
-	switch {
-	case v >= 95:
-		return .Hot
-	case v >= 80:
-		return .Warn
-	}
-	return .Ok
+	return level_pair(level.e_cores(v))
 }
 
 // "E 100% · P 6%" (or "E100 P6" with short), "" when the split is not known.

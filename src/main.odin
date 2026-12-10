@@ -14,6 +14,7 @@ import "core:time"
 
 import nc "../curses"
 import "../fallback"
+import "../level"
 import "../ptree"
 
 foreign import system "system:System"
@@ -113,14 +114,22 @@ on_track :: proc(p: Pair) -> Pair {
 	return p
 }
 
-cpu_pair :: proc(v: f64) -> Pair {
-	switch {
-	case v >= 75:
-		return .Hot
-	case v >= 50:
+// The color pair of a level; unknown is the pair for level.None.
+level_pair :: proc(l: level.Level, unknown := Pair.None) -> Pair {
+	switch l {
+	case .Ok:
+		return .Ok
+	case .Warn:
 		return .Warn
+	case .Hot:
+		return .Hot
+	case .None:
 	}
-	return .Ok
+	return unknown
+}
+
+cpu_pair :: proc(v: f64) -> Pair {
+	return level_pair(level.cpu(v))
 }
 
 Glyphs :: struct {
