@@ -673,21 +673,36 @@ test_tree_sort_by_tree_memory :: proc(tt: ^testing.T) {
 	testing.expect_value(tt, t.ranked_ns, 8 * SEC)
 }
 
-@(test)
-test_tree_totals_linear :: proc(tt: ^testing.T) {
+// A fresh tree's first update() on a chain of n processes: the totals at both ends, and
+// the seconds it took.
+chain_update :: proc(tt: ^testing.T, n: int) -> f64 {
 	t: Tree
 	defer destroy(&t)
-	// A chain of 100,000 processes: summing by walking ancestors would be ~5e9 steps.
-	N :: 100_000
-	s := make([dynamic]Proc, 0, N, context.temp_allocator)
-	for i in 0 ..< N {
+	s := make([dynamic]Proc, 0, n, context.temp_allocator)
+	for i in 0 ..< n {
 		append(&s, mk(i32(i + 1), i32(i), i64(i + 1), "n", 0, 1 << 10))
 	}
 	start := time.tick_now()
 	update(&t, s[:], SEC, 0)
-	took := time.tick_since(start)
-	testing.expect_value(tt, tot(&t, 1), Total{N, N << 10, N, 0, 0})
-	testing.expect_value(tt, tot(&t, N), Total{1, 1 << 10, 1, 0, 0})
-	testing.expectf(tt, time.duration_seconds(took) < 10, "update took %v (debug build: about 1 s; quadratic: minutes)", took)
+	took := time.duration_seconds(time.tick_since(start))
+	testing.expect_value(tt, tot(&t, 1), Total{n, i64(n) << 10, n, 0, 0})
+	testing.expect_value(tt, tot(&t, i32(n)), Total{1, 1 << 10, 1, 0, 0})
+	return took
+}
+
+@(test)
+test_tree_totals_linear :: proc(tt: ^testing.T) {
+	// A chain of 100,000 processes: summing by walking ancestors would be ~5e9 steps.
+	// Timed against a chain 10 times shorter in the same run, so a busy machine slows
+	// both: linear takes about 10 times as long, quadratic about 100. The best of 3
+	// interleaved runs of each keeps a burst of load in one run from deciding.
+	SMALL :: 10_000
+	N :: 100_000
+	small, large := max(f64), max(f64)
+	for _ in 0 ..< 3 {
+		small = min(small, chain_update(tt, SMALL))
+		large = min(large, chain_update(tt, N))
+	}
+	testing.expectf(tt, large < 30 * small, "update: %v s for %d, %v s for %d (linear: about 10 times; quadratic: about 100)", large, N, small, SMALL)
 }
 

@@ -36,7 +36,9 @@ what is expanded, descendants without the process, mixed footprint and RSS kept 
 (the shown value the footprint part), all unknown as unknown, RSS only, an exit with
 the orphan reparented, PID reuse counted as the new process only, sibling order by tree
 memory against list order by process memory, `t` reranking at once in MEM but not in
-CPU, the 5 s hold on tree values, and a 100,000-process chain summed in one pass. Sort
+CPU, the 5 s hold on tree values, and a 100,000-process chain summed in one pass (timed
+against a 10,000-process chain in the same run, best of 3 each: under 30 times as long;
+linear is about 10, quadratic about 100). Sort
 and view: the flat list by MEM and by
 CPU (unknowns last, ties by PID, every process listed), the first row selected at
 start, the selection following its process when its rank changes, a gone selection in
