@@ -147,10 +147,6 @@ SAMPLES = 60
 BITS = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]]  # [dot column][dot row from top]
 
 
-def is_braille(ch):
-    return "\u2800" <= ch <= "\u28ff"
-
-
 def ref_dot(history, j, d):
     """Reference for zmon's dot_value: max over the window samples of dot column j."""
     a = j * SAMPLES // d
@@ -3386,6 +3382,9 @@ def files_checks():
         exp = expected_files(f"{root}/zqx-many")
         got = file_rows_d(disk_screen(s))
         record("files: 1,200 files: the largest 500 kept, the count of all said", s is not None and got[0][1:3] == (exp[0][0], fsize(exp[0][1])) and "1,200 files here" in (files_summary(disk_screen(s))[0] or ""), str(got[:1]))
+        keys("G")  # the tail shows a real top-500 file dropped by the trim
+        s = wait_for(lambda s: (r := [x for x in file_rows_d(disk_screen(s)) if x[0]]) and r[0][1] == exp[499][0], timeout=2)
+        record("files: G: the 500th largest", s is not None, str([x for x in file_rows_d(disk_screen(cap())) if x[0]]))
         keys("BSpace", "BSpace")
         resize(44, 34)
         pick_row("zqx-d/")
@@ -3809,15 +3808,24 @@ def slow_checks():
         keys("j")
         s = wait_for(lambda s: (x := detail(s)) is not None and before is not None and x[0] != before[0], timeout=1)
         record("slow: navigation works while the read runs", s is not None)
+        n = threads(pfx)
+        record("slow: one worker thread (main + 1)", n == 2, str(n))
         goto_pid(b)
         keys("i")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["right"].startswith("waiting for an earlier read"), timeout=1)
         record("slow: a new read waits for the running one", s is not None, insp_title(s))
+        keys("r", "r", "r")  # refresh presses while waiting: still one read at a time
+        seen, end = set(), time.monotonic() + 0.6
+        while time.monotonic() < end:
+            seen.add(threads(pfx))
+            time.sleep(0.05)
+        record("slow: refreshes do not add threads", max(seen) == 2, str(sorted(seen)))
         s = wait_for(lambda s: (i := insp(s)) is not None and "snapshot" in i["right"], timeout=8)
         save("slow-done", s if s is not None else cap())
         i = insp(s)
         record("slow: the second process's details arrive; the first (stale) read is dropped", s is not None and i["pid"] == b
                and dict(d_args(i)).get(3) == "zqx-second" and "zqx-first" not in s, insp_title(s))
+        record("slow: the worker is gone when idle", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
         keys("f")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["right"].startswith("reading"), timeout=1)
         keys("Escape")
@@ -3910,6 +3918,7 @@ def layout_checks():
     seg = [[r.ljust(100)[x:x + tw] for r in band] for x in xs]
     nums = [big_decode(t[1:4], 0) for t in seg]
     record("tiles: big numbers 22%, 59%, 600M", nums == ["22%", "59%", "600M"], str(nums))
+    record("tiles: MEM's second context: the 60 s change, +1.4G/60s", seg[1][3].rstrip().endswith("+1.4G/60s"), repr(seg[1][3].rstrip()[-12:]))
     record("tiles: CPU line = the 60 s history, 0-100%, every cell", seg[0][4] == ref_plot(cpu_hist, tw, 1, 0, 100)[0], repr(seg[0][4]))
     record("tiles: MEM meter: 59% of the track", seg[1][4] == ref_meter(pct / 100, tw), repr(seg[1][4]))
     record("tiles: swap line on 0-2 GiB, missing sample '?', every cell", seg[2][4] == ref_plot(swap_hist, tw, 1, 0, 2048)[0], repr(seg[2][4]))
@@ -4118,6 +4127,7 @@ def demo_checks():
     record("worker selected at start; down, down to the last row and no further, up", seen == ["worker", "editor", "helper", "terminal"], str(seen))
 
     for w, h, name, check in [
+        (24, 5, "24x5", lambda s: selected(s) == "terminal"),  # the smallest size that draws the list
         (18, 5, "18x5", lambda s: "18x5: too small" in s),
         (100, 30, "back-100x30", lambda s: "1H CHANGE" in s and "3/4 terminal" in s),
     ]:

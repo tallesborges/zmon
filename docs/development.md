@@ -104,11 +104,12 @@ covers it: what zmon refuses or never does, that its numbers match the system, t
 and the smallest size of each view. Logic with a unit test, the same layout at many
 widths, and exact colors and styles are left to the unit tests or to the eye.
 
-Default groups, on `--demo`: the fixture rows, the keys, the 18x5 message, `q` and
-`ctrl-c` exits with the termios restored, the C locale, and Homebrew `libncursesw` 6.6
-(`demo_checks`); the tiles' big numbers, CPU and swap lines and MEM meter against a
-reference renderer, `v` between the two layouts, 40-column tiles, the 40-column ticker,
-and bad `--layout` values (`layout_checks`).
+Default groups, on `--demo`: the fixture rows, the keys, the list at 24x5 (the smallest
+size that draws it), the 18x5 message, `q` and `ctrl-c` exits with the termios
+restored, the C locale, and Homebrew `libncursesw` 6.6 (`demo_checks`); the tiles' big
+numbers, CPU and swap lines and MEM meter against a reference renderer, MEM's 60 s
+change, `v` between the two layouts, 40-column tiles, the 40-column ticker, and bad
+`--layout` values (`layout_checks`).
 
 Live, against the system: the band against `vm_stat`, `sysctl`, and `hw.perflevelN`
 (MEM used and percent, swap and its scale, CPU and its E and P shares), `DISK io`, empty
@@ -165,8 +166,9 @@ no force quit after 6.5 s, force quit only on its own confirmation, children lef
 running, the app's quit request, the refusals (PID 0 and 1, zmon and its shell, another
 user, `/usr/sbin`), `K` as search text, and no helper left (`end_checks`); slow reads
 with `ZMON_INSPECT_DELAY_MS=2500`: `esc`, navigation, and `q` at once (under half the
-read), a new read waiting, and a stale read dropped (`slow_checks`); the P/E split of a
-normal and a background-priority `yes`, 79 columns, an idle process, and another user's
+read), one worker thread, a new read waiting, refreshes adding no thread, a stale read
+dropped, and the worker gone when idle (`slow_checks`); the P/E split of a normal and a
+background-priority `yes`, 79 columns, an idle process, and another user's
 (`pe_checks`).
 
 `pty_scan.py` builds a fixture (1,200+ dirs, a hard link, symlinks to a file and to an
