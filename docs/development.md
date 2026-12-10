@@ -72,15 +72,16 @@ the list frame at 40x14, the bare list under the rule at 22 columns, and the 3-r
 ticker with its disk part and the list frame at 40x10. Sort and view, with
 the test shell's `/bin/sleep` child: the start screen is a flat list with `MEM ↓`, its
 MEM column non-increasing with `-` last right after `m`, the top row selected (checked
-by its gutter mark), `c` giving `CPU ↓` with a non-increasing CPU column at once and
-no scan, and with a CPU burner (`yes`) started then (new, so placed by its first value
-at the bottom): the order held over 2 refreshes with the burner not on top, `j` every
+by its gutter mark), `c` giving `CPU ↓` with a non-increasing CPU column at once (once 5 rows have a CPU
+value) and no scan, and with a CPU burner (`yes`) started then (new, so placed by its first value
+at the bottom): the order held over 2 refreshes with the burner off screen, `j` every
 1.2 s holding the rerank past 5 s, the selection kept through the rerank, the burner
-first (by `g`) 6.5 s after the last `j`, `c` again
+up on screen (by `g`, found by PID; other busy processes can rank above it) 6.5 s after
+the last `j`, `c` again
 reranking at once (the in-order checks capture before the next refresh, retried up to 5
 times), `w` and `d` giving `WAIT ↓` and `DISK ↓` with that column non-increasing and
 `·` last, and with a disposable writer (fsync'd writes to a file under the test's
-folder) `d` putting it on the first row, `/PID enter`
+folder) `d` putting it on screen (found by PID), `/PID enter`
 selecting the child in the list, the selection kept over two refreshes as CPU ranks
 move, `t` showing the same child in the tree with its ancestors expanded, `m` ordering
 the tree siblings by memory (`zmon` before `sleep`), and `t` back to the list. Tree
@@ -171,7 +172,8 @@ below 95%, red from 95%, and P by the CPU colors, now and with six background-pr
 background-priority `yes` (`taskpolicy -b`) with E at least 98% of its CPU, a
 normal-priority one with some P and a larger P share (only that, since a loaded Mac moves
 it to E cores too), P + E within 2 points of `cpu` and `up` still on
-the first row; at 79 columns the split ending the first row after `disk`; an idle
+the first row; at 79 columns, on the normal one, the split ending the first row after
+`disk`; an idle
 `/bin/sleep` with no split; WindowServer with `P/E ·` from 5% CPU (no split below);
 nothing on a Mac with one kind of core. MEM and DISK free colors, in ANSI captures at 140
 (wide boxes), 104 (compact boxes), and in the ticker: the MEM number and meter in the

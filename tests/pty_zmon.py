@@ -547,11 +547,13 @@ def io_value(v):
 
 
 def order_of(rows):
-    return [r[0] for r in rows]
+    """Each row's PID (its name when the pane has no PID column): a busy Mac can show
+    several processes with one name, and those would drop out of common_order."""
+    return [r[3] if r[3] is not None else r[0] for r in rows]
 
 
 def common_order(a, b):
-    """Names unique in both lists and in both, in each list's order."""
+    """Keys unique in both lists and in both, in each list's order."""
     common = {n for n in a if a.count(n) == 1 and b.count(n) == 1}
     return [n for n in a if n in common], [n for n in b if n in common]
 
@@ -576,29 +578,33 @@ def sort_checks():
 
         # c ranks at once. The values refresh each second but the order only every 5 s, so
         # the CPU column is in order only until the next refresh: retry if one came first.
+        # CPU is unknown until the second sample; wait for it, or the order says nothing.
+        wait_for(lambda s: sum(r[1] != "-" for r in list_rows(s.splitlines())[1]) >= 5, timeout=4)
         lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
         save("sort-cpu", "\n".join(lines))
-        record("sort: c sorts by CPU at once, unknown last", ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
+        record("sort: c sorts by CPU at once, unknown last", sum(r[1] != "-" for r in rows) >= 5 and ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
         record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
 
         # Cadence, with a CPU burner started now: it is new, so it is placed by its first
         # value (no CPU yet: at the bottom, off screen) and held there until a rerank, when
-        # it jumps to the top. That makes the rerank visible on any machine.
+        # it moves up among the busiest rows. That makes the rerank visible on any machine.
+        # Other busy processes can outrank it, so only "on screen" is asserted, by PID.
         before = order_of(rows)
         burner = subprocess.Popen(["/usr/bin/yes"], stdout=subprocess.DEVNULL)
         spawned.append(burner)
         time.sleep(2.5)
         _, rows2 = list_rows(cap_marked()[0])
         same = common_order(before, order_of(rows2))
-        record("sort: order held over 2 refreshes, burner not on top", same[0] == same[1] and len(same[0]) >= 8 and rows2 and rows2[0][0] != "yes", f"{len(same[0])} names, top {rows2[0][0] if rows2 else None}")
-        tops = []
+        on_screen = lambda rows: burner.pid in [r[3] for r in rows]
+        record("sort: order held over 2 refreshes, burner off screen", same[0] == same[1] and len(same[0]) >= 8 and rows2 and not on_screen(rows2), f"{len(same[0])} rows, top {rows2[0][0] if rows2 else None}")
+        seen = []
         for _ in range(4):
             keys("j")
             time.sleep(1.2)
             _, r = list_rows(cap_marked()[0])
-            tops.append(r[0][0] if r else None)
+            seen.append(on_screen(r))
         lines3, _ = cap_marked()
-        record("sort: j every 1.2 s holds the rerank past 5 s", "yes" not in tops, str(tops))
+        record("sort: j every 1.2 s holds the rerank past 5 s", seen == [False] * 4, str(seen))
         # The selected row keeps its screen row through a rerank, so the burner can rank
         # above it out of view; g (first row) shows the rank.
         d = detail("\n".join(lines3))
@@ -606,15 +612,17 @@ def sort_checks():
         dd = detail(cap())
         record("sort: selection kept through the rerank", dd is not None and d is not None and dd[0] == d[0], f"{d and d[0]} -> {dd and dd[0]}")
         keys("g")
-        s = wait_for(lambda s: (_r := list_rows(s.splitlines())[1]) and _r[0][0] == "yes", timeout=1)
-        record("sort: reranked 5 s after the last j (burner first)", s is not None, str(list_rows(cap().splitlines())[1][:1]))
+        s = wait_for(lambda s: on_screen(list_rows(s.splitlines())[1]), timeout=1)
+        r = list_rows((s or cap()).splitlines())[1]
+        at = next((i for i, x in enumerate(r) if x[3] == burner.pid), None)
+        record("sort: reranked 5 s after the last j (burner up on screen)", s is not None, f"burner row {at} of {len(r)}; above it {[(x[0], x[1]) for x in r[:at]] if at else []}")
         burner.kill()
         lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
         record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
 
         # w and d rank by WAIT and by DISK (read + write) at once, unknown ("·", "-") last.
-        # A disposable writer (fsync'd writes to a file under OUT) must come to the top
-        # with d, from wherever it was.
+        # A disposable writer (fsync'd writes to a file under OUT) must come up on screen
+        # with d, from wherever it was. Another busy disk user can outrank it.
         wpath = os.path.join(OUT, "zqx-writer.bin")
         writer = subprocess.Popen([sys.executable, "-c", WRITER, wpath, "20"])
         spawned.append(writer)
@@ -636,8 +644,8 @@ def sort_checks():
             record(f"sort: {key} sorts by {name} at once ({name} ↓), unknown last", got is not None, f"{tries} tries: {vals[:10]}")
             if key == "d":
                 save("sort-disk", "\n".join(got[0] if got else cap_marked()[0]))
-                top = got[1][0] if got and got[1] else None
-                record("sort: d puts the disposable writer on the first row", top is not None and top[3] == writer.pid, f"top {top and top[3]} writer {writer.pid}")
+                at = next((i for i, r in enumerate(got[1]) if r[3] == writer.pid), None) if got else None
+                record("sort: d puts the disposable writer on screen, in DISK order", at is not None, f"writer {writer.pid} at row {at}; above it {[r[0] for r in got[1][:at]] if at else []}")
         writer.kill()
         writer.wait()
         if os.path.exists(wpath):
@@ -1808,15 +1816,19 @@ def pe_checks():
             ("background priority: E at least 98% of its CPU", busy[1], lambda c, pp, e: e >= 0.98 * c),
         ):
             goto_pid(p.pid)
-            s = wait_for(lambda s: (m := PE_RE.search(s)) is not None and float(m.group(1)) >= 5, timeout=5)
-            sp = selected_panel(s)
+            # The split shows from 5% CPU. When normal work fills the E cores, macOS gives
+            # a background process almost no CPU: then there is nothing to measure, and
+            # the failure says so.
+            s = wait_for(lambda s: (m := PE_RE.search(s)) is not None and float(m.group(1)) >= 5, timeout=10)
+            sp = selected_panel(s if s is not None else cap())
             m = PE_RE.search(s or "")
             c, pp, e = (float(x) for x in m.groups()) if m else (0, 0, 0)
             got[label.split()[0]] = pp / c if c else -1
-            record(f"pe: yes at {label}", m is not None and ok(c, pp, e), sp and sp[2][0][:70])
+            record(f"pe: yes at {label}", m is not None and ok(c, pp, e), (sp[2][0][:70] if sp else "") + ("" if m else "  (under 5% CPU for 10 s: the cores it may use are busy)"))
             record(f"pe: {label.split(':')[0]}: P + E within 2 points of cpu, on the first row with up", m is not None and abs(pp + e - c) <= 2 and sp is not None and PE_RE.search(sp[2][0]) and re.search(r"\bup \d", sp[2][0]) is not None, sp and sp[2][0][:100])
             save(f"pe-{label.split()[0]}", s)
-        record("pe: the normal one has the larger P share", got.get("normal", -1) > got.get("background", 2), str(got))
+        record("pe: the normal one has the larger P share", got.get("background", -1) >= 0 and got.get("normal", -1) > got["background"], str(got))
+        goto_pid(busy[0].pid)  # the normal one: it gets CPU on a busy Mac too
         resize(79, 40)
         s = wait_for(lambda s: (sp := selected_panel(s)) is not None and len(sp[2]) >= 3 and re.search(r"P [\d.]+% E [\d.]+%$", sp[2][0]) is not None, timeout=4)
         sp = selected_panel(s)
