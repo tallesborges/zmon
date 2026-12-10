@@ -769,6 +769,15 @@ def threads(pfx):
     return len(out.strip().splitlines()) - 1
 
 
+def threads_down_to(pfx, n, timeout=3.0):
+    """zmon's thread count once it is n (or after the timeout): a finished thread can
+    take a moment to exit after the screen shows its result, longer on a busy Mac."""
+    end = time.monotonic() + timeout
+    while (got := threads(pfx)) != n and time.monotonic() < end:
+        time.sleep(0.05)
+    return got
+
+
 KID_C = r"""
 #include <unistd.h>
 int main(int argc, char **argv) {
@@ -870,7 +879,7 @@ def search_checks():
            f"'{kids}/zqx-dup' & echo $! > '{OUT}/search.dup2'\n"
            f"'{kids}/zqx-dup-go' & echo $! > '{OUT}/search.go'\n")
     pfx = start(100, 30, "search", pre=pre)
-    pids = []
+    pids, spawned = [], []
     try:
         # Tree view on zmon, so the runner's children show. The first snapshot can come
         # before zqx-parent forks its leaf; wait for the marker.
@@ -881,14 +890,17 @@ def search_checks():
         goto_pid(read(pfx + ".pid"))
         keys("h", *["j"] * 5)
         s = wait_for(lambda s: detail(s) is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or ""), timeout=4)
+        save("search-start", s if s is not None else cap())
         parent = read(OUT + "/search.parent")
         dups = sorted([read(OUT + "/search.dup1"), read(OUT + "/search.dup2")])
         go = read(OUT + "/search.go")
+        pids = [parent, *kids_of(parent), *dups, go]
+        if s is None:
+            record("search: start: the tree on the runner's children, zqx-parent collapsed", False, "screen saved as search-start")
+            return
         leaf = child_of(parent)
         pids = [parent, leaf, *dups, go]
-        spawned = []
         start_sel = detail(s)[0]
-        save("search-start", s)
         record("search: leaf hidden under collapsed parent", s is not None and "▸ zqx-parent" in (tree_line(s, "zqx-parent") or "") and tree_line(s, "zqx-leaf") is None)
 
         keys("/")
@@ -2396,9 +2408,12 @@ def inspector_checks():
         goto_pid(many)
         t0 = time.monotonic()
         keys("i", "f")
-        s = wait_for(lambda s: "more are not listed" in s, timeout=3)
+        # The note sits above the list and the "↓ N more" mark at the bottom, so a capture
+        # can come between them while tmux takes in the frame: wait for all three.
+        s = wait_for(lambda s: "more are not listed" in s and (i := insp(s)) is not None and i["files"] == 1024 and i["more"] is not None, timeout=3)
         dt = time.monotonic() - t0
-        record("insp: 1,100 open fds: first 1024 listed, the rest flagged", s is not None and insp(s)["files"] == 1024 and insp(s)["more"] is not None, f"{dt:.2f} s key to screen")
+        i = insp(s or cap())
+        record("insp: 1,100 open fds: first 1024 listed, the rest flagged", s is not None, f"{dt:.2f} s key to screen; Files {i and i['files']}, more {i and i['more'] and i['more'].group(0)}")
         keys("q")
         goto_pid(args)
         keys("i")
@@ -2873,7 +2888,7 @@ def disk_checks():
         record("disk: totals: allocated · logical · 4 files (≥: the locked folder); 1 unreadable; the symlink not followed", summary[0] == "≥3.6M allocated · ≥3.6M logical · 4 files"
                and re.match(r"^1 unreadable · [\d.]+ s · done \d+s ago$", summary[1] or "") is not None and summary[2] == "1 link or other entry not followed", str(summary))
         record("disk: compare line: used by this volume ≠ allocated under the root", d is not None and re.match(r"^ [\d.]+[KMGT] used by this volume  ≠  3\.6M allocated under the root   clones can share blocks", d["compare"]) is not None, d and d["compare"])
-        record("disk: done: the scan threads are gone", threads(pfx) == 1, str(threads(pfx)))
+        record("disk: done: the scan threads are gone", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
         st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
         cy = d["cnt"]["y"]
         ct = attrs_at(st, cy, d["cnt"]["x0"] + 3, d["cnt"]["x0"] + 10) or set()
@@ -2950,8 +2965,7 @@ def disk_checks():
         part = [r for r in (d["cnt"]["rows"] if d else []) if r.endswith(" (partial)")]
         m = re.match(r"^\S+(?: B)? allocated · \S+(?: B)? logical · ([\d,]+) files? \(partial\)$", part[0]) if part else None
         record("disk cancel: x stops it: partial totals, fewer than all 304 files", m is not None and int(m.group(1).replace(",", "")) < 304, str(part))
-        time.sleep(0.3)
-        record("disk cancel: the scan threads are gone", threads(pfx) == 1, str(threads(pfx)))
+        record("disk cancel: the scan threads are gone", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
         record("disk cancel: NO_COLOR: no color codes in the Disk view", s is not None and not re.search(r"\x1b\[(3[0-7]|38;5|4[0-7]|48;5)", tmux("capture-pane", "-e", "-p", "-t", "s")), "")
         keys("q")
         exited(pfx)
@@ -3640,6 +3654,15 @@ def files_checks():
         f.write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{log}'\n")
     os.chmod(mock, 0o755)
     revealed = lambda: open(log).read().splitlines() if os.path.exists(log) else []
+
+    def wait_revealed(n):
+        """The log once it has n lines (or after 5 s). zmon does not wait for open, and on a
+        busy Mac the mock's shell can take over a second to start and write."""
+        end = time.monotonic() + 5
+        while len(revealed()) < n and time.monotonic() < end:
+            time.sleep(0.05)
+        time.sleep(0.2)  # a line more would be a wrong call
+        return revealed()
     env = f"-u NO_COLOR LANG=en_US.UTF-8 ZMON_REVEAL_BIN={mock}"
     pfx = start(104, 44, "files", env=env, args=["--scan-root", root])
     try:
@@ -3663,8 +3686,7 @@ def files_checks():
         pick_row("zqx-d/")
         keys("f")
         s = wait_for(lambda s: "folder shown in Finder (selected, not opened)" in footer(s), timeout=2)
-        time.sleep(0.5)
-        record("files: f on a folder row: open -R with its path", s is not None and revealed() == ["-R", d], str(revealed()))
+        record("files: f on a folder row: open -R with its path", s is not None and wait_revealed(2) == ["-R", d], str(revealed()))
         keys("Enter")
         wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-d"), timeout=2)
         keys("g", "f")
@@ -3687,8 +3709,7 @@ def files_checks():
         record("files: footer: back, show in Finder, read again", s2 is not None, footer(cap()))
         keys("f")
         s = wait_for(lambda s: "file shown in Finder (selected, not opened)" in footer(s), timeout=2)
-        time.sleep(0.5)
-        record("files: f on the largest file: open -R with its exact path (mock: nothing opened)", revealed()[2:] == ["-R", f"{d}/zqx-big.bin"], str(revealed()[2:]))
+        record("files: f on the largest file: open -R with its exact path (mock: nothing opened)", wait_revealed(4)[2:] == ["-R", f"{d}/zqx-big.bin"], str(revealed()[2:]))
         keys("j")
         os.rename(f"{d}/{want[1][0]}", f"{d}/zqx-renamed.bin")
         keys("f")
@@ -4171,8 +4192,7 @@ def slow_checks():
         i = insp(s)
         record("slow: the second process's details arrive; the first (stale) read is dropped", s is not None and i["pid"] == b
                and dict(d_args(i)).get(3) == "zqx-second" and "zqx-first" not in s, insp_title(s))
-        time.sleep(0.3)
-        record("slow: the worker is gone when idle", threads(pfx) == 1, str(threads(pfx)))
+        record("slow: the worker is gone when idle", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
         keys("f")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["right"].startswith("reading"), timeout=1)
         keys("Escape")
