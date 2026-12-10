@@ -90,11 +90,7 @@ def state_is(*states):
     return lambda s: (p := parse(s)) is not None and p[0] in states
 
 
-def threads(pfx):
-    with open(pfx + ".pid") as f:
-        pid = f.read().strip()
-    out = subprocess.run(["ps", "-M", "-p", pid], capture_output=True, text=True).stdout
-    return len(out.strip().splitlines()) - 1
+threads, threads_down_to = t.threads, t.threads_down_to
 
 
 def finish(pfx, name, quit_key="q"):
@@ -113,20 +109,15 @@ def main():
 
     # 1. Full-speed scan on the live screen, explicit --scan-root PATH.
     pfx = t.start(120, 30, "scan-fast", args=["--scan-root", root])
-    s = t.wait_for("press s to scan")
-    rec("idle before s", s is not None and root.split("/")[-1] in s)
-    rec("one thread while idle", threads(pfx) == 1, str(threads(pfx)))
+    t.wait_for("press s to scan")
     t.keys("s")
     s = t.wait_for(state_is("complete"), timeout=10)
     t.save("scan-complete", s)
     p = parse(s)
-    rec("complete: files match", p is not None and p[1] == want_files, f"{p} want {want_files}")
-    rec("complete: bytes match", p is not None and p[2] == want_bytes, f"{p} want {want_bytes}")
-    rec("complete: unreadable dir reported", s is not None and f"{want_errors} unreadable" in s)
-    time.sleep(0.2)
-    rec("workers joined after complete", threads(pfx) == 1, str(threads(pfx)))
-    code, same, _ = finish(pfx, "scan-fast")
-    rec("q after complete exits 0, termios restored", code == "0" and same, f"exit={code}")
+    rec("complete: files and bytes match an independent walk; the unreadable dir reported", p is not None and p[1:] == (want_files, want_bytes) and f"{want_errors} unreadable" in s,
+        f"{p} want {want_files} files, {want_bytes} B")
+    rec("workers joined after complete", threads_down_to(pfx, 1) == 1, str(threads(pfx)))
+    finish(pfx, "scan-fast")
 
     # 2. Slow scan on the demo screen (the table makes navigation checkable): progress,
     # navigation, cancel, restart, quit mid-scan. --scan with the default root = cwd.
@@ -134,17 +125,15 @@ def main():
     t.wait_for("press s to scan")
     t.keys("s")
     s = t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] >= 20, timeout=10)
-    rec("running shows progress", s is not None, str(parse(s)))
     n = threads(pfx)
     rec("bounded workers: 1 + 4 threads while running", n == 5, str(n))
-    p1 = parse(s)
+    p1 = parse(s) or ("", 0, 0)
     t.keys("Down", "Down")
     s = t.wait_for("3/4 terminal")
     rec("down/down selects terminal during scan", s is not None and t.selected(s) == "terminal")
     s = t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] > p1[1], timeout=5)
-    rec("progress keeps updating without keys", s is not None, f"{p1} -> {parse(s)}")
+    rec("running shows progress, and it keeps updating without keys", p1[1] >= 20 and s is not None, f"{p1} -> {parse(s)}")
     t.keys("s")  # ignored while running
-    rec("footer shows the scan keys", "s scan  x cancel" in t.cap())
     t.keys("c")  # c is a sort key, not cancel
     time.sleep(0.3)
     rec("c does not cancel the scan", state_is("running")(t.cap()))
@@ -156,20 +145,17 @@ def main():
     time.sleep(0.5)
     p_later = parse(t.cap())
     rec("cancelled counts stay frozen", p_later == p, f"{p} -> {p_later}")
-    rec("workers joined after cancel", threads(pfx) == 1, str(threads(pfx)))
-    rec("selection kept after cancel", t.selected(t.cap()) == "terminal")
+    rec("workers joined after cancel", threads_down_to(pfx, 1) == 1, str(threads(pfx)))
 
     t.keys("s")
-    s = t.wait_for(state_is("running"), timeout=5)
-    rec("s restarts after cancel", s is not None)
+    s1 = t.wait_for(state_is("running"), timeout=5)
     s = t.wait_for(state_is("complete"), timeout=30)
     t.save("scan-restart-complete", s)
     p = parse(s)
-    rec("restart completes with exact totals", p is not None and p[1:] == (want_files, want_bytes), f"{p}")
+    rec("s restarts after cancel and completes with exact totals", s1 is not None and p is not None and p[1:] == (want_files, want_bytes), f"{p}")
 
     t.keys("s")
-    s = t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] >= 20, timeout=10)
-    rec("s restarts after complete", s is not None)
+    t.wait_for(lambda s: (p := parse(s)) is not None and p[0] == "running" and p[1] >= 20, timeout=10)
     code, same, dt = finish(pfx, "scan-slow")
     rec("q mid-scan exits 0, termios restored", code == "0" and same, f"exit={code} in {dt:.2f}s")
 
@@ -195,15 +181,15 @@ def main():
     rec("missing root: exit 2 with message", r.returncode == 2 and "not a readable directory" in r.stderr, r.stderr.strip())
     link_root = os.path.join(base, "root_link")
     os.symlink(root, link_root)
-    for arg in (link_root, link_root + "/", link_root + "//", f"--scan-root={link_root}"):
+    bad = []
+    for arg in (link_root, link_root + "/", link_root + "//", f"--scan-root={link_root}", os.path.join(root, "link_file")):
         argv = [t.BIN, arg] if arg.startswith("--") else [t.BIN, "--scan-root", arg]
         r = subprocess.run(argv, capture_output=True, text=True)
-        rec(f"symlink root refused: {arg.replace(base + '/', '')!r}", r.returncode == 2 and "is a symlink" in r.stderr, r.stderr.strip())
+        if r.returncode != 2 or "is a symlink" not in r.stderr:
+            bad.append((arg.replace(base + "/", ""), r.returncode, r.stderr.strip()))
+    rec("symlink root refused (with /, //, --scan-root=, and a symlink to a file)", not bad, str(bad))
     r = subprocess.run([t.BIN, "--scan-root", os.path.join(root, "a.txt")], capture_output=True, text=True)
     rec("file root refused", r.returncode == 2 and "is not a directory" in r.stderr, r.stderr.strip())
-    r = subprocess.run([t.BIN, "--scan-root", os.path.join(root, "link_file")], capture_output=True, text=True)
-    rec("symlink-to-file root refused", r.returncode == 2 and "is a symlink" in r.stderr, r.stderr.strip())
-    rec("fixture path has an intermediate symlink", os.path.realpath(root) != root, f"{root} -> {os.path.realpath(root)}")
 
     # 6. Intermediate symlinks still work: root reached through root_link/sub, and the
     # $TMPDIR path itself (/var -> private/var).

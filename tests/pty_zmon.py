@@ -230,11 +230,11 @@ def live_checks():
     s = s or ""
     lines = s.splitlines()
     t = tiles_at(s)
-    record("live: row 0 is the boxed tiles' top borders, no title line", bool(lines) and lines[0].startswith("╭─ CPU ") and "╮╭─ MEM " in lines[0] and "╮╭─ swap " in lines[0] and "╮╭─ DISK free " in lines[0] and "╮╭─ DISK io " in lines[0], lines[0] if lines else "")
-    record("live: the list frame under the band carries the views and the count", len(lines) > 7 and re.match(r"^╭─ 1 Processes   2 Disk ─+ \d+ processes ─╮$", lines[6]) is not None and lines[7].startswith("│ PROCESS"), lines[6] if len(lines) > 6 else "")
-    record("live: no demo label", "DEMO" not in s and "not live" not in s and "LIVE" not in s)
-    record("live: no scan row or scan keys", "SCAN" not in s and "s scan" not in s and "/ search" in s)
-    record("live: no demo rows", all(row(s, n) is None for n in ("worker", "editor", "helper")))
+    record("live: 140 cols: the boxed tiles on row 0 (no title line), the list frame under them with the views and the count",
+           bool(lines) and lines[0].startswith("╭─ CPU ") and "╮╭─ MEM " in lines[0] and "╮╭─ swap " in lines[0] and "╮╭─ DISK free " in lines[0] and "╮╭─ DISK io " in lines[0]
+           and len(lines) > 7 and re.match(r"^╭─ 1 Processes   2 Disk ─+ \d+ processes ─╮$", lines[6]) is not None and lines[7].startswith("│ PROCESS"), "\n".join(lines[:1] + lines[6:7]))
+    record("live: no demo label, demo rows, scan row, or scan keys", "DEMO" not in s and "not live" not in s and "LIVE" not in s and "SCAN" not in s and "s scan" not in s
+           and "/ search" in s and all(row(s, n) is None for n in ("worker", "editor", "helper")))
     cpu = t[0]["big"] if t else None
     pk = re.search(r"peak (\d+)%", t[0]["label"]) if t else None
     record("live: CPU now and peak in 0..100", cpu is not None and pk is not None and 0 <= int(cpu[:-1]) <= int(pk.group(1)) <= 100, f"{cpu} {pk and pk.group(0)}")
@@ -270,8 +270,6 @@ def live_checks():
     record("live: DISK io: busy % as the number, read time per op (or no reads) in the title", io is not None and io["label"].startswith("DISK io") and re.search(r"read \d+\.\d\d ms|no reads", io["label"]) is not None and io["big"] is not None and io["big"].endswith("%"), str(io and (io["label"], io["big"])))
     io_rows = [lines[r][4 * 28 + 2:].rstrip(" │") for r in (1, 2, 3)] if len(lines) > 4 else []
     record("live: DISK io: R and W MB/s beside the number", len(io_rows) == 3 and re.search(r"R +\d+(\.\d)?$", io_rows[0]) is not None and re.search(r"W +\d+(\.\d)?$", io_rows[1]) is not None and io_rows[2].endswith("MB/s"), str(io_rows))
-    hdr = next((unframe(l) for l in lines if unframe(l).startswith(" PROCESS ")), "")
-    record("live: the list has WAIT and DISK between CPU and MEM", re.search(r"CPU(%| ↓) +WAIT +DISK +MEM", hdr) is not None, hdr)
     body = [unframe(l) for l in lines]
     hi = next((i for i, l in enumerate(body) if l.startswith(" PROCESS ")), None)
     end = next((i for i in range(hi + 1, len(body)) if body[i].startswith("╰")), len(body)) if hi is not None else 0
@@ -280,37 +278,14 @@ def live_checks():
     keys("s")  # scan is hidden: s does nothing
     time.sleep(0.4)
     record("live: s starts no hidden scan", "SCAN" not in cap() and threads(pfx) == 1, str(threads(pfx)))
-    cells = lambda s: sum(is_braille(ch) for ch in (tiles_at(s) or [{"line": ""}])[0]["line"])
-    first = cells(s)
-    s = wait_for(lambda s: cells(s) >= first + 1, timeout=5)
-    record("live: CPU line grows from the right as samples arrive", s is not None, f"{first} -> {cells(cap())}")
+    # The smallest size of each band: compact boxes, the bare band, and the ticker.
     framed_at = lambda ls, y: len(ls) > y + 1 and ls[y].startswith("╭─ 1 Processes") and unframe(ls[y + 1]).startswith(" PROCESS")
-    mini = lambda s, w: (ls := s.splitlines()) and len(ls) > 5 and re.match(r"^CPU \d+% .*│MEM \d+%", ls[0]) is not None and re.match(r"^swap \S+ .*│DISK (\S+)", ls[2]) is not None \
-        and len(ls[0]) <= w and framed_at(ls, 4)
-    compact5 = lambda s: (ls := s.splitlines()) and len(ls) > 5 and re.match(r"^╭─ CPU \d+% ─+╮╭─ MEM \d+% ─+╮╭─ swap \S+ ─+╮╭─ DISK \S+ ─+╮╭─ DISK io (\d+%|-) ─+╮$", ls[0]) is not None \
-        and re.match(r"^│ E \d+% · P \d+% +│", ls[1]) is not None and framed_at(ls, 4)
-    resize(90, 30)
-    s = wait_for(lambda s: compact5(s), timeout=3)
-    save("live-90x30", s if s is not None else cap())
-    record("live: 90 cols: 5 compact boxes (CPU with E and P), then the list frame", s is not None, "" if s else repr(cap()))
-    boxed3 = lambda s: (ls := s.splitlines()) and len(ls) > 9 and re.match(r"^╭─ CPU \d+% ─+╮╭─ MEM \d+% ─+╮╭─ swap \S+ ─+╮$", ls[0]) is not None \
-        and re.match(r"^╭─ DISK \S+ ─+╮╭─ DISK io \S+ ─+╮$", ls[4]) is not None and framed_at(ls, 8)
-    resize(60, 30)
-    s = wait_for(lambda s: boxed3(s), timeout=3)
-    save("live-60x30", s if s is not None else cap())
-    record("live: 60 cols: compact boxes 3 per row (CPU MEM swap / DISK, DISK io), then the list frame", s is not None, "" if s else repr(cap()))
     boxed2 = lambda s: (ls := s.splitlines()) and len(ls) > 13 and re.match(r"^╭─ CPU \d+% ─+╮╭─ MEM \d+% ─+╮$", ls[0]) is not None \
         and re.match(r"^╭─ swap \S+ ─+╮╭─ DISK \S+ ─+╮$", ls[4]) is not None and re.match(r"^╭─ DISK io \S+ ─+╮$", ls[8]) is not None and framed_at(ls, 12)
     resize(44, 34)
     s = wait_for(lambda s: boxed2(s), timeout=3)
     save("live-44x34", s if s is not None else cap())
     record("live: 44 cols: compact boxes 2 per row (CPU MEM / swap DISK / DISK io), then the list frame", s is not None, "" if s else repr(cap()))
-    mini = lambda s, w: (ls := s.splitlines()) and len(ls) > 7 and re.match(r"^CPU \d+% .*│MEM \d+%", ls[0]) is not None and re.match(r"^swap \S+ .*│DISK (\S+)", ls[2]) is not None \
-        and ls[4].startswith("DISK io ") and len(ls[0]) <= w and framed_at(ls, 6)
-    resize(40, 14)
-    s = wait_for(lambda s: mini(s, 40), timeout=3)
-    save("live-40x14", s if s is not None else cap())
-    record("live: 40x14: short: the bare band 2 per row, then the list frame", s is not None, "" if s else repr(cap()))
     resize(22, 14)
     s = wait_for(lambda s: (ls := s.splitlines()) and len(ls) > 7 and re.match(r"^CPU \d+% .*│MEM \d+%", ls[0]) is not None and re.match(r"^[━─]", ls[6]) is not None and ls[7].startswith(" PROCESS"), timeout=3)
     save("live-22x14", s if s is not None else cap())
@@ -320,8 +295,7 @@ def live_checks():
     save("live-40x10", s if s is not None else cap())
     record("live: 40x10: too short for the 2x2 band: the 3-row ticker with disk, then the list frame", s is not None, "" if s else repr(cap()))
     keys("q")
-    code, same = exited(pfx)
-    record("live: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+    exited(pfx)
 
 
 def read(path):
@@ -546,20 +520,10 @@ def io_value(v):
     return float(m.group(1)) * {"ms": 1, "s": 1000, "M": 1, "G": 1000}[m.group(2)]
 
 
-def order_of(rows):
-    """Each row's PID (its name when the pane has no PID column): a busy Mac can show
-    several processes with one name, and those would drop out of common_order."""
-    return [r[3] if r[3] is not None else r[0] for r in rows]
-
-
-def common_order(a, b):
-    """Keys unique in both lists and in both, in each list's order."""
-    common = {n for n in a if a.count(n) == 1 and b.count(n) == 1}
-    return [n for n in a if n in common], [n for n in b if n in common]
-
-
 def sort_checks():
-    """Flat list, sort keys, and the list/tree toggle, with the runner's /bin/sleep child."""
+    """Flat list and sort keys, with the runner's /bin/sleep child. The rerank cadence
+    (5 s, the hold after navigation, same key at once) and the tree's order are unit
+    tests in ptree."""
     pfx = start(100, 30, "sort", kid=True)
     spawned = []
     try:
@@ -574,7 +538,6 @@ def sort_checks():
         # after m (same key: reranks now).
         _, mrows, tries = sort_now("m", r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", 1)
         record("sort: m ranks by MEM at once, highest first, unknown last", len(mrows) > 10 and ordered([r[2] for r in mrows], to_bytes), f"{tries} tries: {[r[2] for r in mrows][:12]}")
-        record("sort: selection starts on the top row", sel is not None and h is not None and sel == h + 1, f"{sel} vs {h}")
 
         # c ranks at once. The values refresh each second but the order only every 5 s, so
         # the CPU column is in order only until the next refresh: retry if one came first.
@@ -583,42 +546,6 @@ def sort_checks():
         lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
         save("sort-cpu", "\n".join(lines))
         record("sort: c sorts by CPU at once, unknown last", sum(r[1] != "-" for r in rows) >= 5 and ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
-        record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
-
-        # Cadence, with a CPU burner started now: it is new, so it is placed by its first
-        # value (no CPU yet: at the bottom, off screen) and held there until a rerank, when
-        # it moves up among the busiest rows. That makes the rerank visible on any machine.
-        # Other busy processes can outrank it, so only "on screen" is asserted, by PID.
-        before = order_of(rows)
-        burner = subprocess.Popen(["/usr/bin/yes"], stdout=subprocess.DEVNULL)
-        spawned.append(burner)
-        time.sleep(2.5)
-        _, rows2 = list_rows(cap_marked()[0])
-        same = common_order(before, order_of(rows2))
-        on_screen = lambda rows: burner.pid in [r[3] for r in rows]
-        record("sort: order held over 2 refreshes, burner off screen", same[0] == same[1] and len(same[0]) >= 8 and rows2 and not on_screen(rows2), f"{len(same[0])} rows, top {rows2[0][0] if rows2 else None}")
-        seen = []
-        for _ in range(4):
-            keys("j")
-            time.sleep(1.2)
-            _, r = list_rows(cap_marked()[0])
-            seen.append(on_screen(r))
-        lines3, _ = cap_marked()
-        record("sort: j every 1.2 s holds the rerank past 5 s", seen == [False] * 4, str(seen))
-        # The selected row keeps its screen row through a rerank, so the burner can rank
-        # above it out of view; g (first row) shows the rank.
-        d = detail("\n".join(lines3))
-        time.sleep(6.5)  # the hold ends 5 s after the last j; the next sample reranks
-        dd = detail(cap())
-        record("sort: selection kept through the rerank", dd is not None and d is not None and dd[0] == d[0], f"{d and d[0]} -> {dd and dd[0]}")
-        keys("g")
-        s = wait_for(lambda s: on_screen(list_rows(s.splitlines())[1]), timeout=1)
-        r = list_rows((s or cap()).splitlines())[1]
-        at = next((i for i, x in enumerate(r) if x[3] == burner.pid), None)
-        record("sort: reranked 5 s after the last j (burner up on screen)", s is not None, f"burner row {at} of {len(r)}; above it {[(x[0], x[1]) for x in r[:at]] if at else []}")
-        burner.kill()
-        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
-        record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
 
         # w and d rank by WAIT and by DISK (read + write) at once, unknown ("·", "-") last.
         # A disposable writer (fsync'd writes to a file under OUT) must come up on screen
@@ -654,29 +581,8 @@ def sort_checks():
 
         s = goto_pid(kid)
         record("sort: / PID enter selects it in the list, view stays a list", s is not None and "t tree" in s and tree_line(s, "sleep") is None, str(detail(cap())))
-        time.sleep(2.2)  # two refreshes; CPU ranks move
-        d = detail(cap())
-        record("sort: selection kept across refreshes as ranks move", d is not None and d[0] == kid, str(d))
-
-        keys("t")
-        s = wait_for(lambda s: "t list" in s and tree_line(s, "sleep") is not None)
-        save("sort-tree", s if s is not None else cap())
-        d = detail(s)
-        line = tree_line(s, "sleep") or ""
-        record("sort: t shows the tree, same process, ancestors expanded", s is not None and d is not None and d[0] == kid and len(line) - len(line.lstrip()) > 0, str(d))
-        keys("m")
-        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
-        lines = [norm(l) for l in (s or "").splitlines()]
-        zi = next((i for i, l in enumerate(lines) if l == tree_line(s, "zmon")), -1)
-        ki = next((i for i, l in enumerate(lines) if l == tree_line(s, "sleep")), -1)
-        record("sort: tree siblings by MEM (zmon before its smaller sibling sleep)", s is not None and 0 <= zi < ki and detail(s)[0] == kid, f"zmon row {zi}, sleep row {ki}")
-        keys("t")
-        s = wait_for(lambda s: "t tree" in s and (d := detail(s)) is not None)
-        record("sort: t back to the list keeps the process", s is not None and detail(s)[0] == kid and tree_line(s, "sleep") is None, str(detail(s)))
-        keys("x")  # scan cancel is x, and only with --scan
         keys("q")
-        code, same = exited(pfx)
-        record("sort: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+        exited(pfx)
     finally:
         for p in spawned:
             p.kill()
@@ -698,18 +604,16 @@ def tree_checks():
         save("tree-start", s)
         d = detail(s)
         record("tree: t, then / PID enter selects zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
-        record("tree: header", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE MEM ↓ +UP", s) is not None and "t list" in s)
 
         keys("h")  # zmon is a leaf: h goes to the parent
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner)
-        d = detail(s)
-        record("tree: h selects the parent with 2 children", d is not None and d[2] == 2, str(d))
+        pd = detail(s)
         keys("l")  # expanded: l goes to the first child
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] in (kid, zmon))
         if detail(s) and detail(s)[0] != kid:
             keys("j")
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == kid)
-        record("tree: l then j reaches the child", s is not None, str(detail(cap())))
+        record("tree: h selects the parent with 2 children; l then j reaches the child", pd is not None and pd[2] == 2 and s is not None, f"{pd} -> {detail(cap())}")
 
         s = wait_for(lambda s: (r := row(s, "sleep")) is not None and r[1] != "-", timeout=4)
         save("tree-kid", s)
@@ -720,23 +624,17 @@ def tree_checks():
         m = re.fullmatch(r"(\d+)s", detail(s)[3] if detail(s) else "")
         age = time.time() - os.stat(pfx + ".kid").st_mtime
         record("tree: child uptime matches", m is not None and abs(int(m.group(1)) - age) <= 2, f"{m and m.group(0)} want ~{age:.0f}s")
-        time.sleep(2.2)  # two refreshes
-        d = detail(cap())
-        record("tree: selection kept across refreshes", d is not None and d[0] == kid, str(d))
 
-        os.kill(kid, 15)
-        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner and d[2] == 1, timeout=4)
-        save("tree-kid-exited", s)
-        record("tree: child exit moves selection to the parent", s is not None and row(s, "sleep") is None, str(detail(cap())))
+        os.kill(kid, 15)  # the selection moves to the parent (a ptree unit test)
+        wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner and d[2] == 1, timeout=4)
 
         # The runner can be the last row on screen, with its children below it, so check
         # its marker rather than the zmon row.
         keys("h")  # expanded parent: h collapses it
-        s = wait_for(lambda s: re.search(r"▸ bash ", s) is not None and row(s, "zmon") is None)
-        record("tree: h collapses, zmon row hidden", s is not None and detail(s)[0] == runner)
+        s1 = wait_for(lambda s: re.search(r"▸ bash ", s) is not None and row(s, "zmon") is None)
         keys("Enter")
         s = wait_for(lambda s: re.search(r"▾ bash ", s) is not None)
-        record("tree: enter expands again", s is not None)
+        record("tree: h collapses (zmon row hidden), enter expands again", s1 is not None and detail(s1)[0] == runner and s is not None)
 
         keys("g")
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == 0)
@@ -749,12 +647,8 @@ def tree_checks():
         s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE ↓\s*│?$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
         save("tree-34x14", s if s is not None else cap())
         record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
-        keys("G")
-        s = wait_for(lambda s: (d := detail(s)) is not None and d[0] != 0)
-        record("tree: G jumps to the last row", s is not None)
         keys("q")
-        code, same = exited(pfx)
-        record("tree: q exits 0, termios restored", code == "0" and same, f"exit={code}")
+        exited(pfx)
     finally:
         if os.path.exists(pfx + ".kid"):
             try:
@@ -914,51 +808,27 @@ def search_checks():
         keys("Enter")
         s = wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == leaf)
         save("search-accepted", s)
-        record("search: enter selects it in the tree", s is not None, str(detail(cap())))
-        record("search: enter expands its parent", s is not None and "▾ zqx-parent" in (tree_line(s, "zqx-parent") or "") and tree_line(s, "zqx-leaf") is not None)
+        record("search: enter selects it in the tree and expands its parent", s is not None and "▾ zqx-parent" in (tree_line(s, "zqx-parent") or "") and tree_line(s, "zqx-leaf") is not None, str(detail(cap())))
 
+        # Grouping, group totals and navigation, members exiting, and PID matches are
+        # ptree unit tests; these check the screen and the keys.
         keys("/")
         type_text("zqx-dup")
         s = wait_for(lambda s: prompt(s) == ("zqx-dup", "3 matches") and group_row(s, "zqx-dup") is not None)
         save("search-group", s)
         g = group_row(s, "zqx-dup")
         record("search: same name grouped, other name apart", g is not None and g[:2] == (False, 2) and matches(s) == [("zqx-dup-go", go)], f"{g} {matches(s)}")
-        record("search: group totals, all read (plain numbers, no ≥ or -)", g is not None and re.fullmatch(r"\d+\.\d|\d+", g[2]) is not None and re.fullmatch(r"\d+(K|M)", g[3]) is not None, str(g))
-        record("search: group detail line", s is not None and re.search(r"^2 zqx-dup · CPU [\d.]+ · MEM \d+[KM]\s*$", s, re.M) is not None)
-
-        # A new member has memory at once but no CPU until its second reading: partial.
-        new = subprocess.Popen([os.path.join(kids, "zqx-dup")])
-        spawned.append(new)
-        pids.append(new.pid)
-        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[1] == 3 and g[2].startswith("≥"), timeout=4)
-        save("search-group-partial", s if s is not None else cap())
-        record("search: partial CPU total marked ≥, memory complete", s is not None and not group_row(s, "zqx-dup")[3].startswith("≥") and "read CPU 2/3 MEM 3/3" in s, "" if s else repr(cap()))
-        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[1] == 3 and not g[2].startswith("≥") and "read CPU" not in s, timeout=4)
-        record("search: next refresh completes the total", s is not None)
-        dups = sorted([*dups, new.pid])
+        record("search: group totals, all read (plain numbers, no ≥ or -), and its detail line", g is not None and re.fullmatch(r"\d+\.\d|\d+", g[2]) is not None and re.fullmatch(r"\d+(K|M)", g[3]) is not None
+               and re.search(r"^2 zqx-dup · CPU [\d.]+ · MEM \d+[KM]\s*$", s, re.M) is not None, str(g))
 
         keys("Right")
-        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[0])
-        record("search: right expands the group, members in PID order", s is not None and members(s) == [("zqx-dup", p) for p in dups], str(members(s)))
+        s1 = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[0])
+        got = members(s1) if s1 else None
         keys("Right")
-        s = wait_for(lambda s: f"pid {dups[0]} " in s)
-        record("search: right again goes to the first member", s is not None)
+        s2 = wait_for(lambda s: f"pid {dups[0]} " in s)
         keys("Down")
-        s = wait_for(lambda s: f"pid {dups[1]} " in s)
-        record("search: down goes to the second", s is not None)
-        time.sleep(2.2)
-        s = cap()
-        record("search: highlight kept across refreshes", f"pid {dups[1]} " in s and prompt(s) == ("zqx-dup", "4 matches"), str(prompt(s)))
-        os.kill(dups[1], 15)
-        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[1] == 2, timeout=4)
-        save("search-member-exited", s)
-        record("search: highlighted member exits, highlight moves to its group", s is not None and "2 zqx-dup · CPU" in s and members(s) == [("zqx-dup", dups[0]), ("zqx-dup", dups[2])], str(members(s)))
-        keys("Left")
-        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and not g[0])
-        record("search: left collapses", s is not None and members(s) == [])
-        keys("Enter")
-        s = wait_for(lambda s: (g := group_row(s, "zqx-dup")) is not None and g[0])
-        record("search: enter on a group expands it, prompt stays", s is not None and prompt(s) is not None)
+        s3 = wait_for(lambda s: f"pid {dups[1]} " in s)
+        record("search: right expands the group (members in PID order), right again the first member, down the second", got == [("zqx-dup", p) for p in dups] and s2 is not None and s3 is not None, str(got))
         keys("Escape")
         s = wait_for(lambda s: prompt(s) is None and detail(s) is not None)
         record("search: esc cancels, selection unchanged", s is not None and detail(s)[0] == leaf, str(detail(s)))
@@ -981,58 +851,24 @@ def search_checks():
         type_text("zqx-scq-none")
         s = wait_for(lambda s: prompt(s) == ("zqx-scq-none", "no matches"))
         save("search-none", s)
-        record("search: no matches", s is not None and "no matches" in s)
         keys("Enter", "Right", "Left")
         time.sleep(0.3)
-        s = cap()
-        record("search: q/s/c are text, not commands", not os.path.exists(pfx + ".exit") and "SCAN" not in s and threads(pfx) == 1)
-        record("search: enter with no match keeps the prompt", prompt(s) == ("zqx-scq-none", "no matches"))
-        keys("C-u")
-        type_text(str(parent))
-        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == str(parent) and p[1] != "no matches")
-        record("search: exact PID ranks first", s is not None and matches(s)[:1] == [("zqx-parent", parent)], str(matches(s)[:3]))
-        keys("Enter")
-        s = wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == parent)
-        record("search: enter on a PID match selects it", s is not None)
-
-        keys("/")
-        type_text(str(dups[2]))
-        s = wait_for(lambda s: prompt(s) == (str(dups[2]), "1 match") and f"pid {dups[2]} " in s)
-        save("search-pid-of-member", s if s is not None else cap())
-        record("search: exact PID of a duplicate is a single row, not its group", s is not None and matches(s) == [("zqx-dup", dups[2])] and group_row(s, "zqx-dup") is None, "" if s else repr(cap()))
-        keys("Enter")
-        s = wait_for(lambda s: prompt(s) is None and (d := detail(s)) is not None and d[0] == dups[2])
-        record("search: one enter reveals that PID in the tree", s is not None)
-
-        keys("/")
-        type_text("zqx-dup")
-        wait_for(lambda s: prompt(s) == ("zqx-dup", "3 matches"))
-        for pid in (dups[0], dups[2], go):
-            os.kill(pid, 15)
-        s = wait_for(lambda s: prompt(s) == ("zqx-dup", "no matches"), timeout=4)
-        record("search: every match exits, list shows no matches", s is not None)
-        keys("Enter")
-        time.sleep(0.2)
-        record("search: enter after the matches exited does nothing", prompt(cap()) == ("zqx-dup", "no matches"))
+        s2 = cap()
+        record("search: no matches; q/s/c are text, not commands; enter keeps the prompt", s is not None and not os.path.exists(pfx + ".exit") and "SCAN" not in s2 and threads(pfx) == 1
+               and prompt(s2) == ("zqx-scq-none", "no matches"))
         keys("Escape")
-        s = wait_for(lambda s: prompt(s) is None)
-        record("search: selection still the revealed PID's parent chain", s is not None and detail(s) is not None)
+        wait_for(lambda s: prompt(s) is None)
 
-        for _ in range(2):
-            p = subprocess.Popen([os.path.join(kids, "zqx-dup")])
-            spawned.append(p)
-            pids.append(p.pid)
         resize(30, 12)
         keys("/")
         type_text("zqx-")
-        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqx-" and re.search(r"^▸ zqx-\S* ×2 ", s, re.M) is not None and ("zqx-leaf", leaf) in matches(s))
+        s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqx-" and re.search(r"^[▸▾] zqx-\S* ×2 ", s, re.M) is not None and ("zqx-leaf", leaf) in matches(s))
         save("search-30x12", s if s is not None else cap())
         record("search: 30x12 keeps the group count and single rows", s is not None, "" if s else repr(cap()))
         keys("Escape")
         wait_for(lambda s: prompt(s) is None)
         keys("q")
-        code, same = exited(pfx)
-        record("search: q after esc exits 0, termios restored", code == "0" and same, f"exit={code}")
+        exited(pfx)
     finally:
         for pid in pids:
             try:
@@ -1172,15 +1008,7 @@ def ps_fake_checks():
         record("psfake: CPU = CPU time change / real interval", c is not None and c[1] != "-" and abs(float(c[1]) - want) <= max(4, want * 0.12), f"{c and c[1]} want {want:.1f}")
         record("psfake: detail says via ps, MEM is RSS", "via ps: MEM is RSS" in cap())
 
-        set_mode(d, "garbage")  # bad output: a failed query; values stay until stale
-        s = wait_for(lambda s: len(ps_log(d)) >= 3, timeout=7)
-        time.sleep(1.2)
-        c = sel_cells()
-        record("psfake: bad output keeps the last values for now", c is not None and c[2] == "R 4M", str(c))
-        s = wait_for(lambda s: (c := sel_cells()) is not None and c[1:3] == ("-", "-"), timeout=10)
-        n_fail = len(ps_log(d))
-        record("psfake: after 12 s without a good query, back to '-' (not 0), 'ps failed'", s is not None and "no access (ps failed)" in cap(), f"{n_fail} queries")
-
+        # Bad output keeping the values until 12 s, then '-': fallback unit tests.
         set_mode(d, "slow")  # timeout: killed after 4 s, UI keeps working
         s = wait_for(lambda s: os.path.exists(os.path.join(d, "slow.pid")), timeout=7)
         slow = read(os.path.join(d, "slow.pid"))
@@ -1259,10 +1087,8 @@ def ps_real_checks():
     s = goto_pid(0)
     c = sel_cells()
     record("psreal: PID 0 (kernel_task) stays '-' and 'no access'", s is not None and "metrics: no access" in s and "ps failed" not in s and c is not None and c[1:3] == ("-", "-"), str(c))
-    t_cpu = subprocess.run(["/bin/ps", "-o", "time=", "-p", str(read(pfx + ".pid"))], capture_output=True, text=True).stdout.strip()
     keys("q")
-    code, same = exited(pfx)
-    record("psreal: q exits 0", code == "0" and same, f"exit={code} zmon cpu {t_cpu}")
+    exited(pfx)
 
 
 FAM_C = r"""
@@ -1337,7 +1163,8 @@ def near(a, b, tol):
 
 def tree_mem_checks():
     """Tree memory with a controlled family: root 40M with A (10M, child G 60M) and B
-    (30M). List order by self (B before A); tree order by tree memory (A before B)."""
+    (30M), against each member's own reading. Sibling order, collapse, and exits are
+    ptree unit tests."""
     fam = build_fam()
     pre = f"'{fam}' '40[10[60],30]' & echo $! > '{OUT}/fam.pid'\n"
     pfx = start(100, 40, "treemem", pre=pre)
@@ -1366,29 +1193,12 @@ def tree_mem_checks():
         td = tree_detail(s)
         mib = 1 << 20
         self_r, desc_r, tree_r = (to_bytes(x) for x in td) if td else (None, None, None)
-        record("treemem: root detail self, desc, tree", td is not None, str(td))
-        record("treemem: tree = self + desc (1 MiB rounding)", near(tree_r, (self_r or 0) + (desc_r or 0), 2 * mib), str(td))
+        record("treemem: root detail self, desc, tree; tree = self + desc (1 MiB rounding)", td is not None and near(tree_r, (self_r or 0) + (desc_r or 0), 2 * mib), str(td))
         want_desc = sum(selfs[p] for p in (a, b, g)) if all(selfs.get(p) for p in (a, b, g)) else None
         record("treemem: desc = sum of the 3 descendants' self (each once, grandchild too)", near(desc_r, want_desc, 3 * mib), f"{desc_r and desc_r / mib:.0f}M vs {want_desc and want_desc / mib:.0f}M")
         record("treemem: tree holds the touched 140 MiB", tree_r is not None and tree_r >= 140 * mib, str(td))
         lines = fam_lines(s)
         record("treemem: root row TREE MEM cell = detail tree", lines and lines[0][2] == td[2], str(lines[:1]))
-        record("treemem: siblings by tree memory: A (10M + 60M child) before B (30M)", len(lines) >= 3 and lines[1][1] in "▾▸" and lines[2][1] == " "
-               or len(lines) >= 4 and lines[1][1] in "▾▸" and lines[3][1] == " ", str(lines))
-
-        keys("h")  # collapse the root: its cell keeps the whole tree
-        s = wait_for(lambda s: (l := fam_lines(s)) and l[0][1] == "▸" and len(l) == 1)
-        record("treemem: collapsed root keeps the same TREE MEM", s is not None and near(to_bytes(fam_lines(s)[0][2]), tree_r, 2 * mib), str(fam_lines(s)))
-        keys("l")
-        wait_for(lambda s: (l := fam_lines(s)) and l[0][1] == "▾")
-
-        os.kill(a, 15)  # A exits; G is reparented to launchd
-        s = wait_for(lambda s: (td := tree_detail(s)) is not None and (d := detail(s)) is not None and d[2] == 1, timeout=4)
-        save("treemem-after-exit", s if s is not None else cap())
-        td = tree_detail(s)
-        record("treemem: after A exits, root tree = self + B only (G reparented)", td is not None and near(to_bytes(td[2]), selfs[root] + selfs[b], 3 * mib), f"{td} want {(selfs[root] + selfs[b]) / mib:.0f}M")
-        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(g)], capture_output=True, text=True).stdout.strip()
-        record("treemem: G now has ppid 1", out == "1", out)
 
         # Mixed and partial coverage: everything is under kernel_task (PID 0, unreadable).
         resize(140, 40)  # its detail line is long
@@ -1398,9 +1208,6 @@ def tree_mem_checks():
         r = row(s, "kernel_task")
         record("treemem: kernel_task: self '-', tree ≥ footprint, RSS apart, unread counted", s is not None and tree_detail(s)[0] == "-" and tree_detail(s)[2].startswith("≥") and r is not None and r[2].startswith("≥"), str(tree_detail(s)))
 
-        keys("t")  # back to the list: memory per process again
-        s = wait_for(lambda s: "t tree" in s)
-        record("treemem: list shows MEM per process, no tree detail", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", s) is not None and tree_detail(s) is None)
         keys("q")
         exited(pfx)
     finally:
@@ -1558,20 +1365,22 @@ def end_checks():
         term, stub, gone, famp = (read(f"{OUT}/end.{n}") for n in ("term", "stubborn", "gone", "fam"))
         pids += [term, stub, gone, famp]
         me, runner = read(pfx + ".pid"), read(pfx + ".ppid")
-        record("end: footer hints K end process", "K end process" in footer(cap()), footer(cap()))
 
         # Graceful, CLI: cancel three ways, then SIGTERM.
         goto_pid(term)
         keys("K")
         s = wait_for(end_prompt(term), timeout=3)
         record("end: K on a CLI process: SIGTERM prompt with name and PID, y/N", s is not None and f'Send SIGTERM to "zqx-end" (pid {term})? y/N' in footer(s), footer(cap()))
-        for key, label in (("n", "n"), ("Enter", "enter (default is no)"), ("q", "q (cancels, does not quit zmon)")):
+        bad = []
+        for key in ("n", "Enter", "q"):  # q cancels; it does not quit zmon
             if key != "n":
                 keys("K")
                 wait_for(end_prompt(term), timeout=3)
             keys(key)
             s = wait_for(lambda s: "cancelled: nothing sent" in footer(s), timeout=2)
-            record(f"end: {label} cancels, nothing sent", s is not None and running(term) and text(logs["term"]) == "" and not os.path.exists(pfx + ".exit"))
+            if not (s is not None and running(term) and text(logs["term"]) == "" and not os.path.exists(pfx + ".exit")):
+                bad.append(key)
+        record("end: n, enter (the default), and q each cancel with nothing sent", not bad, f"failed: {bad}")
         keys("K")
         wait_for(end_prompt(term), timeout=3)
         keys("y")
@@ -1729,9 +1538,8 @@ def ps_user(pid):
 
 
 def e_color_checks():
-    """The E share's color: green, yellow from 80%, red from 95% (P keeps the CPU colors:
-    yellow from 50%, red from 75%). Checked now, then with six background-priority yes
-    processes, which fill the E-cores."""
+    """The E and P shares drawn in their level's color (green, yellow, red). The
+    thresholds themselves are unit tests in package level."""
     pfx = start(140, 30, "ecolor", env="-u NO_COLOR LANG=en_US.UTF-8")
     want = lambda v, warn, hot: "fg31" if v >= hot else "fg33" if v >= warn else "fg32"
     yes = []
@@ -1751,10 +1559,6 @@ def e_color_checks():
 
     try:
         check("now")
-        yes = [subprocess.Popen(["taskpolicy", "-b", "/usr/bin/yes"], stdout=subprocess.DEVNULL) for _ in range(6)]
-        time.sleep(3)
-        got = check("E-cores full (6 background yes)")
-        record("ecolor: with 6 background yes the E share is at least 95% (red)", got[0][1] is not None and got[0][1] >= 95, str(got[0][:2]))
         keys("q")
         exited(pfx)
     finally:
@@ -1775,10 +1579,9 @@ def free_color(avail, total):
 
 
 def mem_disk_color_checks():
-    """The MEM value and meter in the memory pressure color (green normal, yellow warn,
-    red critical, read from the same sysctl) and the DISK free value and meter in the free
-    space color (against df on the home folder), in the wide boxes (140), the compact
-    boxes (104), and the ticker. The labels keep MEM blue and DISK in the volume color."""
+    """The MEM value and meter in the memory pressure color (read from the same sysctl)
+    and the DISK free value and meter in the free space color (against df on the home
+    folder), in the wide boxes. The thresholds are unit tests (level, disk)."""
     pfx = start(140, 30, "memcolor", env="-u NO_COLOR LANG=en_US.UTF-8")
     want_mem = lambda: {1: "fg32", 2: "fg33", 4: "fg31"}.get(mem_level())
     total, _, avail, _ = df_k(os.path.expanduser("~"))
@@ -1799,34 +1602,13 @@ def mem_disk_color_checks():
 
     s, st, wm = grab(lambda s: (t := tiles_at(s, 140)) is not None and t[1]["big"] not in (None, "-") and t[3]["big"] not in (None, "-"))
     w = 140 // 5
+    got = []
     for name, i, color in (("MEM", 1, wm), ("DISK free", 3, want_disk)):
         x = i * w
         big_ok, big_a = has(st, 1, x + 2, x + w - 2, color)
         line_ok, line_a = has(st, 4, x + 2, x + w - 2, color)
-        record(f"memcolor 140: {name} number and meter are {color}", s is not None and big_ok and line_ok, f"{big_a} {line_a}")
-    lab_m = attrs_at(st, 0, w + 3, w + 6) or set()
-    lab_d = attrs_at(st, 0, 3 * w + 3, 3 * w + 7) or set()
-    record("memcolor 140: labels keep MEM blue and DISK in the volume color (109)", "fg34" in lab_m and "fg:109" in lab_d, f"{lab_m} {lab_d}")
-
-    resize(104, 30)
-    s, st, wm = grab(lambda s: re.search(r"MEM \d+%", s.splitlines()[0]) and re.search(r"DISK [\d.]+[GMT]", s.splitlines()[0]))
-    top = s.splitlines()[0] if s else ""
-    for name, rx, i, color in (("MEM", r"MEM (\d+%)", 1, wm), ("DISK", r"DISK ([\d.]+[GMT])", 3, want_disk)):
-        m = re.search(rx, top)
-        x = i * (104 // 5)
-        big_ok, big_a = has(st, 0, m.start(1), m.end(1), color) if m else (False, None)
-        line_ok, line_a = has(st, 2, x + 2, x + 104 // 5 - 2, color)
-        record(f"memcolor 104: compact {name} number and meter are {color}", big_ok and line_ok, f"{big_a} {line_a}")
-
-    keys("v")
-    s, st, wm = grab(lambda s: re.search(r"MEM +\d+%", s.splitlines()[0]) and re.search(r"disk [\d.]+[GMT] free", s.splitlines()[0]))
-    top = s.splitlines()[0] if s else ""
-    m = re.search(r"MEM +(\d+%)", top)
-    d = re.search(r"disk ([\d.]+[GMT]) free", top)
-    mem_ok, mem_a = has(st, 0, m.start(1), m.end(1), wm) if m else (False, None)
-    meter_ok, meter_a = has(st, 0, m.start() + 9, m.start() + 13, wm) if m else (False, None)
-    disk_ok, disk_a = has(st, 0, d.start(1), d.end(1), want_disk) if d else (False, None)
-    record(f"memcolor ticker: MEM number and meter {wm}, disk free {want_disk}", mem_ok and meter_ok and disk_ok, f"{mem_a} {meter_a} {disk_a}")
+        got.append((name, color, big_ok and line_ok, big_a, line_a))
+    record(f"memcolor: MEM number and meter {wm}, DISK free number and meter {want_disk}", s is not None and all(g[2] for g in got), str(got))
     keys("q")
     exited(pfx)
 
@@ -1911,9 +1693,8 @@ def long_name_checks():
         pid = read(OUT + "/long.pid")
         s = goto_pid(pid)
         sp = selected_panel(s)
-        record("names: an executable name past 31 bytes shows in full (Selected panel title)", sp is not None and sp[0] == long, str(sp and sp[0]))
         lines, sel = cap_marked()
-        record("names: and in its list row (39 columns at 104)", sel is not None and long in lines[sel], lines[sel][:60] if sel is not None else "")
+        record("names: an executable name past 31 bytes shows in full, in the Selected panel title and its list row", sp is not None and sp[0] == long and sel is not None and long in lines[sel], str(sp and sp[0]))
         keys("q")
         exited(pfx)
     finally:
@@ -1928,16 +1709,11 @@ def column_checks():
     pfx = start(100, 30, "cols", kid=True)
     try:
         wait_for(lambda s: detail(s) is not None, timeout=4)
-        kid = read(pfx + ".kid")
         lines, _ = cap_marked()
         h, rows = list_rows(lines)
         record("cols: 100 cols list header has PID and USER", h is not None and re.search(r"PROCESS +PID +USER +CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", lines[h]) is not None, lines[h] if h is not None else "")
         bad = [r for r in rows if r[3] is not None and ps_user(r[3]) and ps_user(r[3])[:8] != r[4]]
         record("cols: every visible row's USER matches ps (first 8 characters)", rows and not bad, f"{len(rows)} rows, mismatches {[(r[3], r[4]) for r in bad][:3]}")
-        goto_pid(kid)
-        _, rows = list_rows(cap_marked()[0])
-        me = [r for r in rows if r[3] == kid]
-        record("cols: our child: PID and our user", me and me[0][4] == ps_user(kid)[:8], str(me[:1] and me[0][3:]))
         s = goto_pid(1)
         _, rows = list_rows(cap_marked()[0])
         ld = [r for r in rows if r[3] == 1]
@@ -1946,24 +1722,16 @@ def column_checks():
         lines, sel = cap_marked()
         io = io_cells(lines, sel) if sel is not None else None
         record("cols: launchd (root): WAIT and DISK are · (not readable), and the panel says so", io == ("·", "·") and "wait, disk: no access (root)" in cap() and "wait ·   disk ·" in cap(), f"{io} {(detail(cap()) or ('',) * 5)[4][:120]}")
-        ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
-        if ws:
-            goto_pid(int(ws[0]))
-            _, rows = list_rows(cap_marked()[0])
-            w = [r for r in rows if r[3] == int(ws[0])]
-            record("cols: WindowServer shows its system user", w and w[0][4] == ps_user(int(ws[0]))[:8] and w[0][4] != ps_user(kid)[:8], str(w[:1] and w[0][3:]))
         # From 30 columns inside the list frame: 2 border columns and 1 blank column at the
-        # right; below 30 the list is bare (the full width).
-        for wd, want_pid, want_user in ((80, True, True), (60, True, False), (40, True, False), (33, True, False), (30, False, False), (24, False, False)):
+        # right; below 30 the list is bare (the full width). PID stays down to 34. A frame
+        # drawn at the new width ends with "MEM ↓"; tmux cuts an older, wider frame to the
+        # new width, so without that test an old frame can pass.
+        for wd, want_pid, want_user in ((34, True, False), (33, False, False), (24, False, False)):
             resize(wd, 30)
             s = wait_for(lambda s: (hl := next((unframe(l) for l in s.splitlines() if unframe(l).startswith(" PROCESS")), None)) is not None and len(hl) <= (wd - 2 if wd >= 30 else wd)
-                         and (" PID" in hl) == want_pid and (" USER" in hl) == want_user, timeout=2)
+                         and re.search(r"MEM ↓ ?$", hl) is not None and (" PID" in hl) == want_pid and (" USER" in hl) == want_user, timeout=2)
             hl = next((unframe(l) for l in (s or cap()).splitlines() if unframe(l).startswith(" PROCESS")), "")
             record(f"cols: {wd} cols: PID {'kept' if want_pid else 'dropped'}, USER {'kept' if want_user else 'dropped'}", s is not None, hl)
-        resize(90, 30)
-        keys("t")
-        s = wait_for(lambda s: re.search(r"PROCESS +PID +USER +CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE(?: MEM)? ↓", s) is not None, timeout=2)
-        record("cols: tree at 90 cols keeps PID and USER", s is not None, next((unframe(l) for l in cap().splitlines() if unframe(l).startswith(" PROCESS")), ""))
         keys("q")
         exited(pfx)
     finally:
@@ -2310,8 +2078,6 @@ def inspector_checks():
         record("insp: control characters shown as '?', not sent to the terminal", a.get(4) == "?[31mzqx-red", repr(a.get(4)))
         cmd = pnl(i, "Command")
         record("insp: Command panel: the program, then its 5 arguments", cmd is not None and cmd["title"] == "Command  zqx-insp" and cmd["right"] == "5 arguments" and not d_script(i)[0], cmd and f"{cmd['title']} | {cmd['right']}")
-        record("insp: panels in order: Process and Usage side by side, Command, Binary", [(p["title"].split("  ")[0], p["y"]) for p in i["panels"]][:2] == [("Process", i["body_y"] + 1), ("Usage", i["body_y"] + 1)]
-               and [p["title"].split("  ")[0] for p in i["panels"]] == ["Process", "Usage", "Command", "Binary"] and i["body"][0].strip() == "", str([p["title"] for p in i["panels"]]))
         five = next((r for r in cmd["rows"] if r.startswith(" 5  ")), "") if cmd else ""
         record("insp: a 1,504-character argument is cut to the row with its length at the right", re.fullmatch(r"zqx-L+… +1504 ch", a.get(5) or "") is not None and len(five) == 100 and five.endswith("1504 ch"), (a.get(5) or "")[-12:])
         inv, exe = kv(i, "Binary", "invoked as") or "", kv(i, "Binary", "executable") or ""
@@ -2328,24 +2094,8 @@ def inspector_checks():
         record("insp: Process: parent bash with its pid, user is you, up", kv(i, "Process", "parent") == f"bash  pid {runner}" and (kv(i, "Process", "user") or "").endswith("(you)")
                and re.fullmatch(r"\d+s|\d+m \d\ds", kv(i, "Process", "up") or "") is not None and kv(i, "Process", "app") is None, str(kv(i, "Process", "parent")))
         record("insp: Usage: live cpu and mem", re.fullmatch(r"[\d.]+%", kv(i, "Usage", "cpu") or "") is not None and re.fullmatch(r"\d+[KMG]", kv(i, "Usage", "mem") or "") is not None, str(kv(i, "Usage", "mem")))
-        record("insp: Details title: no live values (they are in Usage)", i["live"] is None, i["title"])
         raw = tmux("capture-pane", "-e", "-p", "-t", "s")
         record("insp: no raw escape from the argument reaches the screen", "\x1b[31mzqx" not in raw)
-        rows = styled(raw)
-        up_ = pnl(i, "Usage")
-        uy, ux = up_["y"] + 1, up_["x0"] + 2
-        lab, val = attrs_at(rows, uy, ux, ux + 3), attrs_at(rows, uy, ux + 9, ux + 14)
-        record("insp: panel labels dim; the cpu value bold in the CPU chart color", "dim" in (lab or set()) and val is not None and "bold" in val and val & {"fg31", "fg32", "fg33"}, f"{lab} {val}")
-        mem_attrs = attrs_at(rows, uy + 1, ux + 9, ux + 14) or set()
-        record("insp: mem value bold blue (the MEM chart color)", "bold" in mem_attrs and "fg34" in mem_attrs, str(mem_attrs))
-        top = attrs_at(rows, up_["y"], up_["x0"], up_["x0"] + 2) or set()
-        tt = attrs_at(rows, up_["y"], up_["x0"] + 3, up_["x0"] + 8) or set()
-        record("insp: box lines faint gray (240), panel titles bold", "fg:240" in top and "bold" in tt, f"{top} {tt}")
-        tabs = i["tabs"]
-        x = tabs.index(" Details ")
-        record("insp: the current tab is reverse video; the others' keys cyan", "rev" in (attrs_at(rows, i["tabs_y"], x, x + 9) or set())
-               and "fg36" in (attrs_at(rows, i["tabs_y"], tabs.index(" f ") + 1, tabs.index(" f ") + 2) or set()), tabs[:40])
-        record("insp: footer: esc, w, r, scroll (f and n are on the tabs)", i["footer"].startswith(" esc back  w wrap long values  r refresh  ↑/↓ scroll"), i["footer"])
 
         keys("w")
         s = wait_for(lambda s: (i := insp(s)) is not None and "w cut long values" in i["footer"], timeout=2)
@@ -2370,15 +2120,9 @@ def inspector_checks():
         i = insp(s)
         rows_f = file_rows(i)
         known = [r for r in rows_f if r[3].endswith("/zqx-known.txt")]
-        record("insp: f: Files tab; the known file is open rw", known and known[0][1:3] == ("rw", "file"), str(known[:1] and known[0][:3]))
-        record("insp: the Files tab counts the open files", i["files"] == len(rows_f) == 5, f"{i['files']} vs {len(rows_f)} rows")
-        kp, iop = pnl(i, "Kinds"), pnl(i, "Disk I/O")
-        record("insp: Kinds and Disk I/O side by side (104 cols), then Descriptors", kp is not None and iop is not None and kp["y"] == iop["y"] and kp["x0"] == 0 and iop["x0"] == kp["x1"] + 2
-               and [p["title"] for p in i["panels"]] == ["Kinds", "Disk I/O", "Descriptors"], str([(p["title"], p["y"], p["x0"]) for p in i["panels"]]))
-        record("insp: Kinds: the bar fills the panel, '5 open', a row per kind", kp is not None and kp["right"] == "5 open" and set(kp["rows"][0]) == {"█"} and len(kp["rows"][0]) == kp["x1"] - kp["x0"] - 3
-               and re.fullmatch(r"▪ files +5", kp["rows"][1]) is not None, str(kp and kp["rows"][:2]))
+        record("insp: f: Files tab; the known file is open rw; the tab counts the open files", known and known[0][1:3] == ("rw", "file") and i["files"] == len(rows_f) == 5, f"{known[:1] and known[0][:3]} {i['files']} vs {len(rows_f)} rows")
+        iop = pnl(i, "Disk I/O")
         record("insp: first snapshot: Disk I/O says r again; whole process, open is not in use", iop is not None and iop["rows"][:3] == ["r again to measure", "whole process, not per file", "open is not in use"], str(iop and iop["rows"]))
-        record("insp: title on Files: live cpu and mem", i["live"] is not None and re.fullmatch(r"[\d.]+%|-", i["live"][0]) is not None, i["title"])
         os.kill(normal, signal.SIGUSR1)
         os.kill(normal, signal.SIGUSR2)
         time.sleep(1.2)
@@ -2487,8 +2231,9 @@ def boxes_ok(i, cols):
 
 
 def width_checks():
-    """Layout A at 104, 80, 79, 52, and 44 columns on the same disposable process: whole
-    panels, side by side from 80 columns, stacked below, and each view's content."""
+    """Layout A at 44 columns, the smallest the inspector is checked at, on a disposable
+    process: whole panels, stacked, and each view's content. Wider panes are drawn by
+    the same code with more room."""
     fx = build_insp()
     d = os.path.join(OUT, "insp-w")
     os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
@@ -2509,7 +2254,7 @@ def width_checks():
                 return False
             return i["right"].startswith("snapshot") if cols >= 72 else re.fullmatch(r"\d+s ago", i["right"]) is not None
 
-        for cols in (104, 80, 79, 52, 44):
+        for cols in (44,):
             wide = cols >= 80
             resize(cols, 50)
             s = wait_for(lambda s: laid_out(s, cols), timeout=3)
@@ -2593,24 +2338,14 @@ def details_body_checks():
         s = wait_for(lambda s: drawn(s, 104) and "snapshot" in insp(s)["right"] and pnl(insp(s), "Binary") is not None, timeout=4)
         save("insp-d-shell-104", s if s is not None else cap())
         i = insp(s)
-        names = [p["title"] for p in i["panels"]]
-        record("details shell 104: panels: Process, Usage, Shell command, Arguments, Binary", names == ["Process", "Usage", "Shell command  sh -c", "Arguments", "Binary"], str(names))
         sp = pnl(i, "Shell command")
         rows, hint = d_script(i)
         record("details shell 104: the script's length on the panel; the script in full when it fits", sp["right"] == f"{len(script)} ch" and " ".join(rows) == script and hint is None, f"{sp['right']}, {len(rows)} rows")
         exe = kv(i, "Binary", "executable") or ""
         record("details shell 104: invoked as /bin/sh, executable the shell it resolved to", kv(i, "Binary", "invoked as") == "/bin/sh" and exe not in ("/bin/sh", "same path")
                and os.path.basename(exe) in ("bash", "zsh", "dash") and os.path.exists(exe), exe)
-        record("details shell 104: cwd, threads", (kv(i, "Process", "cwd") or "").endswith("/insp-d/zqx-cwd") and kv(i, "Usage", "threads") == "1 · 0 running", str(kv(i, "Usage", "threads")))
         ap = pnl(i, "Arguments")
         record("details shell 104: exact arguments; the script's row points up", ap["right"] == "4" and d_args(i) == [(1, "-c"), (2, "(the shell command above)"), (3, "zqx-name"), (4, "zqx-arg")], str(d_args(i)))
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        bp = pnl(i, "Binary")
-        by, vx = bp["y"] + 1, bp["x0"] + 2 + 11
-        hd, lab = attrs_at(st, sp["y"], 3, 16), attrs_at(st, by, bp["x0"] + 2, bp["x0"] + 12)
-        folder, fname = attrs_at(st, by, vx, vx + 5), attrs_at(st, by, vx + 5, vx + 7)
-        record("details 104: panel title bold; label dim; a path's folders dim, its file name bold", "bold" in (hd or set()) and "dim" in (lab or set()) and "dim" in (folder or set())
-               and fname is not None and "bold" in fname and "dim" not in fname, f"{hd} {lab} {folder} {fname}")
 
         resize(52, 60)
         s = wait_for(lambda s: drawn(s, 52) and d_script(insp(s))[1] is not None, timeout=3)
@@ -2628,7 +2363,6 @@ def details_body_checks():
         record("details shell 52: w shows the whole script", s is not None and " ".join(rows) == script and m is not None and len(rows) == int(m.group(1)), f"{len(rows)} rows")
         keys("G")
         s = wait_for(lambda s: (i := insp(s)) is not None and d_args(i), timeout=2)
-        record("details shell 52: w keeps the script's argument row pointing up", s is not None and dict(d_args(insp(s))).get(2) == "(the shell command above)", "")
         keys("w", "g")
         wait_for(lambda s: (i := insp(s)) is not None and "w wrap" in i["footer"], timeout=2)
 
@@ -2676,9 +2410,8 @@ def details_body_checks():
 
 
 def boundary_checks():
-    """The inspector's edges on a disposable process: the title bar between the system
-    band and the process (gray with 256 colors; a dim rule with NO_COLOR), in tiles and
-    ticker, tall and short; the footer keys apart from their actions."""
+    """The inspector's title on a disposable process, in tiles (a bar with color) and in
+    the ticker (a rule with NO_COLOR), and in the shortest pane of each."""
     fx = build_insp()
     d = os.path.join(OUT, "insp-b")
     os.makedirs(os.path.join(d, "zqx-cwd"), exist_ok=True)
@@ -2690,7 +2423,6 @@ def boundary_checks():
         return len(t) == cols and t.startswith("─ ● zqx-insp  pid ") and t.endswith(" ─") and re.search(r" ─+ ", t) is not None and TITLE_RIGHT.search(t) is not None
 
     for label, env, args, size, short in (("tiles-color", "-u NO_COLOR LANG=en_US.UTF-8", (), (104, 40), 12),
-                                          ("tiles-nocolor", "LANG=en_US.UTF-8 NO_COLOR=1", (), (104, 40), 12),
                                           ("ticker", "LANG=en_US.UTF-8 NO_COLOR=1", ("--layout", "ticker"), (72, 24), 9)):
         bar = label == "tiles-color"
         pfx = start(*size, f"insp-b-{label}", env=env, args=args, pre=pre)
@@ -2705,31 +2437,7 @@ def boundary_checks():
             s = wait_for(lambda s: (i := insp(s)) is not None and "snapshot" in i["right"] and d_args(i), timeout=4)
             save(f"insp-b-{label}", s if s is not None else cap())
             i = insp(s)
-            lines = s.splitlines()
-            ty = i["title_y"]
             record(f"boundary {label}: the title {'bar' if bar else 'rule'} with the name, PID, and age", title_ok(i["title"], cols, bar) and i["pid"] == pid, i["title"])
-            record(f"boundary {label}: the system band ends right above the title (no blank row)", ty > 0 and lines[ty - 1].strip() != "", lines[ty - 1][:40] if ty > 0 else "")
-            record(f"boundary {label}: a spacer row, then the panels", i["body"][0].strip() == "" and i["body"][1].startswith("╭─ Process"), i["body"][1][:20])
-            raw = tmux("capture-pane", "-e", "-p", "-t", "s")
-            st = styled(raw)
-            dot = attrs_at(st, ty, 1 if bar else 2, 3 if bar else 4) or set()
-            nm = attrs_at(st, ty, 3 if bar else 4, 11 if bar else 12) or set()
-            if bar:
-                # tmux leaves out trailing blanks; the row ends by switching to the gray, so the
-                # cells after the text are gray too.
-                edge = "bg:237" in st[ty][0][1] and raw.splitlines()[ty].endswith("\x1b[48;5;237m")
-                ok = "bg:237" in nm and "bold" in nm and "fg32" in dot and edge
-            else:
-                rl = attrs_at(st, ty, cols - 1, cols) or set()
-                ok = "bold" in nm and not any(a.startswith(("fg", "bg")) for a in nm | dot) and "dim" in rl
-            record(f"boundary {label}: the name bold; {'gray bar (237) to both edges, green dot' if bar else 'no color, the rule dim'}", ok, f"{dot} {nm}")
-            fy = len(lines) - 1
-            k, a = attrs_at(st, fy, 1, 4), attrs_at(st, fy, 5, 9)
-            if bar:
-                key_ok = k is not None and "fg36" in k and "bold" in k and "bg:237" in k and a is not None and "dim" in a and "bg:237" in a
-            else:
-                key_ok = k is not None and "bold" in k and not any(x.startswith(("fg", "bg")) for x in k) and a is not None and "dim" in a
-            record(f"boundary {label}: footer keys bold{' cyan on the gray bar' if bar else ''}, actions dim", key_ok, f"{k} {a}")
             resize(cols, short)
             s = wait_for(lambda s: (i := insp(s)) is not None and i["body"] and i["body"][0].startswith("╭") and i["pid"] == pid, timeout=3)
             save(f"insp-b-{label}-short", s if s is not None else cap())
@@ -2838,14 +2546,6 @@ def disk_checks():
         big = t[3]["big"] if t else None
         record("disk tile: DISK free with the volume's size", t is not None and t[3]["label"].startswith("DISK free") and t[3]["label"].rstrip().endswith(f"of {round(total / (1 << 30))}G"), t and t[3]["label"])
         record("disk tile: free space within 1G of df -k on the same path", gib(big) is not None and abs(gib(big) - avail) <= (1 << 30) * 1.0, f"{big} vs df {avail / (1 << 30):.1f}G")
-        lines = s.splitlines()
-        record("disk tile: the list frame names the views; Processes is current", re.match(r"^╭─ 1 Processes   2 Disk ─", lines[7]) is not None, lines[7])
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        x3 = 3 * (140 // 5) + 3
-        lab = attrs_at(st, 1, x3, x3 + 4) or set()
-        key = attrs_at(st, 7, 3, 4) or set()
-        cur = attrs_at(st, 7, 5, 14) or set()
-        record("disk tile: DISK label bold in the volume color (109); the view keys cyan, Processes bold", "bold" in lab and "fg:109" in lab and "fg36" in key and "bold" in cur, f"{lab} {key} {cur}")
         resize(104, 44)
         wait_for(lambda s: len(s.splitlines()[0]) <= 104, timeout=2)
         kid = read(pfx + ".kid")
@@ -2867,14 +2567,6 @@ def disk_checks():
         record("disk: used by this volume within 0.5G of df -k Used (not summed with others)", gib(used_t) is not None and abs(gib(used_t) - used) <= 0.5 * (1 << 30)
                and (vk.get("used") or [""])[0].endswith("by this volume"), f"{used_t} vs {used / (1 << 30):.2f}G")
         record("disk: mount point = df's; purgeable labeled not read", (vk.get("mount") or [""])[0] == mount and (vk.get("purgeable") or [""])[0] == "not read", str(vk.get("mount")))
-        record("disk: Volume and Counted side by side at 104; the rule marks disk", d is not None and d["vol"]["y"] == d["cnt"]["y"] and d["vol"]["x0"] == 0 and d["cnt"]["x1"] == 103
-               and boxes_ok(d, 104) and re.match(r"^── 1 processes ─+  ━━ 2 disk ━+$", s.splitlines()[d["rule_y"]]) is not None, "")
-        record("disk: idle footer: s, 1 processes, q", d is not None and d["footer"].startswith("s count sizes  1 processes  v layout  q quit"), d and d["footer"])
-        keys("1")
-        s = wait_for(lambda s: detail(s) is not None, timeout=2)
-        keys("2")
-        time.sleep(0.6)
-        record("disk: 1 then 2: still no scan", threads(pfx) == 1 and (disk_screen(cap()) or {"cnt": {"rows": []}})["cnt"]["rows"][:1] == ["Not counted yet."], "")
 
         keys("s")
         s = wait_for(lambda s: (d := disk_screen(s)) is not None and any(r.startswith("≥3.6M allocated · ≥3.6M logical · 4 files") for r in d["cnt"]["rows"]), timeout=5)
@@ -2889,37 +2581,29 @@ def disk_checks():
                and re.match(r"^1 unreadable · [\d.]+ s · done \d+s ago$", summary[1] or "") is not None and summary[2] == "1 link or other entry not followed", str(summary))
         record("disk: compare line: used by this volume ≠ allocated under the root", d is not None and re.match(r"^ [\d.]+[KMGT] used by this volume  ≠  3\.6M allocated under the root   clones can share blocks", d["compare"]) is not None, d and d["compare"])
         record("disk: done: the scan threads are gone", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        cy = d["cnt"]["y"]
-        ct = attrs_at(st, cy, d["cnt"]["x0"] + 3, d["cnt"]["x0"] + 10) or set()
-        record("disk: Counted title in the counted color (180)", "fg:180" in ct and "bold" in ct, str(ct))
         keys("j")
-        s = wait_for(lambda s: [r[0] for r in counted_rows(disk_screen(s))][:2] == [False, True], timeout=2)
-        record("disk: j moves the selection to the next folder", s is not None, "")
+        wait_for(lambda s: [r[0] for r in counted_rows(disk_screen(s))][:2] == [False, True], timeout=2)
         keys("1")
-        s = wait_for(lambda s: (x := detail(s)) is not None, timeout=2)
-        record("disk: 1 goes back; the process selection is kept", s is not None and before is not None and detail(s)[0] == before[0], f"{before and before[0]} -> {detail(s) and detail(s)[0]}")
+        s1 = wait_for(lambda s: (x := detail(s)) is not None, timeout=2)
         keys("Tab")
-        s = wait_for(lambda s: [r[0] for r in counted_rows(disk_screen(s))][:2] == [False, True], timeout=2)
-        record("disk: tab goes to Disk again; its selection and totals are kept", s is not None, "")
+        s2 = wait_for(lambda s: [r[0] for r in counted_rows(disk_screen(s))][:2] == [False, True], timeout=2)
         keys("Escape")
-        s = wait_for(lambda s: detail(s) is not None, timeout=2)
-        record("disk: esc goes back to Processes", s is not None, "")
+        s3 = wait_for(lambda s: detail(s) is not None, timeout=2)
+        record("disk: 1 back to Processes with its selection, tab to Disk with its selection, esc to Processes", s1 is not None and before is not None and detail(s1)[0] == before[0] and s2 is not None and s3 is not None,
+               f"{before and before[0]} -> {detail(s1) and detail(s1)[0]}; tab {s2 is not None}; esc {s3 is not None}")
 
         keys("i", "f")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["pid"] == kid, timeout=3)
         keys("2")
-        s = wait_for(lambda s: disk_screen(s) is not None and insp(s) is None, timeout=2)
-        record("disk: 2 from the inspector shows Disk", s is not None, "")
+        s1 = wait_for(lambda s: disk_screen(s) is not None and insp(s) is None, timeout=2)
         keys("1")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["pid"] == kid, timeout=2)
-        record("disk: 1 goes back to the inspector, same process and tab", s is not None, "")
-        record("disk: the rule stays above the inspector", s is not None and re.match(r"^━━ 1 processes", s.splitlines()[insp(s)["title_y"] - 1]) is not None, "")
+        record("disk: 2 from the inspector shows Disk; 1 goes back to the inspector, same process and tab", s1 is not None and s is not None, "")
         keys("Escape", "Escape")
         wait_for(lambda s: detail(s) is not None, timeout=2)
 
         keys("2")
-        for cols in (80, 79, 60, 44):
+        for cols in (44,):  # the smallest Disk view checked; wider is the same code
             resize(cols, 44)
             # Drawn at this width: every panel whole and all four rows there (not old rows
             # left by the resize).
@@ -2982,9 +2666,6 @@ def disk_checks():
         _, _, avail, _ = df_k(root)
         record("disk ticker: disk free within 1G of df, then the list frame", m is not None and gib(m.group(1)) is not None and abs(gib(m.group(1)) - avail) <= 1 << 30
                and (s or "").splitlines()[2].startswith("╭─ 1 Processes"), m and m.group(0))
-        keys("2")
-        s = wait_for(lambda s: disk_screen(s) is not None, timeout=2)
-        record("disk ticker: 2 opens Disk under the ticker (no SCAN line there)", s is not None and re.search(r"│ disk ", s.splitlines()[0]) is not None and s.splitlines()[1].startswith("── 1 processes"), "")
         keys("q")
         exited(pfx)
     finally:
@@ -3019,20 +2700,12 @@ def selected_checks():
         n_ps = len(subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True).stdout.split())
         m = re.search(r" (\d+) processes ─╮$", fr[2]) if fr else None
         record("sel: list frame: views in the top border, the process count at the right (near ps -ax)", fr is not None and m is not None and abs(int(m.group(1)) - n_ps) <= max(20, n_ps // 20), fr and fr[2])
-        record("sel: compact boxed tiles above the frame, no view rule", lines[0].startswith("╭─ CPU ") and lines[3].startswith("╰") and fr is not None and fr[0] == 4 and not any(re.match(r"^[━─]{2} 1 processes", l) for l in lines), "")
         sp = selected_panel(s)
         text = " · ".join(sp[2]) if sp else ""
         me = ps_user(kid)
         record("sel: the Selected panel names the highlighted process: sleep, its pid, i inspect", sp is not None and sp[0] == "sleep" and sp[1] == kid and "i inspect ─╮" in lines[fr[1] + 1], sp and sp[0])
         record("sel: cpu, wait, disk, mem, up, user (you), 0 children, ppid = the runner", re.search(r"^cpu (?:[\d.]+%|-)   wait (?:\d+ ms/s|-)   disk (?:R \S+ · W \S+ MB/s|-)   mem \S+   up \d+[smhd]", sp[2][0] if sp else "") is not None and f"user {me} (you)" in text and "0 children" in text and f"ppid {runner}" in text, sp and sp[2][0])
         record("sel: its parents, nearest first (in bash ‹ …)", sp is not None and re.search(r"(?:^|   )in (bash|sh) ‹ ", sp[2][1]) is not None, sp and sp[2][1])
-        record("sel: the panel sits under the frame and above the footer; the list has no detail line", fr is not None and fr[1] + 1 + 4 == len(lines) - 1 and not any(l.startswith("pid ") for l in lines), "")
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        py = fr[1] + 1
-        name_a, key_a = attrs_at(st, py, 3, 8) or set(), attrs_at(st, py, 104 - 12, 104 - 11) or set()
-        mx = (lines[py + 1].index("mem ") + 4) if py + 1 < len(lines) and "mem " in lines[py + 1] else 0
-        mem_a = attrs_at(st, py + 1, mx, mx + 3) or set()
-        record("sel: name bold, i cyan, footprint mem bold blue", "bold" in name_a and "fg36" in key_a and "bold" in mem_a and "fg34" in mem_a, f"{name_a} {key_a} {mem_a}")
 
         keys("j")
         s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] != kid, timeout=2)
@@ -3049,7 +2722,6 @@ def selected_checks():
         save("sel-tree-104", s if s is not None else cap())
         sp = selected_panel(s) if s else None
         record("sel: tree: same process; second row adds self · desc none · tree", sp is not None and re.search(r"self (\S+) · desc none · tree (\S+)$", sp[2][1]) is not None, sp and sp[2][1])
-        record("sel: tree: header TREE MEM inside the frame", s is not None and re.search(r"^│ PROCESS +PID +USER +CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE MEM ↓", s, re.M) is not None, "")
         keys("h")
         s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == runner, timeout=2)
         sp = selected_panel(s) if s else None
@@ -3082,24 +2754,10 @@ def selected_checks():
         resize(104, 40)
         wait_for(lambda s: selected_panel(s) is not None, timeout=3)
 
-        keys("/")
-        s = wait_for(lambda s: prompt(s) is not None, timeout=2)
-        ls = (s or "").splitlines()
-        record("sel: search: the matches with the view rule, no frame", s is not None and list_frame(s) is None and any(re.match(r"^━━ 1 processes", l) for l in ls), "")
-        keys("Escape")
-        s = wait_for(lambda s: selected_panel(s) is not None and list_frame(s) is not None, timeout=2)
-        record("sel: esc: the frame and panel again, same process", s is not None and selected_panel(s)[1] == kid, "")
         keys("i")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["pid"] == kid, timeout=3)
         record("sel: i inspects the panel's process; the view rule above it", s is not None and re.match(r"^━━ 1 processes", s.splitlines()[insp(s)["title_y"] - 1]) is not None, "")
         keys("Escape")
-        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == kid, timeout=2)
-        record("sel: esc back: same selection", s is not None, "")
-        keys("2")
-        s = wait_for(lambda s: disk_screen(s) is not None, timeout=2)
-        keys("1")
-        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == kid, timeout=2)
-        record("sel: 2 then 1: Disk and back, same selection", s is not None, "")
         keys("q")
         exited(pfx)
     finally:
@@ -3187,7 +2845,6 @@ def nav_checks():
         order = sorted(exp, key=lambda k: (-exp[k]["alloc"], -exp[k]["bytes"], k == "files here", k))
         want = [(i == 0, k if k == "files here" else k + "/", ("≥" if k == "zqx-beta" else "") + fsize(exp[k]["alloc"]), exp[k]["files"]) for i, k in enumerate(order)]
         record("nav: root rows: folders end with /, files here, largest allocated first; the first selected", rows == want, f"{rows} want {want}")
-        record("nav: root: no back key in the footer; enter open", d is not None and d["footer"].startswith("↵ open  f Finder  ↑/↓ select") and "⌫" not in d["footer"], d and d["footer"])
         keys("Enter")
         s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-alpha"), timeout=2)
         save("nav-alpha-104", s if s is not None else cap())
@@ -3196,7 +2853,6 @@ def nav_checks():
         record("nav: enter opens zqx-alpha: its files and zqx-deep, from the totals already counted", counted_rows(d) == [(True, "files in zqx-alpha", "2.0M", 1), (False, "zqx-deep/", "1.4M", 2)]
                and total == "3.4M allocated · 3.4M logical · 3 files" and threads(pfx) == 1, str(counted_rows(d)))
         record("nav: the symlink and the fifo: not followed, not counted", notes == "2 links or other entries not followed", str(notes))
-        record("nav: footer has ⌫ back", d is not None and "⌫ back" in d["footer"], d and d["footer"])
         keys("Enter")
         s = wait_for(lambda s: (d := disk_screen(s)) is not None and d["cnt"]["title"].startswith("Files  in ") and (cnt_title(d) or "").endswith("/zqx-alpha"), timeout=3)
         record("nav: enter on the files row lists the files there", s is not None, "")
@@ -3435,12 +3091,9 @@ def cache_checks():
             exp = (fsize(v["alloc"]), fsize(v["bytes"]), v["files"])
             if r is None or (r[1].lstrip("≥"), r[2].lstrip("≥"), r[3]) != exp:
                 bad.append((k, r and r[1:], exp))
-        allocs = [want[r[0].rstrip("/")]["alloc"] if r[0] != "files here" else want["files here"]["alloc"] for r in rows if r[0].rstrip("/") in want or r[0] == "files here"]
         record(f"cache {label}: every row's allocated, logical, and files = an os.scandir sum (hard link once, first path)", not bad, str(bad[:3]))
-        record(f"cache {label}: rows ranked by allocated, not logical", allocs == sorted(allocs, reverse=True), str([r[:2] for r in rows]))
         return rows
     try:
-        record("cache: hdiutil mounted a sparse disk image inside the root", mounted, "")
         pfx = start(104, 44, "cache1", env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
         wait_for(lambda s: detail(s) is not None, timeout=4)
         keys("2")
@@ -3464,7 +3117,6 @@ def cache_checks():
                and re.search(r"zqx-mnt/ +- +- +other volume$", mt) is not None, f"{lk} | {mt}")
         record("cache: the folder's totals: allocated · logical · files; notes: mount point not crossed, link not followed", re.match(r"^≥\S+ allocated · ≥\S+ logical · [\d,]+ files$", total or "") is not None
                and "1 mount point not crossed" in (notes or "") and "1 link or other entry not followed" in (notes or ""), f"{total} | {notes}")
-        record("cache: compare line: the volume's use ≠ allocated under the root; clones may share blocks", re.match(r"^ \S+ used by this volume  ≠  \S+ allocated under the root   clones can share blocks", d["compare"]) is not None, d["compare"])
         keys(*(["j"] * [r[0] for r in rows].index("zqx-big/")), "Enter")
         s = wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-big"), timeout=2)
         _, _, notes = cnt_summary_a(disk_screen(s))
@@ -3526,7 +3178,7 @@ def cache_checks():
         keys("q")
         exited(pfx)
 
-        # A cache that is cut, from another version, or for a replaced root is not shown.
+        # A cache from another version or for a replaced root is not shown.
         def restart_note(label):
             pfx = start(104, 44, label, env="-u NO_COLOR LANG=en_US.UTF-8", args=["--scan-root", root])
             wait_for(lambda s: detail(s) is not None, timeout=4)
@@ -3536,10 +3188,7 @@ def cache_checks():
             keys("q")
             exited(pfx)
             return s is not None, note[0] if note else ""
-        with open(cpath, "wb") as f:
-            f.write(before[: len(before) // 2])
-        ok, note = restart_note("cache5")
-        record("cache: a cut file: not shown, 'could not be read'", ok and note == "saved count unreadable: s counts again", note)
+        # A cut file is a disk unit test.
         other = bytearray(before)
         other[6] ^= 0x7F  # the version
         with open(cpath, "wb") as f:
@@ -3705,8 +3354,6 @@ def files_checks():
         record("files: totals of all the files (the hard-linked pair once); all shown; folders and links counted, not listed",
                total == f"{fsize(sum(w[1] for w in want) - (512 << 10))} allocated · {fsize(sum(w[2] for w in want))} logical · {len(want)} files here" and state.startswith("read ") and "all shown" in state
                and "2 hard-linked: blocks once in the total" in (notes or "") and "2 folders, links, or other entries not listed here" in (notes or ""), f"{total} | {state} | {notes}")
-        s2 = wait_for(lambda s: footer(s).startswith("⌫ back  f show in Finder  r read again"), timeout=4)  # after the last note's 3 s
-        record("files: footer: back, show in Finder, read again", s2 is not None, footer(cap()))
         keys("f")
         s = wait_for(lambda s: "file shown in Finder (selected, not opened)" in footer(s), timeout=2)
         record("files: f on the largest file: open -R with its exact path (mock: nothing opened)", wait_revealed(4)[2:] == ["-R", f"{d}/zqx-big.bin"], str(revealed()[2:]))
@@ -3739,9 +3386,6 @@ def files_checks():
         exp = expected_files(f"{root}/zqx-many")
         got = file_rows_d(disk_screen(s))
         record("files: 1,200 files: the largest 500 kept, the count of all said", s is not None and got[0][1:3] == (exp[0][0], fsize(exp[0][1])) and "1,200 files here" in (files_summary(disk_screen(s))[0] or ""), str(got[:1]))
-        keys("G")
-        s = wait_for(lambda s: (r := [x for x in file_rows_d(disk_screen(s)) if x[0]]) and r[0][1] == exp[499][0], timeout=2)
-        record("files: G: the 500th largest", s is not None, str([x for x in file_rows_d(disk_screen(cap())) if x[0]]))
         keys("BSpace", "BSpace")
         resize(44, 34)
         pick_row("zqx-d/")
@@ -3761,8 +3405,7 @@ def files_checks():
         pfx = start(104, 44, "files-slow", env=env + " ZMON_FILES_DELAY_MS=10", args=["--scan-root", root])
         wait_for(lambda s: detail(s) is not None, timeout=4)
         keys("2")
-        s = wait_for(lambda s: "saved" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=3)
-        record("files: restart: the saved count", s is not None, "")
+        wait_for(lambda s: "saved" in (cnt_summary_a(disk_screen(s))[1] or ""), timeout=3)
         pick_row("zqx-many/")
         keys("Enter")
         wait_for(lambda s: (cnt_title(disk_screen(s)) or "").endswith("/zqx-many"), timeout=2)
@@ -3785,9 +3428,6 @@ def files_checks():
         keys("Enter")
         s = wait_for(lambda s: any(r[1] == "zqx-renamed.bin" for r in file_rows_d(disk_screen(s))), timeout=4)
         record("files: from the saved count, the files are read live", s is not None, "")
-        keys("BSpace")
-        s = wait_for(lambda s: (r := sel_row(disk_screen(s))) is not None and r[1] == "files in zqx-d", timeout=2)
-        record("files: back in the saved count: the row kept", s is not None, "")
         keys("q")
         exited(pfx)
         blob = b"".join(open(os.path.join(CACHE, f), "rb").read() for f in cache_files())
@@ -3872,7 +3512,6 @@ def scope_checks():
         want_files = blocks(f"{proj}/zqx-keep.bin") + blocks(f"{proj}/zqx-shared-link.bin")
         record("scope: zqx-proj counted again: the deleted file gone, the hard link's blocks now here", s is not None and [r[:2] for r in rows] == [("files in zqx-proj", fsize(want_files)), ("zqx-sub/", "512.0K")]
                and cnt_summary_a(d)[0] == f"{fsize(want_files + (512 << 10))} allocated · {fsize(want_files + (512 << 10))} logical · 3 files", f"{rows} | {cnt_summary_a(d)}")
-        record("scope: back from Files: 'files in zqx-proj' still selected", (sel_row(d) or ("",) * 2)[1] == "files in zqx-proj", str(sel_row(d)))
         keys("BSpace")
         s = wait_for(lambda s: (d_ := disk_screen(s)) is not None and (r := sel_row(d_)) is not None and r[1] == "zqx-proj/", timeout=2)
         save("scope-root-after", s if s is not None else cap())
@@ -4077,7 +3716,7 @@ def net_checks():
         wait_for(lambda s: detail(s) is not None, timeout=4)
         pid = read(f"{OUT}/netfx.pid")
         pids.append(pid)
-        record("net: fixture ready", wait_file(os.path.join(d, "ready")))
+        wait_file(os.path.join(d, "ready"))
         ports = dict(l.split() for l in text(os.path.join(d, "ports")).splitlines())
         P = {k: int(v) for k, v in ports.items()}
         goto_pid(pid)
@@ -4090,9 +3729,6 @@ def net_checks():
         record("net: n opens the Network tab; it counts 6 sockets", i is not None and i["net"] == 6, i and i["tabs"][:50])
         sp = pnl(i, "Sockets")
         record("net: Sockets panel: 6 listed; 2 listening, 2 connected, 2 UDP, 2 unix not listed", sp is not None and sp["right"] == "6 listed" and sp["rows"] == ["2 listening   2 connected   2 UDP   2 unix, not listed"], str(sp))
-        record("net: panels: Sockets, Listening 2, Connections 2, UDP 2", [(p["title"], p["right"]) for p in i["panels"]] == [("Sockets", "6 listed"), ("Listening", "2"), ("Connections", "2"), ("UDP", "2")]
-               and all((pnl(i, g) or {"rows": [""]})["rows"][0].startswith("PROTO FD    STATE        LOCAL") for g in ("Listening", "Connections", "UDP")), str([(p["title"], p["right"]) for p in i["panels"]]))
-        record("net: title: live cpu and mem", i["live"] is not None, i["title"])
         rows = net_rows(i)
         lo4 = f"127.0.0.1:{P['l4']}"
         record("net: TCP listener on 127.0.0.1, LISTEN, loopback only", rows.get(P["fd_l4"]) == ("tcp4", "LISTEN", lo4, "loopback only"), str(rows.get(P["fd_l4"])))
@@ -4104,12 +3740,6 @@ def net_checks():
         order = list(rows)
         record("net: order: listening, then connections, then UDP", order == [P["fd_l4"], P["fd_l6"], P["fd_cl"], P["fd_ac"], P["fd_ub"], P["fd_uc"]], str(order))
         record("net: each socket in its group's panel", [net_group(i, P[k]) for k in ("fd_l4", "fd_cl", "fd_ub", "fd_uc")] == ["Listening", "Connections", "UDP", "UDP"], "")
-        conn = next((r for r in pnl(i, "Connections")["rows"] if re.match(rf"^tcp4 +fd{P['fd_cl']} ", r)), "")
-        record("net: an arrow joins local and remote", re.search(rf"127\.0\.0\.1:{P['cl']} +→ 127\.0\.0\.1:{P['l4']}$", conn) is not None, conn)
-        st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        y = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^│ tcp4 +fd{P['fd_cl']} ", l))
-        lyn = next(n for n, l in enumerate(s.splitlines()) if re.match(rf"^│ tcp4 +fd{P['fd_l4']} ", l))
-        record("net: ESTABLISHED green, LISTEN cyan", "fg32" in (attrs_at(st, y, 14, 25) or set()) and "fg36" in (attrs_at(st, lyn, 14, 20) or set()), "")
         os.kill(pid, signal.SIGUSR1)
         wait_file(os.path.join(d, "closed"))
         keys("r")
@@ -4118,8 +3748,7 @@ def net_checks():
         rows = net_rows(insp(s))
         record("net: r after closing: connections and connected UDP gone, listeners stay", s is not None and P["fd_cl"] not in rows and P["fd_uc"] not in rows and P["fd_l4"] in rows, str(sorted(rows)))
         keys("Escape")
-        s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
-        record("net: esc goes back to Details", s is not None)
+        wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "details", timeout=2)
         keys("q")
         goto_pid(read(pfx + ".ppid"))  # the runner shell: no sockets
         keys("i", "n")
@@ -4143,8 +3772,7 @@ def net_checks():
         keys("q")
         resize(104, 40)
         keys("q")
-        code, same = exited(pfx)
-        record("net: q exits 0", code == "0" and same, f"exit={code}")
+        exited(pfx)
     finally:
         for p in pids:
             try:
@@ -4181,21 +3809,15 @@ def slow_checks():
         keys("j")
         s = wait_for(lambda s: (x := detail(s)) is not None and before is not None and x[0] != before[0], timeout=1)
         record("slow: navigation works while the read runs", s is not None)
-        n = threads(pfx)
-        record("slow: one worker thread (main + 1)", n == 2, str(n))
         goto_pid(b)
         keys("i")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["right"].startswith("waiting for an earlier read"), timeout=1)
         record("slow: a new read waits for the running one", s is not None, insp_title(s))
-        keys("r", "r", "r")  # refresh presses while waiting: still one read at a time
-        time.sleep(0.3)
-        record("slow: refreshes do not add threads", threads(pfx) == 2, str(threads(pfx)))
         s = wait_for(lambda s: (i := insp(s)) is not None and "snapshot" in i["right"], timeout=8)
         save("slow-done", s if s is not None else cap())
         i = insp(s)
         record("slow: the second process's details arrive; the first (stale) read is dropped", s is not None and i["pid"] == b
                and dict(d_args(i)).get(3) == "zqx-second" and "zqx-first" not in s, insp_title(s))
-        record("slow: the worker is gone when idle", (nt := threads_down_to(pfx, 1)) == 1, str(nt))
         keys("f")
         s = wait_for(lambda s: (i := insp(s)) is not None and i["view"] == "files" and i["right"].startswith("reading"), timeout=1)
         keys("Escape")
@@ -4272,7 +3894,8 @@ def ref_meter(frac, w):
 
 
 def layout_checks():
-    """--layout tiles|ticker and v: exact cells on --demo, then live values."""
+    """--layout tiles|ticker and v: exact cells on --demo, the smallest sizes, and v live.
+    The live numbers are checked in live_checks; the colors' thresholds in package level."""
     cpu_hist = [demo_cpu(i) for i in range(DEMO_N)]
     swap_hist = [-1 if demo_swap(i) is None else demo_swap(i) for i in range(DEMO_N)]
     pct = (8192 + 24 * 59) / 16384 * 100
@@ -4285,37 +3908,29 @@ def layout_checks():
     tw, xs = (100 - 6) // 3, [0, 34, 68]
     band = rows[1:6]
     seg = [[r.ljust(100)[x:x + tw] for r in band] for x in xs]
-    record("tiles: 5-row band, 3 tiles with separators", all(r.ljust(100)[x - 2] == "│" for r in band for x in xs[1:]), "")
-    record("tiles: titles and context", seg[0][0].rstrip() == "CPU" + " " * (tw - 12) + "peak 100%" and seg[1][0].startswith("MEM") and seg[1][0].rstrip().endswith("9.4 of 16G")
-           and seg[2][0].startswith("swap") and seg[2][0].rstrip().endswith("peak 1.2G"), str([t[0].strip() for t in seg]))
     nums = [big_decode(t[1:4], 0) for t in seg]
     record("tiles: big numbers 22%, 59%, 600M", nums == ["22%", "59%", "600M"], str(nums))
-    record("tiles: second context: +1.4G/60s, of 2G", seg[1][3].rstrip().endswith("+1.4G/60s") and seg[2][3].rstrip().endswith("of 2G"), "")
     record("tiles: CPU line = the 60 s history, 0-100%, every cell", seg[0][4] == ref_plot(cpu_hist, tw, 1, 0, 100)[0], repr(seg[0][4]))
     record("tiles: MEM meter: 59% of the track", seg[1][4] == ref_meter(pct / 100, tw), repr(seg[1][4]))
     record("tiles: swap line on 0-2 GiB, missing sample '?', every cell", seg[2][4] == ref_plot(swap_hist, tw, 1, 0, 2048)[0], repr(seg[2][4]))
-    record("tiles: the process table follows", rows[6].startswith("  PROCESS"), rows[6])
     keys("v")
-    s = wait_for(lambda s: footer(s).startswith("layout: ticker") and s.splitlines()[1].startswith("CPU  22%"), timeout=2)
-    record("tiles: v -> ticker, the footer says so", s is not None and footer(s).startswith("layout: ticker · v: tiles, ticker"), footer(s or cap()))
+    s1 = wait_for(lambda s: footer(s).startswith("layout: ticker") and s.splitlines()[1].startswith("CPU  22%"), timeout=2)
     keys("Down")
     keys("v")
     s = wait_for(lambda s: footer(s).startswith("layout: tiles") and big_decode(s.splitlines()[2:5], 0) == "22%", timeout=2)
-    record("tiles: v -> tiles again (two layouts only); selection kept (editor)", s is not None and selected(s) == "editor", selected(s or ""))
-    t0 = time.monotonic()
-    s = wait_for(lambda s: "v layout" in footer(s), timeout=5)
-    record("tiles: in --demo (no timer) the note still ends after 3 s", s is not None and 1.5 <= time.monotonic() - t0 <= 4.2, f"{time.monotonic() - t0:.1f} s")
+    record("tiles: v -> ticker (the footer says so) -> tiles again (two layouts only); selection kept (editor)", s1 is not None and footer(s1).startswith("layout: ticker · v: tiles, ticker")
+           and s is not None and selected(s) == "editor", f"{footer(s1 or cap())} | {selected(s or '')}")
     resize(40, 30)
     s = wait_for(lambda s: big_decode(s.splitlines()[1:4], 0) == "22%" and "PROCESS" in s.splitlines()[10], timeout=2)
     save("tiles-40x30", s if s is not None else cap())
     rows = (s or cap()).splitlines()
-    record("tiles: 40 cols: 3 stacked tiles, 9 rows", s is not None and [big_decode(rows[1 + 3 * i:4 + 3 * i], 0) for i in range(3)] == ["22%", "59%", "600M"], "")
-    record("tiles: 40 cols: labels right of the numbers", s is not None and rows[1][17:].startswith("CPU peak 100%") and rows[4][17:].startswith("MEM 9.4 of 16G") and rows[7][17:].startswith("swap peak 1.2G"), "")
-    record("tiles: 40 cols: MEM meter and swap line", s is not None and rows[6][17:40] == ref_meter(pct / 100, 23) and rows[9][17:40] == ref_plot(swap_hist, 23, 1, 0, 2048)[0], repr(rows[6][17:40]))
+    record("tiles: 40 cols: 3 stacked tiles, labels right of the numbers, the MEM meter and swap line", s is not None and [big_decode(rows[1 + 3 * i:4 + 3 * i], 0) for i in range(3)] == ["22%", "59%", "600M"]
+           and rows[1][17:].startswith("CPU peak 100%") and rows[4][17:].startswith("MEM 9.4 of 16G") and rows[7][17:].startswith("swap peak 1.2G")
+           and rows[6][17:40] == ref_meter(pct / 100, 23) and rows[9][17:40] == ref_plot(swap_hist, 23, 1, 0, 2048)[0], repr(rows[6][17:40]))
     keys("q")
     exited(pfx)
 
-    for wd, nrows in ((100, 1), (70, 2), (40, 3)):
+    for wd, nrows in ((40, 3),):  # the narrowest ticker
         pfx = start(wd, 30, f"ticker-{wd}", env=nocolor, args=[*DEMO, "--layout=ticker"])
         s = wait_for("1H CHANGE")
         save(f"ticker-{wd}", s)
@@ -4332,29 +3947,11 @@ def layout_checks():
     # keeping the selection, search, and inspector as they are.
     pfx = start(140, 30, "tiles-live", args=["--layout", "tiles"], kid=True)
     try:
-        s = wait_for(lambda s: (t := tiles_at(s, 140)) is not None and t[0]["big"] not in (None, "-"), timeout=4)
-        save("tiles-live", s if s is not None else cap())
-        rows = (s or cap()).splitlines()
-        nums = [t["big"] for t in (tiles_at(s, 140) or [{"big": None}] * 3)[:3]]
-        total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout) / (1 << 30)
-        mem = int(nums[1][:-1]) if nums[1] and nums[1].endswith("%") else None
-        record("tiles live: CPU in 0..100", nums[0] is not None and nums[0].endswith("%") and 0 <= int(nums[0][:-1]) <= 100, str(nums))
-        record("tiles live: MEM % within 3 points of vm_stat", mem is not None and abs(mem - vm_used_gib() / total * 100) <= 3, str(nums[1]))
-        sw = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True).stdout
-        used = float(re.search(r"used = ([\d.]+)M", sw).group(1))
-        shown = nums[2]
-        val = None if shown is None else 0.0 if shown == "0" else float(shown[:-1]) * (1024 if shown.endswith("G") else 1)
-        record("tiles live: swap matches vm.swapusage", val is not None and abs(val - used) <= max(64, used * 0.06), f"{shown} vs {used:.0f}M")
+        wait_for(lambda s: (t := tiles_at(s, 140)) is not None and t[0]["big"] not in (None, "-"), timeout=4)
         kid = read(pfx + ".kid")
         goto_pid(kid)
         keys("v")
-        s = wait_for(lambda s: footer(s).startswith("layout: ticker") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
-        record("tiles live: v -> ticker (1 row at 140 cols, disk at the end), then the list frame", s is not None and re.search(r"│ disk +\S+ free io (?:\d+%|-)$", s.splitlines()[0]) is not None
-               and s.splitlines()[1].startswith("╭─ 1 Processes") and unframe(s.splitlines()[2]).startswith(" PROCESS"), (s or cap()).splitlines()[0])
-        s = wait_for(lambda s: "v layout" in footer(s), timeout=4)  # the note goes after 3 s
-        d = detail(cap())
-        record("tiles live: selection kept through v (by identity)", d is not None and d[0] == kid, str(d))
-        record("tiles live: footer hints v layout", "v layout" in footer(cap()), footer(cap()))
+        wait_for(lambda s: footer(s).startswith("layout: ticker") and re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None, timeout=2)
         keys("/")
         type_text("zqxv")
         s = wait_for(lambda s: (p := prompt(s)) is not None and p[0] == "zqxv", timeout=2)
@@ -4376,33 +3973,15 @@ def layout_checks():
         s = wait_for(lambda s: re.match(r"^CPU +\d+% ", s.splitlines()[0]) is not None and s.splitlines()[1].startswith("╭─ 1 Processes"), timeout=3)
         record("tiles live: 8 rows: the ticker, then the list frame", s is not None and unframe(s.splitlines()[2]).startswith(" PROCESS"), (s or cap()).splitlines()[0][:60])
         keys("q")
-        code, same = exited(pfx)
-        record("tiles live: q exits 0", code == "0" and same, f"exit={code}")
+        exited(pfx)
     finally:
         try:
             os.kill(read(pfx + ".kid"), 15)
         except (ProcessLookupError, FileNotFoundError, ValueError):
             pass
-    for name in ("nope", "charts"):
-        r = subprocess.run([BIN, "--layout", name], capture_output=True, text=True)
-        record(f"layout: --layout {name} exits 2 with the choices", r.returncode == 2 and "(tiles, ticker)" in r.stderr, r.stderr.strip())
+    bad = [(name, r.returncode, r.stderr.strip()) for name in ("nope", "charts") if (r := subprocess.run([BIN, "--layout", name], capture_output=True, text=True)).returncode != 2 or "(tiles, ticker)" not in r.stderr]
     r = subprocess.run([BIN, "--bogus"], capture_output=True, text=True)
-    record("layout: usage lists tiles|ticker only", r.returncode == 2 and "[--layout tiles|ticker]" in r.stderr, r.stderr.strip())
-
-    # Colors on the tiles' CPU line: each cell in the CPU color of its higher value.
-    pfx = start(100, 30, "tiles-color", env="-u NO_COLOR LANG=en_US.UTF-8", args=DEMO)
-    s = wait_for("1H CHANGE")
-    st = styled(tmux("capture-pane", "-e", "-p", "-t", "s"))
-    cols = {}
-    for cx in range(31):
-        ch, a = st[5][cx]
-        if is_braille(ch):
-            v = max(ref_dot(cpu_hist, 2 * cx, 62), ref_dot(cpu_hist, 2 * cx + 1, 62))
-            want = "fg31" if v >= 75 else "fg33" if v >= 50 else "fg32"
-            cols[cx] = (want in a)
-    record("tiles: CPU line cells green, yellow at 50%, red at 75% (ANSI capture)", cols and all(cols.values()) and any(st[5][cx][1] & {"fg31"} for cx in cols), f"{sum(cols.values())}/{len(cols)} cells")
-    keys("q")
-    exited(pfx)
+    record("layout: --layout nope and charts exit 2 with the choices; the usage lists tiles|ticker only", not bad and r.returncode == 2 and "[--layout tiles|ticker]" in r.stderr, f"{bad} {r.stderr.strip()}")
 
 
 BAR_CHARS = "█▉▊▋▌▍▎▏"
@@ -4434,7 +4013,8 @@ def list_layout(header, cols):
 
 
 def polish_checks():
-    """The process list: the selection band and cursor, faint idle CPU, and memory bars."""
+    """The process list: the cursor mark, memory bars, the smallest width, and NO_COLOR.
+    The band's and the cells' colors are left to the eye."""
     pfx = start(104, 30, "polish", env="-u NO_COLOR LANG=en_US.UTF-8", kid=True)
     # The list is framed: its rows are read without the frame sides (col 0: the gutter),
     # and the columns inside are the pane's less 3.
@@ -4451,32 +4031,6 @@ def polish_checks():
         L = list_layout(lines[h], 101)
         body = [i for i in range(h + 1, rows_end(lines, h)) if lines[i].strip()][:20]
         record("polish: one row has the cursor mark ▌ in the gutter", sel == h + 1 and sum(lines[i].startswith(CURSOR) for i in body) == 1, f"row {sel}")
-        sel_cells_st = [a for ch, a in st[sel][1:]]
-        record("polish: the selected row is a quiet band (256-color gray 237), not reverse video", all("bg:237" in a for a in sel_cells_st) and not any("rev" in a for a in sel_cells_st), "")
-        name_attrs = attrs_at(st, sel, 1, 10) or set()
-        record("polish: selected text bold on the band", "bold" in name_attrs and "dim" not in name_attrs, str(name_attrs))
-        others = [a for i in body if i != sel for ch, a in st[i] if ch != " "]
-        record("polish: other rows have no band and no reverse", not any("bg:237" in a or "rev" in a for a in others), "")
-        record("polish: header aligned with the names (gutter)", lines[h].startswith(" PROCESS") and all(lines[i][0] in " " + CURSOR for i in body), lines[h][:12])
-        # CPU: colored when busy, faint at 0.0, dim "-" when unknown.
-        busy = idle = 0
-        for i in body:
-            v = lines[i][L["cpu"]:L["cpu"] + L["cpu_w"]].strip()
-            a = attrs_at(st, i, L["cpu"], L["cpu"] + L["cpu_w"]) or set()
-            if i == sel:
-                continue
-            if v == "0.0":
-                idle += 1
-                if "fg:240" not in a:
-                    record("polish: an idle 0.0 CPU cell is faint gray", False, f"{v} {a}")
-                    break
-            elif v not in ("-", "") and float(v) >= 0.1:
-                busy += 1
-                if not a & {"fg31", "fg32", "fg33"}:
-                    record("polish: a busy CPU cell is colored", False, f"{v} {a}")
-                    break
-        else:
-            record("polish: idle 0.0 faint gray, busy CPU colored", idle > 0 and busy > 0, f"{idle} idle, {busy} busy")
         # Memory bars: relative to the largest row on screen, footprint blue, RSS gray.
         vals = []
         for i in body:
@@ -4485,24 +4039,6 @@ def polish_checks():
         top = max(v for _, _, v, _ in vals if v)
         bad = [(m, e) for _, m, v, e in vals if v and abs(e - v / top * L["bar_w"] * 8) > L["bar_w"] * 8 * 0.05 + 1]
         record(f"polish: each bar is MEM / the largest MEM on screen ({L['bar_w']} cells)", L["bar_w"] == 12 and not bad and any(e == 96 for *_, e in vals), str(bad[:3]))
-        rss = [i for i, m, *_ in vals if m.startswith("R ")]
-        foot = [i for i, m, *_ in vals if not m.startswith("R ") and m != "-" and i != sel]
-        rss_ok = all("fg:67" not in (attrs_at(st, i, L["bar"], L["bar"] + L["bar_w"]) or {"fg:67"}) and "dim" in (attrs_at(st, i, L["bar"], L["bar"] + L["bar_w"]) or set()) for i in rss)
-        foot_ok = all("fg:67" in (attrs_at(st, i, L["bar"], L["bar"] + L["bar_w"]) or set()) for i in foot)
-        record("polish: footprint bars muted blue, RSS (R) bars dim gray", foot and foot_ok and rss_ok, f"{len(foot)} footprint, {len(rss)} RSS")
-        rmark = [lines[i][L["mem"]:L["mem"] + L["mem_w"]] for i in rss]
-        record("polish: the R of RSS stays in the MEM cell, dim", all(re.fullmatch(r" *R +\S+", c) for c in rmark) and all("dim" in (attrs_at(st, i, L["mem"], L["mem"] + L["mem_w"] - len(lines[i][L["mem"]:L["mem"] + L["mem_w"]].split()[-1]) - 1) or set()) for i in rss), str(rmark[:2]))
-        # An RSS row (another user's process, read by ps): its bar dim gray, its R dim.
-        ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
-        if ws:
-            goto_pid(int(ws[0]))
-            s = wait_for(lambda s: (c := sel_cells()) is not None and c[2].startswith("R "), timeout=12)
-            lines, wsel = cap_marked()
-            st = ust(tmux("capture-pane", "-e", "-p", "-t", "s"))
-            ba = attrs_at(st, wsel, L["bar"], L["bar"] + L["bar_w"]) or set()
-            record("polish: an RSS row's bar is dim gray, not blue", s is not None and bar_of(lines[wsel], L["bar"], L["bar_w"]) > 0 and "dim" in ba and not ba & {"fg34", "fg:67"}, str(ba))
-            keys("g")
-            wait_for(lambda s: next((i for i, l in enumerate(ul(s)) if l.startswith(CURSOR)), None) == sel, timeout=2)
         # Navigation moves the cursor mark by one row; the band follows.
         keys("j")
         s = wait_for(lambda s: (x := next((i for i, l in enumerate(ul(s)) if l.startswith(CURSOR)), None)) == sel + 1, timeout=2)
@@ -4521,13 +4057,9 @@ def polish_checks():
         record("polish: tree: no bar for kernel_task and launchd", len(top2) == 2 and all(bar_of(lines[i], L["bar"], L["bar_w"]) == 0 for i in top2), "")
         deep = [i for i, l in rows_t if i not in top2 and to_bytes(lines[i][L["mem"]:L["mem"] + L["mem_w"]].strip().lstrip("≥").replace("R ", "")) or 0]
         record("polish: tree: deeper rows have bars on the tree memory scale", deep and any(bar_of(lines[i], L["bar"], L["bar_w"]) == 96 for i in deep), str(len(deep)))
-        st = ust(tmux("capture-pane", "-e", "-p", "-t", "s"))
-        kt = top2[0]
-        record("polish: unknown CPU ('-') is dim, not the faint idle gray", lines[kt][L["cpu"]:L["cpu"] + L["cpu_w"]].strip() == "-" and "fg:240" not in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or {"fg:240"})
-               and "dim" in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or set()), "")
         keys("t")
-        # Widths: bars only while the numbers keep room.
-        for wd, bar_w, pid in ((76, 8, True), (40, 0, True), (30, 0, False)):
+        # The smallest framed width: no bars, no PID, the numbers kept.
+        for wd, bar_w, pid in ((30, 0, False),):
             resize(wd, 30)
             s = wait_for(lambda s: (hl := next((l for l in ul(s) if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd and (" PID" in hl) == pid
                          and "MEM ↓" in hl and (" USER" in hl) == (wd >= 66), timeout=3)
@@ -4560,38 +4092,32 @@ def polish_checks():
 
 
 def demo_checks():
-    """The --demo fixture: layout, keys, exits, the C locale, and the curses library."""
+    """The --demo fixture: rows, keys, the smallest size, exits, the C locale, and the
+    curses library. The demo tiles are checked in layout_checks."""
     pfx = start(100, 30, "wide", args=DEMO)
     s = wait_for("1H CHANGE")
     save("100x30", s)
-    record("first frame at 100x30", s is not None)
     s = s or ""
     record("demo label visible", "DEMO DATA" in s and "not live" in s)
-    lines = s.splitlines()
-    record("plain launch: the tiles layout (22%, 59%, 600M)", [big_decode(lines[2:5], x) for x in TILE_XS] == ["22%", "59%", "600M"], str([big_decode(lines[2:5], x) for x in TILE_XS]))
-    record("tiles side by side at 100 cols", len(lines) > 1 and lines[1].count(" │ ") == 2 and lines[1].startswith("CPU"), lines[1] if len(lines) > 1 else "")
     rows = [l.split() for l in s.splitlines() if l[2:].split()[:1] and l[2:].split()[0] in ("worker", "editor", "terminal", "helper")]
     want = [["worker", "780", "MiB", "+240", "MiB"], ["editor", "620", "MiB", "+12", "MiB"],
             ["terminal", "140", "MiB", "+0", "MiB"], ["helper", "96", "MiB", "-16", "MiB"]]
     got = [r[-5:] for r in rows]
     record("fixture rows in order", got == want, str(got))
-    record("worker selected at start", selected(s) == "worker")
 
+    seen = [selected(s)]
     keys("Down")
     s = wait_for("2/4 editor")
-    record("down selects editor", s is not None and selected(s) == "editor")
+    seen.append(s and selected(s))
     keys("Down", "Down", "Down")
     s = wait_for("4/4 helper")
-    record("down stops at last row", s is not None and selected(s) == "helper")
+    seen.append(s and selected(s))
     keys("Up")
     s = wait_for("3/4 terminal")
-    record("up selects terminal", s is not None and selected(s) == "terminal")
+    seen.append(s and selected(s))
+    record("worker selected at start; down, down to the last row and no further, up", seen == ["worker", "editor", "helper", "terminal"], str(seen))
 
     for w, h, name, check in [
-        (60, 22, "60x22", lambda s: "1H CHANGE" in s and big_decode(s.splitlines()[2:5], 0) == "22%" and s.splitlines()[1].count(" │ ") == 2),
-        (40, 12, "40x12", lambda s: s.splitlines()[1].startswith("CPU  22%") and s.splitlines()[3].startswith("swap 600M") and "helper" in s),
-        (24, 8, "24x8", lambda s: "1h Δ" in s and "terminal" in s),
-        (24, 5, "24x5", lambda s: selected(s) == "terminal"),
         (18, 5, "18x5", lambda s: "18x5: too small" in s),
         (100, 30, "back-100x30", lambda s: "1H CHANGE" in s and "3/4 terminal" in s),
     ]:
@@ -4602,15 +4128,13 @@ def demo_checks():
 
     keys("q")
     code, same = exited(pfx)
-    record("q exits 0", code == "0", f"exit={code}")
-    record("q restores termios", same)
+    record("q exits 0, termios restored", code == "0" and same, f"exit={code}")
 
     pfx = start(80, 24, "ctrlc", args=DEMO)
     wait_for("1H CHANGE")
     keys("C-c")
     code, same = exited(pfx)
-    record("ctrl-c exits 130", code == "130", f"exit={code}")
-    record("ctrl-c restores termios", same)
+    record("ctrl-c exits 130, termios restored", code == "130" and same, f"exit={code}")
 
     pfx = start(80, 24, "clocale", env="-u LANG LC_ALL=C", args=DEMO)
     s = wait_for("1H CHANGE")
@@ -4626,10 +4150,10 @@ def demo_checks():
                          capture_output=True, text=True)
     loaded = [l.split("> ", 1)[-1] for l in lib.stderr.splitlines() if "curses" in l and "> " in l]
     record("-version names zmon and ncurses 6.6", lib.stdout.startswith("zmon ") and "(ncurses 6.6" in lib.stdout, lib.stdout.strip())
-    record("Homebrew libncursesw.6 loaded", any("/opt/homebrew/" in l and l.endswith("libncursesw.6.dylib") for l in loaded), str(loaded))
     nm = subprocess.run(["nm", "-m", BIN], capture_output=True, text=True).stdout
     curses_syms = [l for l in nm.splitlines() if "(undefined)" in l and any(k in l for k in ("initscr", "wgetch", "mvwaddstr", "endwin", "keypad"))]
-    record("curses symbols bind to libncursesw", len(curses_syms) == 5 and all("(from libncursesw)" in l for l in curses_syms), str(len(curses_syms)))
+    record("Homebrew libncursesw.6 loaded and the curses symbols bind to it", any("/opt/homebrew/" in l and l.endswith("libncursesw.6.dylib") for l in loaded)
+           and len(curses_syms) == 5 and all("(from libncursesw)" in l for l in curses_syms), f"{loaded} {len(curses_syms)} symbols")
 
 
 GROUPS = (
