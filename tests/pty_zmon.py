@@ -1782,6 +1782,67 @@ def mem_disk_color_checks():
     exited(pfx)
 
 
+PE_RE = re.compile(r"\bcpu ([\d.]+)% · P ([\d.]+)% E ([\d.]+)%")
+
+
+def pe_checks():
+    """The Selected panel's P/E split of a process's CPU: a normal-priority yes mostly on
+    P cores, a background-priority yes on E cores only, an idle child with no split, and
+    another user's busy process (WindowServer) as P/E ·. Nothing on a Mac with one kind
+    of core."""
+    two = subprocess.run(["sysctl", "-n", "hw.nperflevels"], capture_output=True, text=True).stdout.strip() == "2"
+    busy = [subprocess.Popen(["/usr/bin/yes"], stdout=subprocess.DEVNULL), subprocess.Popen(["taskpolicy", "-b", "/usr/bin/yes"], stdout=subprocess.DEVNULL)]
+    pfx = start(104, 51, "pe", kid=True)
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        if not two:
+            goto_pid(busy[0].pid)
+            s = wait_for(lambda s: re.search(r"\bcpu [\d.]+%", s) is not None, timeout=4)
+            record("pe: one kind of core: no P/E split", s is not None and " P/E" not in s and PE_RE.search(s) is None)
+            return
+        got = {}
+        for label, p, ok in (
+            # With free P cores the normal one runs there (99% in a quiet run); a loaded
+            # Mac moves it to E cores too, so only "it can reach P cores" is asserted.
+            ("normal priority: some of its CPU on P cores", busy[0], lambda c, pp, e: pp > 0),
+            ("background priority: E at least 98% of its CPU", busy[1], lambda c, pp, e: e >= 0.98 * c),
+        ):
+            goto_pid(p.pid)
+            s = wait_for(lambda s: (m := PE_RE.search(s)) is not None and float(m.group(1)) >= 5, timeout=5)
+            sp = selected_panel(s)
+            m = PE_RE.search(s or "")
+            c, pp, e = (float(x) for x in m.groups()) if m else (0, 0, 0)
+            got[label.split()[0]] = pp / c if c else -1
+            record(f"pe: yes at {label}", m is not None and ok(c, pp, e), sp and sp[2][0][:70])
+            record(f"pe: {label.split(':')[0]}: P + E within 2 points of cpu, on the first row with up", m is not None and abs(pp + e - c) <= 2 and sp is not None and PE_RE.search(sp[2][0]) and re.search(r"\bup \d", sp[2][0]) is not None, sp and sp[2][0][:100])
+            save(f"pe-{label.split()[0]}", s)
+        record("pe: the normal one has the larger P share", got.get("normal", -1) > got.get("background", 2), str(got))
+        resize(79, 40)
+        s = wait_for(lambda s: (sp := selected_panel(s)) is not None and len(sp[2]) >= 3 and re.search(r"P [\d.]+% E [\d.]+%$", sp[2][0]) is not None, timeout=4)
+        sp = selected_panel(s)
+        record("pe: at 79 columns the split ends the first row, after disk", s is not None and "disk R" in sp[2][0] and sp[2][0].index("disk R") < sp[2][0].index(" P "), sp and sp[2][0])
+        resize(104, 51)
+        s = goto_pid(read(pfx + ".kid"))
+        sp = selected_panel(s)
+        record("pe: an idle process (under 5% CPU) shows no split", sp is not None and " P " not in sp[2][0] and "P/E" not in sp[2][0], sp and sp[2][0][:60])
+        ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
+        if ws:
+            goto_pid(int(ws[0]))
+            s = wait_for(lambda s: "via ps" in s and re.search(r"\bcpu [\d.]+%", s) is not None, timeout=8)
+            sp = selected_panel(s)
+            m = re.search(r"\bcpu ([\d.]+)%", sp[2][0]) if sp else None
+            if m and float(m.group(1)) >= 5:
+                record("pe: WindowServer (another user) shows P/E · like wait and disk", "cpu " + m.group(1) + "% · P/E ·   wait ·   disk ·" in sp[2][0], sp[2][0][:70])
+            else:
+                record("pe: WindowServer under 5% CPU: no split", m is not None and "P/E" not in sp[2][0], sp and sp[2][0][:70])
+        keys("q")
+        exited(pfx)
+    finally:
+        for p in busy:
+            p.kill()
+            p.wait()
+
+
 def long_name_checks():
     """A process whose executable name is longer than the 31 bytes of proc_pidinfo: zmon
     shows the executable's full name (an ad hoc signed copy of /bin/sleep under a long
@@ -4519,6 +4580,7 @@ def main():
     column_checks()
     long_name_checks()
     e_color_checks()
+    pe_checks()
     mem_disk_color_checks()
     inspector_checks()
     width_checks()

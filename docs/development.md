@@ -19,7 +19,9 @@ over 100%, a lower counter as unknown), PID reuse and exits, and fill only while
 (a failed query keeping values until 12 s, then unknown; another process on the PID
 never getting them).
 
-`ptree` tests: tree shape, unknown versus measured-zero CPU, selection kept when rows
+`ptree` tests: tree shape, unknown versus measured-zero CPU, the P-core share of the CPU
+time in an interval (unknown at the first reading, with no CPU time, without access, and
+when the P time goes down; capped at 1), selection kept when rows
 are inserted above it, exit of the selection and of its parent, PID reuse (of any
 process and of the selected one), reparenting, navigation, state bounded over 1,000
 refreshes with churning PIDs, broken parent links (cycles, self-parent, missing
@@ -163,7 +165,13 @@ from 30) and in the tree at 90. Names: an ad hoc signed copy of `/bin/sleep` und
 39-character name shown in full in the Selected panel title and its list row at 104
 columns. E colors, at 140 columns in an ANSI capture: the E share green below 80%, yellow
 below 95%, red from 95%, and P by the CPU colors, now and with six background-priority
-`yes` processes (E at least 95%, red). MEM and DISK free colors, in ANSI captures at 140
+`yes` processes (E at least 95%, red). P/E split in the Selected panel, at 104x51: a
+background-priority `yes` (`taskpolicy -b`) with E at least 98% of its CPU, a
+normal-priority one with some P and a larger P share (only that, since a loaded Mac moves
+it to E cores too), P + E within 2 points of `cpu` and `up` still on
+the first row; at 79 columns the split ending the first row after `disk`; an idle
+`/bin/sleep` with no split; WindowServer with `P/E ·` from 5% CPU (no split below);
+nothing on a Mac with one kind of core. MEM and DISK free colors, in ANSI captures at 140
 (wide boxes), 104 (compact boxes), and in the ticker: the MEM number and meter in the
 color of `kern.memorystatus_vm_pressure_level` read around the capture, the DISK free
 number and meter by the free-space rule against `df -k ~`, and the labels still blue and

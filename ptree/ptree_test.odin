@@ -118,6 +118,37 @@ test_wait_and_disk_rates :: proc(tt: ^testing.T) {
 }
 
 @(test)
+test_p_core_share :: proc(tt: ^testing.T) {
+	t: Tree
+	defer destroy(&t)
+	s := base()
+	s[1].pcpu_ns = UNKNOWN // daemon: no access
+	s[3].cpu_ns, s[3].pcpu_ns = SEC, SEC / 2
+	update(&t, s[:], 1 * SEC, 1000)
+	at :: proc(t: ^Tree, pid: i32) -> f64 {return t.p_share[t.by_pid[pid]]}
+	for v in t.p_share {
+		testing.expect(tt, v < 0) // first sample: no delta yet
+	}
+	// build, over 1 s: 0.8 s CPU, 0.6 s of it on P cores. editor: no CPU time.
+	s[3].cpu_ns, s[3].pcpu_ns = SEC + SEC * 8 / 10, SEC / 2 + SEC * 6 / 10
+	update(&t, s[:], 2 * SEC, 2000)
+	testing.expect_value(tt, at(&t, 20), 0.75)
+	testing.expect(tt, at(&t, 21) < 0) // no CPU time in the interval: no share
+	testing.expect(tt, at(&t, 5) < 0) // no access stays unknown
+	// All on E cores, and a P time that grows more than the CPU time is capped at 1.
+	s[3].cpu_ns += SEC / 2
+	s[4].cpu_ns, s[4].pcpu_ns = SEC / 10, SEC / 5
+	update(&t, s[:], 3 * SEC, 3000)
+	testing.expect_value(tt, at(&t, 20), 0)
+	testing.expect_value(tt, at(&t, 21), 1)
+	// A P time that goes down (a reused PID would be a new key) is not a share.
+	s[3].cpu_ns += SEC / 2
+	s[3].pcpu_ns -= 1
+	update(&t, s[:], 4 * SEC, 4000)
+	testing.expect(tt, at(&t, 20) < 0)
+}
+
+@(test)
 test_sort_by_wait_and_disk :: proc(tt: ^testing.T) {
 	t: Tree
 	defer destroy(&t)

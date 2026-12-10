@@ -504,8 +504,9 @@ Layout (P3 with a Selected panel), live:
   below 60 columns). The view rule is not drawn above it.
 - Selected panel, under the frame: the highlighted row's process, following every move
   in the list and the tree. Title: its name and PID, `i inspect` at the right. Rows: `cpu`
-  (in the CPU colors; `-` unknown), `wait` (`704 ms/s`) and `disk` (`R 8.2 · W 0.2
-  MB/s`), `·` for a process macOS does not let you read and `-` before its second
+  (in the CPU colors; `-` unknown) with its split between core types (`cpu 74% · P 53%
+  E 21%`, each value in the CPU colors), `wait` (`704 ms/s`) and `disk` (`R 8.2 · W 0.2
+  MB/s`), `·` for a process macOS does not let you read (`P/E ·` for the split) and `-` before its second
   reading, `mem` (bold blue footprint, `R 230M` RSS from the ps fallback with a dim R,
   `-` unknown), `up`, `user` (`(you)`), children, `ppid`; then a note when there is one
   (`via ps: MEM is RSS, CPU over 5 s`, `metrics: no access`, `stale: read failed`, and
@@ -515,7 +516,10 @@ Layout (P3 with a Selected panel), live:
   row does not fit, `user`, children, and `ppid` start the second, and the tree memory
   comes before the parents); narrower, 3 (4 in the tree): `cpu mem up wait disk`, `user
   · children · ppid`, the note and the parents, then the tree memory. A row too long is
-  cut with `…`. Nothing in it is new data; it replaces the detail line.
+  cut with `…`; narrower than 80, the P/E split ends the first row, so it is cut first.
+  The P/E split shows only on a Mac with both core types and from 5% CPU (below that, a
+  second holds a few scheduler slices and the split swings from 0 to 100%). It is the
+  one value only the panel shows; the rest replaces the detail line.
 - Short panes: the panel shows only when the frame keeps 6 rows (2 borders, the header,
   3 processes). Without it, the detail line moves into the frame's bottom border
   (`╰─ pid 27831 · up 2d04h · 0 children · ppid 27790 · user someone ─╯`). Below 30

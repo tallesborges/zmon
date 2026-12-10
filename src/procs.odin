@@ -50,15 +50,18 @@ BSD_NAME :: 64 // pbi_name, [32]u8
 BSD_START_SEC :: 120 // pbi_start_tvsec, u64
 BSD_START_USEC :: 128 // pbi_start_tvusec, u64
 
-// struct rusage_info_v4 (<sys/resource.h>), the first with ri_runnable_time. Times are
-// in mach absolute time units. Offsets checked with offsetof on macOS 26.
-RUSAGE_INFO_V4 :: 4
-RUSAGE_V4_SIZE :: 296
+// struct rusage_info_v6 (<sys/resource.h>), the first with the P-core times. Times are
+// in mach absolute time units. Offsets checked with offsetof on macOS 26. Same cost per
+// call as v4 (measured).
+RUSAGE_INFO_V6 :: 6
+RUSAGE_V6_SIZE :: 464
 RU_USER :: 16
 RU_SYSTEM :: 24
 RU_FOOTPRINT :: 72
 // ri_diskio_bytesread and ri_diskio_byteswritten: RU_DISK_READ, RU_DISK_WRITTEN (inspector.odin)
 RU_RUNNABLE :: 288 // ri_runnable_time: ready to run, on a core or waiting for one
+RU_USER_P :: 304 // ri_user_ptime: the part of ri_user_time on performance cores
+RU_SYSTEM_P :: 312 // ri_system_ptime
 
 Collector :: struct {
 	buf:   [dynamic]u8, // reused sysctl buffer
@@ -168,12 +171,13 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 		p := ptree.Proc {
 			key    = {load(i32, k, KI_PID), sec * 1_000_000 + usec},
 			ppid   = load(i32, k, KI_PPID),
-			cpu_ns = ptree.UNKNOWN,
-			mem    = ptree.UNKNOWN,
-			run_ns = ptree.UNKNOWN,
-			rd     = ptree.UNKNOWN,
-			wr     = ptree.UNKNOWN,
-			uid    = load(u32, k, KI_EUID),
+			cpu_ns  = ptree.UNKNOWN,
+			mem     = ptree.UNKNOWN,
+			run_ns  = ptree.UNKNOWN,
+			pcpu_ns = ptree.UNKNOWN,
+			rd      = ptree.UNKNOWN,
+			wr      = ptree.UNKNOWN,
+			uid     = load(u32, k, KI_EUID),
 		}
 		ptree.set_name(&p, cstr(k[KI_COMM:KI_COMM + 17]))
 		add_details(col, &p, sec, usec)
@@ -185,7 +189,7 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 	return true
 }
 
-// Long name, CPU time, memory, runnable time, and disk bytes, only when libproc answers for the same process (same
+// Long name, CPU time (and its P-core part), memory, runnable time, and disk bytes, only when libproc answers for the same process (same
 // start time, so not a new process that reused the PID). A refusal (EPERM) marks the
 // process denied, for the ps fallback; an exit race (ESRCH) or a start time mismatch
 // does not.
@@ -202,8 +206,8 @@ add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	if long := cstr(bsd[BSD_NAME:BSD_NAME + 32]); long != "" {
 		ptree.set_name(p, long)
 	}
-	ru: [RUSAGE_V4_SIZE]u8
-	if proc_pid_rusage(c.int(p.key.pid), RUSAGE_INFO_V4, &ru) != 0 {
+	ru: [RUSAGE_V6_SIZE]u8
+	if proc_pid_rusage(c.int(p.key.pid), RUSAGE_INFO_V6, &ru) != 0 {
 		p.denied = posix.errno() == .EPERM
 		return
 	}
@@ -213,6 +217,7 @@ add_details :: proc(col: ^Collector, p: ^ptree.Proc, sec, usec: i64) {
 	}
 	p.cpu_ns = to_ns(col, load(u64, ru[:], RU_USER) + load(u64, ru[:], RU_SYSTEM))
 	p.run_ns = to_ns(col, load(u64, ru[:], RU_RUNNABLE))
+	p.pcpu_ns = to_ns(col, load(u64, ru[:], RU_USER_P) + load(u64, ru[:], RU_SYSTEM_P))
 	p.mem = i64(load(u64, ru[:], RU_FOOTPRINT))
 	p.rd = i64(load(u64, ru[:], RU_DISK_READ))
 	p.wr = i64(load(u64, ru[:], RU_DISK_WRITTEN))

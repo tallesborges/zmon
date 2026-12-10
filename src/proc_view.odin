@@ -14,6 +14,7 @@ import "../ptree"
 PROC_LIST_MIN :: 6 // a framed list keeps 2 borders, its header, and 3 rows
 PROC_FRAME_MIN_COLS :: 30 // narrower, the list is bare (more room for names) under the rule
 SEL_WIDE_MIN :: 80 // the Selected panel in 2 rows; narrower, 3 (4 in the tree)
+PE_MIN_PCT :: 5 // CPU % of one core from which the Selected panel shows the P/E split
 
 // Rows the Selected panel takes, with its borders.
 selected_h :: proc(app: ^App, cols: int) -> int {
@@ -24,7 +25,7 @@ selected_h :: proc(app: ^App, cols: int) -> int {
 }
 
 // The Selected panel: what the detail line says, in labeled parts (all read every
-// second): cpu, wait, disk (R and W MB/s), mem (R before RSS from ps, "-" unknown), up, user, children,
+// second): cpu with its P/E split, wait, disk (R and W MB/s), mem (R before RSS from ps, "-" unknown), up, user, children,
 // ppid, notes; its parents nearest first; in the tree, self, desc, and tree memory.
 @(private = "file")
 selected_panel :: proc(app: ^App, cols: int) -> Panel {
@@ -68,6 +69,18 @@ selected_panel :: proc(app: ^App, cols: int) -> Panel {
 		rd, wr := t.rd_bps[i] / 1e6, t.wr_bps[i] / 1e6
 		wait = part({"wait ", dim}, {fmt.tprintf("%.0f ms/s", w), nc.A_BOLD | attr_of(app, wait_pair(w))})
 		dio = part({"disk ", dim}, {"R ", dim}, {fmt_rate_plain(rd), nc.A_BOLD | attr_of(app, io_pair(rd))}, {fmt.tprintf(" %s ", d), dim}, {"W ", dim}, {fmt_rate_plain(wr), nc.A_BOLD | attr_of(app, io_pair(wr))}, {" MB/s", dim})
+	}
+	// The CPU split between P and E cores, on Macs with both. Under PE_MIN_PCT the split
+	// of a second's few scheduler slices swings from 0 to 100%, so it is not shown.
+	pe: []Seg
+	if app.split.ok && pct >= PE_MIN_PCT {
+		switch s := t.p_share[i]; {
+		case !io_readable:
+			pe = part({"P/E ", dim}, {d, dim})
+		case s >= 0:
+			pp, ep := pct * s, pct * (1 - s)
+			pe = part({"P ", dim}, {fmt.tprintf("%s%%", fmt_cpu(pp)), nc.A_BOLD | attr_of(app, cpu_pair(pp))}, {" E ", dim}, {fmt.tprintf("%s%%", fmt_cpu(ep)), nc.A_BOLD | attr_of(app, cpu_pair(ep))})
+		}
 	}
 	up := part({"up ", dim}, {fmt_up(t.now_us - pr.key.start_us), 0})
 	user := part({"user ", dim}, {user_name(&app.users, pr.uid), 0}, {pr.uid == app.my_uid ? " (you)" : "", dim})
@@ -124,20 +137,28 @@ selected_panel :: proc(app: ^App, cols: int) -> Panel {
 	}
 	// A note (via ps, no access, stale) leads the second row, so it is not cut.
 	if cols >= SEL_WIDE_MIN {
+		cpu_pe := cpu
+		if len(pe) > 0 {
+			cpu_pe = make([]Seg, len(cpu) + 1 + len(pe), context.temp_allocator)
+			copy(cpu_pe, cpu)
+			cpu_pe[len(cpu)] = {fmt.tprintf(" %s ", d), dim}
+			copy(cpu_pe[len(cpu) + 1:], pe)
+		}
 		// user, children, and ppid move to the second row when the first is too long, so
 		// they are not cut; the tree memory then comes before the parents, which are cut
 		// first.
-		full := seg_len(cpu) + seg_len(wait) + seg_len(dio) + seg_len(mem) + seg_len(up) + seg_len(user) + seg_len(kids) + seg_len(ppid) + 7 * 3
+		full := seg_len(cpu_pe) + seg_len(wait) + seg_len(dio) + seg_len(mem) + seg_len(up) + seg_len(user) + seg_len(kids) + seg_len(ppid) + 7 * 3
 		if full <= cols - 4 {
-			line(&p, spaces(3), cpu, wait, dio, mem, up, user, kids, ppid)
+			line(&p, spaces(3), cpu_pe, wait, dio, mem, up, user, kids, ppid)
 			line(&p, spaces(6), note, io_note, anc[:], tree[:])
 		} else {
-			line(&p, spaces(3), cpu, wait, dio, mem, up)
+			line(&p, spaces(3), cpu_pe, wait, dio, mem, up)
 			line(&p, spaces(3), user, kids, ppid, note, io_note, tree[:], anc[:])
 		}
 		return p
 	}
-	line(&p, spaces(2), cpu, mem, up, wait, dio)
+	// Narrow: the P/E split ends the first row, so it is cut before wait and disk.
+	line(&p, spaces(2), cpu, mem, up, wait, dio, pe)
 	line(&p, {fmt.tprintf(" %s ", d), dim}, user, kids, ppid)
 	line(&p, {fmt.tprintf(" %s ", d), dim}, note, io_note, anc[:])
 	if !t.flat {

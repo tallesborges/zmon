@@ -28,7 +28,7 @@
   apps (1 normal, 2 warn, 4 critical), every 1 s with the memory sample (one sysctl,
   about 1 µs). The kernel goes to warn when the compressor holds about as much memory as
   is left uncompressed, and to critical when it runs out of room to compress or swap.
-- Wait and disk per process: `proc_pid_rusage(RUSAGE_INFO_V4)`, the same call that
+- Wait and disk per process: `proc_pid_rusage(RUSAGE_INFO_V6)`, the same call that
   gives CPU time and memory. `WAIT` is the time per second the process was ready to
   run but had no core: the change in `ri_runnable_time` (which includes the time on a
   core) less the change in CPU time. Several threads can wait at once, so it can pass
@@ -36,6 +36,14 @@
   (10^6 bytes); the Selected panel shows read and write apart. Each rate uses that process's own two reading times.
   macOS only answers for your own processes: another user's or root's (`mds_stores`,
   `WindowServer`, `kernel_task`) show `·`, and the ps fallback has no such values.
+- P and E per process (Selected panel only): from the same `RUSAGE_INFO_V6` call,
+  `ri_user_ptime + ri_system_ptime` is the part of the CPU time on P cores (mach time
+  units, like `ri_user_time`); E is the rest. The panel shows the change since the last
+  reading as a share of the process's CPU %. Same limits as wait and disk. Cost: v6
+  replaced v4 at the same price (about 1.1 µs per call, ~1 ms per sweep of ~990
+  processes, both versions, measured on an M2 Max, macOS 26.5) and adds one number per
+  process. Checked with a busy loop: 99.6% on P at normal priority, 0% on P with
+  `taskpolicy -b`.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
   compressor pages) x page size, from `host_statistics64(HOST_VM_INFO64)`. File cache
   does not count. Shown as a percent of `hw.memsize` and as GiB used of total.

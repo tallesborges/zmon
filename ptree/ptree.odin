@@ -20,6 +20,7 @@ Proc :: struct {
 	cpu_ns:   i64, // cumulative user + system CPU time; UNKNOWN without access
 	mem:      i64, // physical footprint in bytes (RSS when ps); UNKNOWN without access
 	run_ns:   i64, // cumulative runnable time (on a core or waiting for one); UNKNOWN without access
+	pcpu_ns:  i64, // the part of cpu_ns on performance cores; UNKNOWN without access
 	rd, wr:   i64, // cumulative disk bytes read and written; UNKNOWN without access
 	read_ns:  i64, // monotonic time of this process's reading; 0 = use the update's time
 	denied:   bool, // the native read was refused (EPERM)
@@ -67,6 +68,7 @@ Tree :: struct {
 	wait_ms:   [dynamic]f64, // per proc, ms per second it was ready but not on a core; < 0 = unknown
 	rd_bps:    [dynamic]f64, // per proc, disk bytes read per second; < 0 = unknown
 	wr_bps:    [dynamic]f64, // per proc, disk bytes written per second; < 0 = unknown
+	p_share:   [dynamic]f64, // per proc, share of its CPU time on performance cores, 0..1; < 0 = unknown
 	parent:    [dynamic]int, // per proc, index of the parent or -1 for a root
 	kid_start: [dynamic]int, // children of i are kids[kid_start[i]:kid_start[i+1]], in sort order
 	kids:      [dynamic]int,
@@ -80,7 +82,7 @@ Tree :: struct {
 	ranked_ns: i64, // time of the last rerank; 0 = never
 	hold_ns:   i64, // no automatic rerank before this time (row navigation)
 	by_pid:    map[i32]int,
-	prev_cpu:  map[Key][5]i64, // cpu_ns, run_ns, rd, wr, read_ns at the previous update; keys with a cpu_ns only
+	prev_cpu:  map[Key][6]i64, // cpu_ns, run_ns, rd, wr, read_ns, pcpu_ns at the previous update; keys with a cpu_ns only
 	prev_ns:   i64, // monotonic time of the previous update; 0 = none
 	now_us:    i64, // wall time of the last update, for uptime
 	expanded:  map[Key]struct{}, // live keys only
@@ -115,6 +117,7 @@ destroy :: proc(t: ^Tree) {
 	delete(t.wait_ms)
 	delete(t.rd_bps)
 	delete(t.wr_bps)
+	delete(t.p_share)
 	delete(t.parent)
 	delete(t.kid_start)
 	delete(t.kids)
@@ -156,20 +159,25 @@ selected :: proc(t: ^Tree) -> (int, bool) {
 // Wait, read, and write rates from the deltas since the previous update. Wait is the
 // runnable time that was not CPU time: ready to run, but no core was free (runnable time
 // includes the time on a core). Needs the previous reading of the same process (same
-// start time); a process with no reading (another user's, root) stays unknown.
+// start time); a process with no reading (another user's, root) stays unknown. The
+// P-core share is of the CPU time in the interval, so it needs some CPU time there.
 @(private = "file")
 update_io :: proc(t: ^Tree, dt: i64) {
 	n := len(t.procs)
 	resize(&t.wait_ms, n)
 	resize(&t.rd_bps, n)
 	resize(&t.wr_bps, n)
+	resize(&t.p_share, n)
 	for p, i in t.procs {
-		t.wait_ms[i], t.rd_bps[i], t.wr_bps[i] = -1, -1, -1
-		if p.run_ns < 0 || p.cpu_ns < 0 || p.rd < 0 || p.wr < 0 {
+		t.wait_ms[i], t.rd_bps[i], t.wr_bps[i], t.p_share[i] = -1, -1, -1, -1
+		prev, ok := t.prev_cpu[p.key]
+		if !ok || t.prev_ns <= 0 || dt <= 0 || p.cpu_ns < 0 {
 			continue
 		}
-		prev, ok := t.prev_cpu[p.key]
-		if !ok || t.prev_ns <= 0 || dt <= 0 {
+		if p.pcpu_ns >= 0 && prev[5] >= 0 && p.cpu_ns > prev[0] && p.pcpu_ns >= prev[5] {
+			t.p_share[i] = min(1, f64(p.pcpu_ns - prev[5]) / f64(p.cpu_ns - prev[0]))
+		}
+		if p.run_ns < 0 || p.rd < 0 || p.wr < 0 {
 			continue
 		}
 		cur := [4]i64{p.cpu_ns, p.run_ns, p.rd, p.wr}
@@ -231,7 +239,7 @@ update :: proc(t: ^Tree, snap: []Proc, now_ns, now_us: i64) {
 	clear(&t.prev_cpu)
 	for p in t.procs {
 		if p.cpu_ns >= 0 {
-			t.prev_cpu[p.key] = {p.cpu_ns, p.run_ns, p.rd, p.wr, p.read_ns}
+			t.prev_cpu[p.key] = {p.cpu_ns, p.run_ns, p.rd, p.wr, p.read_ns, p.pcpu_ns}
 		}
 	}
 	t.prev_ns = now_ns
