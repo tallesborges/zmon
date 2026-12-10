@@ -121,7 +121,7 @@ to the CPU time change over the real interval, bad output keeping values and the
 with `ps failed` after 12 s, a slow ps killed after 4 s while the UI answers keys, no
 two queries at once, `q` during a query exiting and killing it, exit 2 as a failure,
 and an unreadable group as `-`. With the real `/bin/ps`: launchd (root) getting CPU and
-RSS within 2 queries, its RSS within 10% of `/bin/ps`, WindowServer via ps, zmon itself
+RSS within 2 queries, its RSS within 10% of `/bin/ps` plus the half MiB of rounding, WindowServer via ps, zmon itself
 staying native, and PID 0 staying `-` and `no access`.
 
 `inspect` tests also cover addresses (IPv4, IPv6 short forms, v4-mapped, loopback and

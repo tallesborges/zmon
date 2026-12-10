@@ -1233,7 +1233,9 @@ def ps_real_checks():
     rss = int(subprocess.run(["/bin/ps", "-o", "rss=", "-p", "1"], capture_output=True, text=True).stdout) * 1024
     shown = to_bytes(c[2]) if c else None
     record("psreal: launchd (root) gets CPU and RSS via ps within 2 queries", s is not None, str(c))
-    record("psreal: launchd RSS within 10% of /bin/ps", shown is not None and abs(shown - rss) <= rss * 0.1, f"{c and c[2]} vs {rss >> 20}M")
+    # zmon shows whole MiB (rounded) from a query up to 5 s older than this one: allow the
+    # rounding's half MiB on top of 10% for the change in between.
+    record("psreal: launchd RSS within 10% of /bin/ps, plus the rounding", shown is not None and abs(shown - rss) <= rss * 0.1 + (1 << 19), f"{c and c[2]} vs {rss / (1 << 20):.1f}M")
     ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
     if ws:
         goto_pid(int(ws[0]))
