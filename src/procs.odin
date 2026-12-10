@@ -64,7 +64,20 @@ Collector :: struct {
 	buf:   [dynamic]u8, // reused sysctl buffer
 	numer: u64,
 	denom: u64,
+	// Long names from the executable path, read once per process: the names of the
+	// processes seen in the last collect (names), and of this collect (next). Swapped
+	// after each collect, so only live processes are kept.
+	names: map[ptree.Key]Long_Name,
+	next:  map[ptree.Key]Long_Name,
 }
+
+Long_Name :: struct {
+	len: u8,
+	b:   [ptree.NAME_MAX]u8,
+}
+
+COMM_MAX :: 16 // p_comm: a longer name is cut to this
+BSD_NAME_MAX :: 31 // pbi_name: a longer name is cut to this
 
 collector_init :: proc(col: ^Collector) {
 	tb: [2]u32
@@ -74,6 +87,38 @@ collector_init :: proc(col: ^Collector) {
 
 collector_destroy :: proc(col: ^Collector) {
 	delete(col.buf)
+	delete(col.names)
+	delete(col.next)
+}
+
+// A name that may have been cut (exactly COMM_MAX or BSD_NAME_MAX bytes) is replaced by
+// the executable's file name when that starts with it, so "Brave Origin Helper (Aperitif
+// R" becomes "Brave Origin Helper (Aperitif Renderer)". The path is read once per
+// process (PID and start time); an unreadable path or another name keeps the name.
+@(private = "file")
+full_name :: proc(col: ^Collector, p: ^ptree.Proc) {
+	n := int(p.name_len)
+	if n != COMM_MAX && n != BSD_NAME_MAX {
+		return
+	}
+	ln, cached := col.names[p.key]
+	if !cached {
+		ln = {u8(n), p.name}
+		path: [endproc.PATH_MAX]u8
+		if got := proc_pidpath(c.int(p.key.pid), &path[0], endproc.PATH_MAX); got > 0 {
+			full := string(path[:got])
+			if i := strings.last_index_byte(full, '/'); i >= 0 {
+				full = full[i + 1:]
+			}
+			if len(full) > n && strings.has_prefix(full, ptree.name(p)) {
+				tmp: ptree.Proc
+				ptree.set_name(&tmp, full)
+				ln = {tmp.name_len, tmp.name}
+			}
+		}
+	}
+	col.next[p.key] = ln
+	p.name, p.name_len = ln.b, ln.len
 }
 
 @(private = "file")
@@ -132,8 +177,11 @@ collect :: proc(col: ^Collector, out: ^[dynamic]ptree.Proc) -> bool {
 		}
 		ptree.set_name(&p, cstr(k[KI_COMM:KI_COMM + 17]))
 		add_details(col, &p, sec, usec)
+		full_name(col, &p)
 		append(out, p)
 	}
+	col.names, col.next = col.next, col.names
+	clear(&col.next)
 	return true
 }
 

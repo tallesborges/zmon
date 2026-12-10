@@ -690,7 +690,12 @@ Layout (P3 with a Selected panel), live:
 - Sources: `sysctl(KERN_PROC_ALL)` for every process (PID, PPID, start time, 16-byte
   name). For the user's own processes, `proc_pidinfo(PROC_PIDTBSDINFO)` gives the
   32-byte name, and `proc_pid_rusage` the CPU time and footprint, only when its start
-  time matches. Zombies are left out. Model: `ptree/` (no OS calls); collector:
+  time matches. A name that fills either field (16 or 31 characters) may be cut, so it
+  is replaced by the executable's file name (`proc_pidpath`, also readable for other
+  users' processes) when that starts with it: `Brave Origin Helper (Aperitif R` becomes
+  `Brave Origin Helper (Aperitif Renderer)`. Names keep up to 64 bytes. The path is read
+  once per process (PID and start time) and kept while it runs; a process renamed by
+  its own code keeps its name. Zombies are left out. Model: `ptree/` (no OS calls); collector:
   `src/procs.odin`.
 - Search covers every process in the current snapshot, collapsed branches included.
   Matches are grouped by exact name (`zdx` and `zdx-go` are two groups). A name with
@@ -931,7 +936,9 @@ name, and an empty network view. Columns: PID and USER on every visible row matc
 `ps`, `root` for launchd (`user root` in the panel) with `·` in WAIT and DISK and
 `wait, disk: no access (root)` in the panel, the WindowServer user, and
 which columns remain at 100, 80, 60, 40, 33, 30, and 24 columns (the frame takes 3
-from 30) and in the tree at 90.
+from 30) and in the tree at 90. Names: an ad hoc signed copy of `/bin/sleep` under a
+39-character name shown in full in the Selected panel title and its list row at 104
+columns.
 
 Details panels, on disposable processes with synthetic arguments: `/bin/sh -c` with a
 580-character script and two more arguments, and the fixture started with `exec -a` under

@@ -829,10 +829,10 @@ def other_users_dup():
     users = {}
     for line in out.splitlines():
         user, _, comm = line.strip().partition(" ")
-        nm = os.path.basename(comm.strip())[:16]
+        nm = os.path.basename(comm.strip())  # zmon shows the full executable name
         users.setdefault(nm, []).append(user)
     for nm, us in sorted(users.items()):
-        if len(us) >= 2 and me not in us and re.fullmatch(r"[A-Za-z0-9_.-]{3,16}", nm):
+        if len(us) >= 2 and me not in us and re.fullmatch(r"[A-Za-z0-9_.-]{3,64}", nm):
             return nm
     return None
 
@@ -1677,6 +1677,33 @@ def demo_end_check():
 
 def ps_user(pid):
     return subprocess.run(["ps", "-o", "user=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+
+
+def long_name_checks():
+    """A process whose executable name is longer than the 31 bytes of proc_pidinfo: zmon
+    shows the executable's full name (an ad hoc signed copy of /bin/sleep under a long
+    name)."""
+    long = "zqx-a-long-executable-name-0123456789ab"  # 39 characters
+    exe = os.path.join(OUT, long)
+    shutil.copy("/bin/sleep", exe)
+    subprocess.run(["codesign", "--force", "-s", "-", exe], check=True, capture_output=True)  # a copy's signature no longer matches
+    pre = f"'{exe}' 600 & echo $! > '{OUT}/long.pid'\n"
+    pfx = start(104, 40, "longname", pre=pre)
+    try:
+        wait_for(lambda s: detail(s) is not None, timeout=4)
+        pid = read(OUT + "/long.pid")
+        s = goto_pid(pid)
+        sp = selected_panel(s)
+        record("names: an executable name past 31 bytes shows in full (Selected panel title)", sp is not None and sp[0] == long, str(sp and sp[0]))
+        lines, sel = cap_marked()
+        record("names: and in its list row (39 columns at 104)", sel is not None and long in lines[sel], lines[sel][:60] if sel is not None else "")
+        keys("q")
+        exited(pfx)
+    finally:
+        try:
+            os.kill(read(OUT + "/long.pid"), 15)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            pass
 
 
 def column_checks():
@@ -4387,6 +4414,7 @@ def main():
     end_checks()
     demo_end_check()
     column_checks()
+    long_name_checks()
     inspector_checks()
     width_checks()
     details_body_checks()

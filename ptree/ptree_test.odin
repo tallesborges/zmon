@@ -276,8 +276,9 @@ test_set_name :: proc(tt: ^testing.T) {
 	p: Proc
 	set_name(&p, "tab\there")
 	testing.expect_value(tt, name(&p), "tab?here")
-	set_name(&p, "0123456789012345678901234567890é") // é would cross byte 32
-	testing.expect_value(tt, name(&p), "0123456789012345678901234567890")
+	long :: "0123456789012345678901234567890123456789012345678901234567890123"
+	set_name(&p, long[:NAME_MAX - 1] + "é") // é would cross byte NAME_MAX
+	testing.expect_value(tt, name(&p), long[:NAME_MAX - 1])
 }
 
 list_names :: proc(t: ^Tree) -> []string {

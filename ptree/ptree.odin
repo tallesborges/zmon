@@ -5,7 +5,7 @@ package ptree
 
 import "core:slice"
 
-NAME_MAX :: 32
+NAME_MAX :: 64 // bytes; the executable name can pass the 31 of proc_pidinfo
 UNKNOWN :: -1
 
 // A process identity. A reused PID has a new start time, so it is a new Key.
