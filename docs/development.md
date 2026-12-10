@@ -383,6 +383,23 @@ matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZMON_
 to test another build. Test hooks: `ZMON_PS_BIN=/abs/path` runs that program instead of
 `/bin/ps`; `ZMON_INSPECT_DELAY_MS=N` makes each inspector read wait N ms.
 
+The screen tests must give the same result on a busy Mac (load average 20 to 40). Rules
+for new checks:
+
+- Judge only processes the test starts, found by PID. Another busy process can outrank
+  a test's CPU burner or disk writer, so assert "on screen", not "first row".
+- Time against something in the same run: a test hook's delay ("at once" is under half
+  of it) or a smaller run of the same work. Not against a fixed limit.
+- Wait for the whole state you assert, not for one marker: tmux can take in a large
+  frame in parts, and a child process or thread can finish a moment after the screen
+  says so.
+- Compare two tools read seconds apart with a tolerance for the change in between and
+  for zmon's rounding.
+- Run a newly built helper binary once before you time it: macOS checks a new binary on
+  its first run.
+- A background-priority process gets almost no CPU when normal work fills the E cores.
+  The P/E check then fails with "under 5% CPU for 10 s"; that is the load, not zmon.
+
 ## Later ideas
 
 Tabs (the scan can move to one), Git integration, cleanup actions. Not started.
