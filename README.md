@@ -124,7 +124,8 @@ act as commands.
   before 60 s of history, the left part is empty. A value above 0 shows at least one
   dot; a sample that could not be read shows a dim `?`.
 - Colors: CPU is green, yellow at 50% or more, red at 75% or more (each cell by its
-  higher value); E and P use the same. Memory is blue, swap magenta. List CPU cells use
+  higher value); P uses the same. E is green, yellow from 80%, red from 95%, so red
+  means the E-cores are full and background work waits. Memory is blue, swap magenta. List CPU cells use
   the same colors. Disk busy: green, yellow from 60%, red from 100%. `WAIT`: yellow
   from 100 ms, red from 500 ms. MB/s (list and `DISK io`): yellow from 10, red from 100.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
@@ -938,7 +939,9 @@ name, and an empty network view. Columns: PID and USER on every visible row matc
 which columns remain at 100, 80, 60, 40, 33, 30, and 24 columns (the frame takes 3
 from 30) and in the tree at 90. Names: an ad hoc signed copy of `/bin/sleep` under a
 39-character name shown in full in the Selected panel title and its list row at 104
-columns.
+columns. E colors, at 140 columns in an ANSI capture: the E share green below 80%, yellow
+below 95%, red from 95%, and P by the CPU colors, now and with six background-priority
+`yes` processes (E at least 95%, red).
 
 Details panels, on disposable processes with synthetic arguments: `/bin/sh -c` with a
 580-character script and two more arguments, and the fixture started with `exec -a` under

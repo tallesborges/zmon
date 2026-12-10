@@ -285,6 +285,19 @@ io_pair :: proc(mbs: f64) -> Pair {
 	return .None
 }
 
+// E-core load: green, yellow from 80%, red from 95%. In normal use the E-cores often
+// pass the CPU thresholds (50%, 75%) with nothing wrong, so red here means "the E-cores
+// are full and background work waits".
+e_pair :: proc(v: f64) -> Pair {
+	switch {
+	case v >= 95:
+		return .Hot
+	case v >= 80:
+		return .Warn
+	}
+	return .Ok
+}
+
 // "E 100% · P 6%" (or "E100 P6" with short), "" when the split is not known.
 ep_segs :: proc(app: ^App, v: ^Band_Values, short := false) -> []Seg {
 	sp := v.split
@@ -293,9 +306,9 @@ ep_segs :: proc(app: ^App, v: ^Band_Values, short := false) -> []Seg {
 	}
 	dim := nc.A_DIM
 	if short {
-		return part({"E", dim}, {fmt.tprintf("%.0f", sp.e), nc.A_BOLD | attr_of(app, cpu_pair(sp.e))}, {" P", dim}, {fmt.tprintf("%.0f", sp.p), nc.A_BOLD | attr_of(app, cpu_pair(sp.p))})
+		return part({"E", dim}, {fmt.tprintf("%.0f", sp.e), nc.A_BOLD | attr_of(app, e_pair(sp.e))}, {" P", dim}, {fmt.tprintf("%.0f", sp.p), nc.A_BOLD | attr_of(app, cpu_pair(sp.p))})
 	}
-	return part({"E ", dim}, {fmt.tprintf("%.0f%%", sp.e), nc.A_BOLD | attr_of(app, cpu_pair(sp.e))}, {fmt.tprintf(" %s ", app.g.dot), dim}, {"P ", dim}, {fmt.tprintf("%.0f%%", sp.p), nc.A_BOLD | attr_of(app, cpu_pair(sp.p))})
+	return part({"E ", dim}, {fmt.tprintf("%.0f%%", sp.e), nc.A_BOLD | attr_of(app, e_pair(sp.e))}, {fmt.tprintf(" %s ", app.g.dot), dim}, {"P ", dim}, {fmt.tprintf("%.0f%%", sp.p), nc.A_BOLD | attr_of(app, cpu_pair(sp.p))})
 }
 
 // The E and P rows right of the CPU tile's number: "E 100%" and "P   6%", each with a
@@ -311,12 +324,13 @@ draw_ep_rows :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 	for cl in 0 ..< 2 {
 		e := cl == 0
 		pct := e ? sp.e : sp.p
+		level := e ? e_pair : cpu_pair
 		put(app, y + cl, x, e ? "E " : "P ", w, nc.A_DIM)
 		if pct < 0 {
 			put(app, y + cl, x + 2, fit("-", 4, right = true), w - 2, nc.A_DIM)
 			continue
 		}
-		put(app, y + cl, x + 2, fit(fmt.tprintf("%.0f%%", pct), 4, right = true), w - 2, nc.A_BOLD | attr_of(app, cpu_pair(pct)))
+		put(app, y + cl, x + 2, fit(fmt.tprintf("%.0f%%", pct), 4, right = true), w - 2, nc.A_BOLD | attr_of(app, level(pct)))
 		if !per_core {
 			continue
 		}
@@ -327,7 +341,7 @@ draw_ep_rows :: proc(app: ^App, y, x, w: int, v: ^Band_Values) {
 			}
 			c := sp.core[i]
 			k := clamp(int(c / 100 * 8 + 0.5), 0, 8)
-			attr := k > 0 ? attr_of(app, on_track(cpu_pair(c))) : attr_of(app, .Track)
+			attr := k > 0 ? attr_of(app, on_track(level(c))) : attr_of(app, .Track)
 			put(app, y + cl, cx, low[k], 1, attr)
 			cx += 1
 		}

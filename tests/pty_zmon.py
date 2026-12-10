@@ -1679,6 +1679,41 @@ def ps_user(pid):
     return subprocess.run(["ps", "-o", "user=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
 
 
+def e_color_checks():
+    """The E share's color: green, yellow from 80%, red from 95% (P keeps the CPU colors:
+    yellow from 50%, red from 75%). Checked now, then with six background-priority yes
+    processes, which fill the E-cores."""
+    pfx = start(140, 30, "ecolor", env="-u NO_COLOR LANG=en_US.UTF-8")
+    want = lambda v, warn, hot: "fg31" if v >= hot else "fg33" if v >= warn else "fg32"
+    yes = []
+
+    def check(label):
+        s = wait_for(lambda s: len(s.splitlines()) > 3 and re.search(r"E +\d+%", s.splitlines()[1]) and re.search(r"P +\d+%", s.splitlines()[2]), timeout=4)
+        raw = tmux("capture-pane", "-e", "-p", "-t", "s")
+        st = styled(raw)
+        lines = [''.join(ch for ch, _ in r) for r in st]
+        got = []
+        for y, key, warn, hot in ((1, "E", 80, 95), (2, "P", 50, 75)):
+            m = re.search(key + r" +(\d+)%", lines[y]) if len(lines) > y else None
+            a = attrs_at(st, y, m.start(1), m.end(1) + 1) if m else None
+            got.append((key, m and int(m.group(1)), a is not None and m is not None and want(int(m.group(1)), warn, hot) in a))
+        record(f"ecolor: {label}: E green < 80%, yellow < 95%, red from 95%; P by the CPU colors", s is not None and all(ok for *_, ok in got), str([g[:2] for g in got]))
+        return got
+
+    try:
+        check("now")
+        yes = [subprocess.Popen(["taskpolicy", "-b", "/usr/bin/yes"], stdout=subprocess.DEVNULL) for _ in range(6)]
+        time.sleep(3)
+        got = check("E-cores full (6 background yes)")
+        record("ecolor: with 6 background yes the E share is at least 95% (red)", got[0][1] is not None and got[0][1] >= 95, str(got[0][:2]))
+        keys("q")
+        exited(pfx)
+    finally:
+        for p in yes:
+            p.kill()
+            p.wait()
+
+
 def long_name_checks():
     """A process whose executable name is longer than the 31 bytes of proc_pidinfo: zmon
     shows the executable's full name (an ad hoc signed copy of /bin/sleep under a long
@@ -4415,6 +4450,7 @@ def main():
     demo_end_check()
     column_checks()
     long_name_checks()
+    e_color_checks()
     inspector_checks()
     width_checks()
     details_body_checks()
