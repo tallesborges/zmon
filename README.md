@@ -102,11 +102,11 @@ act as commands.
   of the second. Operations overlap, so busy can pass 100%. It is the whole disk; it
   does not say which process caused it, and it cannot see throttled I/O.
 - Wait and disk per process: `proc_pid_rusage(RUSAGE_INFO_V4)`, the same call that
-  gives CPU time and memory. `WAIT/s` is the time per second the process was ready to
+  gives CPU time and memory. `WAIT` is the time per second the process was ready to
   run but had no core: the change in `ri_runnable_time` (which includes the time on a
   core) less the change in CPU time. Several threads can wait at once, so it can pass
-  1 s. `READ/s` and `WRITE/s` are `ri_diskio_bytesread` and `ri_diskio_byteswritten`
-  per second, in MB (10^6 bytes). Each rate uses that process's own two reading times.
+  1 s. `DISK` is `ri_diskio_bytesread` plus `ri_diskio_byteswritten` per second, in MB
+  (10^6 bytes); the Selected panel shows read and write apart. Each rate uses that process's own two reading times.
   macOS only answers for your own processes: another user's or root's (`mds_stores`,
   `WindowServer`, `kernel_task`) show `·`, and the ps fallback has no such values.
 - Memory used, as Activity Monitor counts it: (anonymous - purgeable + wired +
@@ -123,7 +123,7 @@ act as commands.
   dot; a sample that could not be read shows a dim `?`.
 - Colors: CPU is green, yellow at 50% or more, red at 75% or more (each cell by its
   higher value); E and P use the same. Memory is blue, swap magenta. List CPU cells use
-  the same colors. Disk busy: green, yellow from 60%, red from 100%. `WAIT/s`: yellow
+  the same colors. Disk busy: green, yellow from 60%, red from 100%. `WAIT`: yellow
   from 100 ms, red from 500 ms. MB/s (list and `DISK io`): yellow from 10, red from 100.
 - Without a UTF-8 locale (rare: zmon tries `C.UTF-8` and `en_US.UTF-8` first), a cell
   prints `.`, `:`, or `#` by how many of its dots are set.
@@ -537,9 +537,9 @@ Layout (P3 with a Selected panel), live:
   …
 ╰──────────────────────────╯╰──────────────────────────╯╰──────────────────────────╯╰──────────────────────────╯╰──────────────────────────╯
 ╭─ 1 Processes   2 Disk ─────────────────────────────────────────────────────────────────────────────────────────────────── 842 processes ─╮
-│ PROCESS                                                               PID USER     CPU ↓ WAIT/s READ/s WRITE/s    MEM                 UP │
-│▌node                                                                27831 someone    1.9  704ms   8.2M    0.2M   147M █████████▎      2d │
-│ mds_stores                                                            512 _mds_sto   9.1      ·      ·       · R 340M ██▏             2d │
+│ PROCESS                                                                       PID USER     CPU ↓   WAIT   DISK    MEM                 UP │
+│▌node                                                                        27831 someone    1.9  704ms   8.4M   147M █████████▎      2d │
+│ mds_stores                                                                    512 _mds_sto   9.1      ·      · R 340M ██▏             2d │
   …
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ node  pid 27831 ──────────────────────────────────────────────────────────────────────────────────────────────────────────── i inspect ─╮
@@ -609,14 +609,14 @@ Layout (P3 with a Selected panel), live:
   where it can.
 - Search `enter` selects the process in the current view: in the list it moves to its
   row; in the tree its ancestors expand.
-- Rows: a 1-column gutter, the name, PID and USER, CPU%, WAIT/s, READ/s, WRITE/s, MEM, a
-  memory bar, UP:
+- Rows: a 1-column gutter, the name, PID and USER, CPU%, WAIT, DISK, MEM, a memory bar,
+  UP:
 
   ```
-   PROCESS                    PID USER      CPU% WAIT/s READ/s WRITE/s  MEM ↓                 UP
-  ▌Brave Origin Helper (Ape  1005 someone     14    6ms      0       0   1.2G ████████████    3h
-   OrbStack Helper           1139 someone    0.4   28ms   0.5M     36M   676M ██████▌         3h
-   WindowServer               408 _windows    47      ·      ·       · R 230M ██▎             6d
+   PROCESS                            PID USER      CPU%   WAIT   DISK  MEM ↓                 UP
+  ▌Brave Origin Helper (Aperitif R   1005 someone     14    6ms          1.2G ████████████    3h
+   OrbStack Helper                   1139 someone    0.4   28ms    37M   676M ██████▌         3h
+   WindowServer                       408 _windows    47      ·      · R 230M ██▎             6d
   ```
 
 - Selection: a quiet band (256-color gray 237) across the row, bold text, and a blue
@@ -631,22 +631,23 @@ Layout (P3 with a Selected panel), live:
   an RSS value is dim. In the tree the bar is the tree memory (footprint, or RSS when no
   member has a footprint; a `≥` partial total still gets its bar), and `kernel_task`
   and `launchd` get none, so the scale stays useful. Bars come after the numbers: they
-  are left out first when the pane narrows (about 60 columns and below), before PID and
-  USER.
+  are left out first when the pane narrows (below about 76 columns with WAIT and DISK,
+  about 60 without), before PID and USER.
 - PID and USER (the effective owner; names looked up once per UID with `getpwuid_r`,
   the number when there is no name; cut to 8 characters, other users dimmed) follow the
-  name, and WAIT/s, READ/s, WRITE/s follow CPU%. As the pane narrows, USER goes first
-  (below about 74 columns in the list), then those three (below about 65), then PID
-  (below about 30, or 33 in the frame). Both are in the Selected panel (or the
+  name, and WAIT and DISK follow CPU%. As the pane narrows, USER goes first (below
+  about 66 columns in the list), then WAIT and DISK (below about 57), then PID (below
+  about 30, or 33 in the frame). Both are in the Selected panel (or the
   detail line: `pid 1 · … · user root`) and in the inspector. The frame takes 3 columns
   (2 borders and a blank one at the right), so each step comes 3 columns sooner.
-- Columns: CPU% (percent of one core, like `top`; can pass 100), WAIT/s (`0`, `4ms`,
-  `709ms`, `1.2s`: time ready to run with no free core, per second; yellow from 100 ms,
-  red from 500 ms), READ/s and WRITE/s (disk MB per second, `0.4M`, `36M`; yellow from
-  10, red from 100), MEM (physical footprint, as Activity Monitor's Memory column), UP
-  (time since start). `·` in the three: macOS does not let you read that process
-  (another user's or root's); `-`: no second reading yet. They are not sort keys. Below
-  40 columns UP is dropped; the Selected panel or detail line still has it.
+- Columns: CPU% (percent of one core, like `top`; can pass 100), WAIT (`4ms`, `709ms`,
+  `1.2s`: time ready to run with no free core, per second; yellow from 100 ms, red from
+  500 ms), DISK (disk MB read and written per second, `0.4M`, `36M`, `1141M`; yellow
+  from 10, red from 100), MEM (physical footprint, as Activity Monitor's Memory
+  column), UP (time since start). WAIT and DISK are empty when calm (below 0.5 ms or
+  0.05 MB/s), `·` when macOS does not let you read that process (another user's or
+  root's), and `-` before its second reading. Below 40 columns UP is dropped; the
+  Selected panel or detail line still has it.
 - The bottom line shows the selection: `pid · up · children · ppid · user`, plus `via ps: MEM
   is RSS, CPU over 5 s` for a process read by the ps fallback, or `metrics: no access`
   when CPU and memory cannot be read (`no access (ps failed)` when the last ps query
@@ -763,7 +764,7 @@ Demo fixture (same values as the Bubble Tea playground):
 
 - The top band: see Layouts.
 - Below 40 columns the list and the tree drop UP. Below 60 it indents 1 column per level, not 2.
-- Memory bars from about 60 columns (12 cells from 90); see Processes.
+- Memory bars from about 76 columns (12 cells from 90); see Processes.
 - Below 34 columns the demo table uses short headers (`MiB`, `1h Δ`) and drops units.
 - Below 20x3 the screen shows `WxH: too small`.
 
@@ -824,7 +825,8 @@ frame under them with the views and the process count, no demo data, no scan row
 starting no hidden scan thread, CPU and its peak in 0..100, the E and P shares in
 0..100 that, weighted by `hw.perflevelN.logicalcpu`, give the total within 3 points,
 `DISK io` with a busy percent, `read N.NN ms` or `no reads`, and R and W MB/s, the
-`WAIT/s READ/s WRITE/s` header between CPU and MEM, MEM total equal to
+`WAIT DISK` header between CPU and MEM with empty cells (never `0`) for calm rows, MEM
+total equal to
 `hw.memsize`, MEM used within 1 GiB of an independent `vm_stat` reading, MEM % equal to
 used / total and within 3 points of `vm_stat`, the meter filled to the percent, swap
 equal to `sysctl vm.swapusage`, its scale equal to the swap file size in whole GiB, the
@@ -920,8 +922,8 @@ bottom edge, the pane filled), pairs side by side from 80 and stacked below, the
 age form, the tab row, the arguments, both paths in full, the cpu time split, the
 footer's short form, the Kinds bar and legend, middle-cut file names that keep the file
 name, and an empty network view. Columns: PID and USER on every visible row matching
-`ps`, `root` for launchd (`user root` in the panel) with `·` in WAIT/s, READ/s, and
-WRITE/s and `wait, disk: no access (root)` in the panel, the WindowServer user, and
+`ps`, `root` for launchd (`user root` in the panel) with `·` in WAIT and DISK and
+`wait, disk: no access (root)` in the panel, the WindowServer user, and
 which columns remain at 100, 80, 60, 40, 33, 30, and 24 columns (the frame takes 3
 from 30) and in the tree at 90.
 

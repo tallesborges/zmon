@@ -271,7 +271,12 @@ def live_checks():
     io_rows = [lines[r][4 * 28 + 2:].rstrip(" │") for r in (1, 2, 3)] if len(lines) > 4 else []
     record("live: DISK io: R and W MB/s beside the number", len(io_rows) == 3 and re.search(r"R +\d+(\.\d)?$", io_rows[0]) is not None and re.search(r"W +\d+(\.\d)?$", io_rows[1]) is not None and io_rows[2].endswith("MB/s"), str(io_rows))
     hdr = next((unframe(l) for l in lines if unframe(l).startswith(" PROCESS ")), "")
-    record("live: the list has WAIT/s, READ/s, WRITE/s between CPU and MEM", re.search(r"CPU(%| ↓) +WAIT/s +READ/s +WRITE/s +MEM", hdr) is not None, hdr)
+    record("live: the list has WAIT and DISK between CPU and MEM", re.search(r"CPU(%| ↓) +WAIT +DISK +MEM", hdr) is not None, hdr)
+    body = [unframe(l) for l in lines]
+    hi = next((i for i, l in enumerate(body) if l.startswith(" PROCESS ")), None)
+    end = next((i for i in range(hi + 1, len(body)) if body[i].startswith("╰")), len(body)) if hi is not None else 0
+    cells = [io_cells(body, i) for i in range(hi + 1, end) if body[i].strip()] if hi is not None else []
+    record("live: WAIT and DISK cells are empty when calm, never 0; · or a value otherwise", cells and all(c is not None and all(v == "" or v in ("·", "-") or re.fullmatch(r"\d+(\.\d)?(ms|s|M|G)", v) for v in c) for c in cells) and any(c == ("", "") for c in cells), str(cells[:6]))
     keys("s")  # scan is hidden: s does nothing
     time.sleep(0.4)
     record("live: s starts no hidden scan", "SCAN" not in cap() and threads(pfx) == 1, str(threads(pfx)))
@@ -407,12 +412,38 @@ def norm(line):
     return BAR_RUN.sub("", line)
 
 
+IO_HDR = re.compile(r"(WAIT(?: ↓)?) +(DISK(?: ↓)?)")
+
+
+def io_span(lines):
+    """Columns [a, b) of the WAIT and DISK cells, from the list header; None without them.
+    WAIT and DISK are 7 columns each, right-aligned; their cells can be empty."""
+    for l in lines:
+        if "PROCESS" in l and (m := IO_HDR.search(l)):
+            return m.end(1) - 7, m.end(2)
+    return None
+
+
+def strip_io(lines):
+    """The lines without the WAIT and DISK cells, so the other cells split as before."""
+    sp = io_span(lines)
+    return list(lines) if sp is None else [l[:sp[0]] + l[sp[1]:] for l in lines]
+
+
+def io_cells(lines, i):
+    """(wait, disk) cell text of row i, stripped; None without the columns."""
+    sp = io_span(lines)
+    if sp is None:
+        return None
+    cell = lines[i].ljust(sp[1])[sp[0]:sp[1]]
+    return cell[:7].strip(), cell[7:].strip()
+
+
 def row(screen, name):
     """Cells of the first tree row named `name`: (indent, cpu, mem, up)."""
-    for line in map(norm, (screen or "").splitlines()[2:]):
+    for line in map(norm, strip_io((screen or "").splitlines())[2:]):
         # PID and USER sit between the name and CPU when the pane is wide enough.
-        # WAIT/s, READ/s, and WRITE/s sit between CPU and MEM when the name keeps room.
-        m = re.match(r"^( *)[▾▸ ] (\S+)(?: +(\d+) +([A-Za-z_][\w.-]*))? +(\S+)(?: +\S+ +\S+ +\S+(?= +(?:R )?\S+))? +((?:R )?\S+)(?: +(\S+))?\s*$", line)
+        m = re.match(r"^( *)[▾▸ ] (\S+)(?: +(\d+) +([A-Za-z_][\w.-]*))? +(\S+) +((?:R )?\S+)(?: +(\S+))?\s*$", line)
         if m and m.group(2) == name:
             return len(m.group(1)), m.group(5), m.group(6), m.group(7)
     return None
@@ -446,11 +477,11 @@ def to_bytes(v):
 def list_rows(lines):
     """(name, cpu, mem) of each flat-list row (100 cols: name, CPU, MEM, UP), from the
     line after the header to the detail line."""
-    lines = [unframe(l) for l in lines]
+    lines = strip_io([unframe(l) for l in lines])
     h = next((i for i, l in enumerate(lines) if l.startswith(" PROCESS ")), None)
     if h is None:
         return None, []
-    has_pid, has_user, has_io = " PID " in lines[h], " USER " in lines[h], " WAIT/s " in lines[h]
+    has_pid, has_user = " PID " in lines[h], " USER " in lines[h]
     out = []
     for l in lines[h + 1:]:
         if l.startswith("pid ") or l.startswith("╰") or l.startswith("╭"):
@@ -458,8 +489,6 @@ def list_rows(lines):
         parts = norm(l).split()
         if len(parts) >= 5 and parts[-3] == "R":  # RSS from the ps fallback: "R 232M"
             parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
-        if has_io and len(parts) >= 7:  # drop WAIT/s, READ/s, WRITE/s (between CPU and MEM)
-            parts = parts[:-5] + parts[-2:]
         if len(parts) >= 4 + has_pid + has_user:
             rest = parts[:-3]
             user = rest.pop() if has_user else None
@@ -509,17 +538,17 @@ def sort_checks():
         lines, sel = cap_marked()
         save("sort-start", "\n".join(lines))
         h, rows = list_rows(lines)
-        record("sort: starts as a flat list, MEM ↓ in the header", h is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT/s +READ/s +WRITE/s +)?MEM ↓ +UP", lines[h]) is not None
+        record("sort: starts as a flat list, MEM ↓ in the header", h is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", lines[h]) is not None
                and not any(re.match(r"^ *[▸▾] ", l) for l in lines[h + 1:]) and "t tree" in lines[-1], lines[h] if h is not None else "")
         # The start screen can be a refresh after the first rank, so check the order right
         # after m (same key: reranks now).
-        _, mrows, tries = sort_now("m", r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT/s +READ/s +WRITE/s +)?MEM ↓ +UP", 1)
+        _, mrows, tries = sort_now("m", r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", 1)
         record("sort: m ranks by MEM at once, highest first, unknown last", len(mrows) > 10 and ordered([r[2] for r in mrows], to_bytes), f"{tries} tries: {[r[2] for r in mrows][:12]}")
         record("sort: selection starts on the top row", sel is not None and h is not None and sel == h + 1, f"{sel} vs {h}")
 
         # c ranks at once. The values refresh each second but the order only every 5 s, so
         # the CPU column is in order only until the next refresh: retry if one came first.
-        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT/s +READ/s +WRITE/s +)?MEM +UP", 1)
+        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
         save("sort-cpu", "\n".join(lines))
         record("sort: c sorts by CPU at once, unknown last", ordered([r[1] for r in rows], float), f"{tries} tries: {[r[1] for r in rows][:12]}")
         record("sort: c does not start or show a scan", "SCAN" not in lines[0] and threads(pfx) == 1)
@@ -552,7 +581,7 @@ def sort_checks():
         s = wait_for(lambda s: (_r := list_rows(s.splitlines())[1]) and _r[0][0] == "yes", timeout=1)
         record("sort: reranked 5 s after the last j (burner first)", s is not None, str(list_rows(cap().splitlines())[1][:1]))
         burner.kill()
-        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT/s +READ/s +WRITE/s +)?MEM +UP", 1)
+        lines, rows, tries = sort_now("c", r"PROCESS +(?:PID +(?:USER +)?)?CPU ↓ +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM +UP", 1)
         record("sort: c again (same key) reranks at once", ordered([r[1] for r in rows], float), f"{tries} tries")
 
         s = goto_pid(kid)
@@ -568,7 +597,7 @@ def sort_checks():
         line = tree_line(s, "sleep") or ""
         record("sort: t shows the tree, same process, ancestors expanded", s is not None and d is not None and d[0] == kid and len(line) - len(line.lstrip()) > 0, str(d))
         keys("m")
-        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT/s +READ/s +WRITE/s +)?TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE MEM ↓ +UP", s) is not None and tree_line(s, "sleep") is not None and tree_line(s, "zmon") is not None)
         lines = [norm(l) for l in (s or "").splitlines()]
         zi = next((i for i, l in enumerate(lines) if l == tree_line(s, "zmon")), -1)
         ki = next((i for i, l in enumerate(lines) if l == tree_line(s, "sleep")), -1)
@@ -601,7 +630,7 @@ def tree_checks():
         save("tree-start", s)
         d = detail(s)
         record("tree: t, then / PID enter selects zmon, ppid = runner shell", d is not None and d[:2] == (zmon, runner), f"{d} want {zmon}/{runner}")
-        record("tree: header", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT/s +READ/s +WRITE/s +)?TREE MEM ↓ +UP", s) is not None and "t list" in s)
+        record("tree: header", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE MEM ↓ +UP", s) is not None and "t list" in s)
 
         keys("h")  # zmon is a leaf: h goes to the parent
         s = wait_for(lambda s: (d := detail(s)) is not None and d[0] == runner)
@@ -649,7 +678,7 @@ def tree_checks():
         record("tree: kernel_task self '-' and CPU '-' (unknown, not 0)", s is not None and tree_detail(s) is not None and tree_detail(s)[0] == "-" and r is not None and r[1] == "-", f"{r} {tree_detail(s)}")
 
         resize(34, 14)
-        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT/s +READ/s +WRITE/s +)?TREE ↓\s*│?$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
+        s = wait_for(lambda s: re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE ↓\s*│?$", s, re.M) is not None and (d := detail(s)) is not None and d[3] is not None)
         save("tree-34x14", s if s is not None else cap())
         record("tree: 34x14 drops UP, detail line keeps uptime", s is not None, "" if s else repr(cap()))
         keys("G")
@@ -1001,11 +1030,10 @@ def sel_cells():
     lines, sel = cap_marked()
     if sel is None:
         return None
+    lines = strip_io(lines)
     parts = norm(lines[sel]).split()
     if len(parts) >= 5 and parts[-3] == "R":
         parts = parts[:-3] + ["R " + parts[-2], parts[-1]]
-    if any(" WAIT/s " in l for l in lines) and len(parts) >= 7:  # drop WAIT/s, READ/s, WRITE/s
-        parts = parts[:-5] + parts[-2:]
     return (" ".join(parts[:-3]), parts[-3], parts[-2], parts[-1]) if len(parts) >= 4 else None
 
 
@@ -1187,8 +1215,8 @@ def tree_detail(screen):
 def fam_lines(screen):
     """(indent, marker, tree mem) of each zqx-fam row, top to bottom."""
     out = []
-    for line in map(norm, (screen or "").splitlines()):
-        m = re.match(r"^( *)([▾▸ ]) zqx-fam(?: +\d+ +[A-Za-z_][\w.-]*)? +(\S+)(?: +\S+ +\S+ +\S+(?= +(?:R )?\S+ +\S+\s*$))? +((?:R )?\S+) +\S+\s*$", line)
+    for line in map(norm, strip_io((screen or "").splitlines())):
+        m = re.match(r"^( *)([▾▸ ]) zqx-fam(?: +\d+ +[A-Za-z_][\w.-]*)? +(\S+) +((?:R )?\S+) +\S+\s*$", line)
         if m:
             out.append((len(m.group(1)), m.group(2), m.group(4)))
     return out
@@ -1263,7 +1291,7 @@ def tree_mem_checks():
 
         keys("t")  # back to the list: memory per process again
         s = wait_for(lambda s: "t tree" in s)
-        record("treemem: list shows MEM per process, no tree detail", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT/s +READ/s +WRITE/s +)?MEM ↓ +UP", s) is not None and tree_detail(s) is None)
+        record("treemem: list shows MEM per process, no tree detail", s is not None and re.search(r"PROCESS +(?:PID +(?:USER +)?)?CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", s) is not None and tree_detail(s) is None)
         keys("q")
         exited(pfx)
     finally:
@@ -1599,7 +1627,7 @@ def column_checks():
         kid = read(pfx + ".kid")
         lines, _ = cap_marked()
         h, rows = list_rows(lines)
-        record("cols: 100 cols list header has PID and USER", h is not None and re.search(r"PROCESS +PID +USER +CPU% +(?:WAIT/s +READ/s +WRITE/s +)?MEM ↓ +UP", lines[h]) is not None, lines[h] if h is not None else "")
+        record("cols: 100 cols list header has PID and USER", h is not None and re.search(r"PROCESS +PID +USER +CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?MEM ↓ +UP", lines[h]) is not None, lines[h] if h is not None else "")
         bad = [r for r in rows if r[3] is not None and ps_user(r[3]) and ps_user(r[3])[:8] != r[4]]
         record("cols: every visible row's USER matches ps (first 8 characters)", rows and not bad, f"{len(rows)} rows, mismatches {[(r[3], r[4]) for r in bad][:3]}")
         goto_pid(kid)
@@ -1612,9 +1640,8 @@ def column_checks():
         record("cols: launchd (PID 1) is root", ld and ld[0][4] == "root" and re.search(r"\buser root\b", (detail(s) or ("",) * 5)[4]) is not None, str(ld[:1] and ld[0][3:]))
         wait_for(lambda s: "wait, disk: no access (root)" in s, timeout=7)  # after the first ps reading
         lines, sel = cap_marked()
-        cells = norm(lines[sel]).split() if sel is not None else []
-        io = cells[-6:-3] if len(cells) >= 8 and cells[-3] == "R" else cells[-5:-2]
-        record("cols: launchd (root): WAIT/s, READ/s, WRITE/s are · (not readable), and the panel says so", io == ["·", "·", "·"] and "wait, disk: no access (root)" in cap() and "wait ·   disk ·" in cap(), f"{io} {(detail(cap()) or ('',) * 5)[4][:120]}")
+        io = io_cells(lines, sel) if sel is not None else None
+        record("cols: launchd (root): WAIT and DISK are · (not readable), and the panel says so", io == ("·", "·") and "wait, disk: no access (root)" in cap() and "wait ·   disk ·" in cap(), f"{io} {(detail(cap()) or ('',) * 5)[4][:120]}")
         ws = subprocess.run(["pgrep", "-x", "WindowServer"], capture_output=True, text=True).stdout.split()
         if ws:
             goto_pid(int(ws[0]))
@@ -1631,7 +1658,7 @@ def column_checks():
             record(f"cols: {wd} cols: PID {'kept' if want_pid else 'dropped'}, USER {'kept' if want_user else 'dropped'}", s is not None, hl)
         resize(90, 30)
         keys("t")
-        s = wait_for(lambda s: re.search(r"PROCESS +PID +USER +CPU% +(?:WAIT/s +READ/s +WRITE/s +)?TREE(?: MEM)? ↓", s) is not None, timeout=2)
+        s = wait_for(lambda s: re.search(r"PROCESS +PID +USER +CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE(?: MEM)? ↓", s) is not None, timeout=2)
         record("cols: tree at 90 cols keeps PID and USER", s is not None, next((unframe(l) for l in cap().splitlines() if unframe(l).startswith(" PROCESS")), ""))
         keys("q")
         exited(pfx)
@@ -2716,7 +2743,7 @@ def selected_checks():
         save("sel-tree-104", s if s is not None else cap())
         sp = selected_panel(s) if s else None
         record("sel: tree: same process; second row adds self · desc none · tree", sp is not None and re.search(r"self (\S+) · desc none · tree (\S+)$", sp[2][1]) is not None, sp and sp[2][1])
-        record("sel: tree: header TREE MEM inside the frame", s is not None and re.search(r"^│ PROCESS +PID +USER +CPU% +(?:WAIT/s +READ/s +WRITE/s +)?TREE MEM ↓", s, re.M) is not None, "")
+        record("sel: tree: header TREE MEM inside the frame", s is not None and re.search(r"^│ PROCESS +PID +USER +CPU% +(?:WAIT(?: ↓)? +DISK(?: ↓)? +)?TREE MEM ↓", s, re.M) is not None, "")
         keys("h")
         s = wait_for(lambda s: (sp := selected_panel(s)) is not None and sp[1] == runner, timeout=2)
         sp = selected_panel(s) if s else None
@@ -4074,14 +4101,14 @@ def bar_of(line, start, width):
 
 def list_layout(header, cols):
     """Column starts of a list header with a gutter: name at 1, then PID, USER, CPU,
-    WAIT/s READ/s WRITE/s, MEM, the bar, UP (the widths zmon uses)."""
+    WAIT and DISK, MEM, the bar, UP (the widths zmon uses)."""
     wide = cols >= 40
     cpu_w, mem_w, up_w = (6, 7, 6) if wide else (5, 7, 0)
     if "TREE" in header:
         mem_w = 11 if wide else 8
     name_w = cols - 1 - cpu_w - mem_w - up_w
     pid_w = 6 if name_w - 6 >= 12 else 0
-    io_w = 22 if pid_w and name_w - 6 - 22 >= 14 else 0
+    io_w = 14 if pid_w and name_w - 6 - 14 >= 14 else 0
     user_w = 9 if io_w and name_w - 6 - io_w - 9 >= 14 else 0
     name_w -= pid_w + io_w + user_w
     want = 13 if cols >= 90 else 9
@@ -4185,10 +4212,10 @@ def polish_checks():
                and "dim" in (attrs_at(st, kt, L["cpu"], L["cpu"] + L["cpu_w"]) or set()), "")
         keys("t")
         # Widths: bars only while the numbers keep room.
-        for wd, bar_w, pid in ((64, 8, True), (40, 0, True), (30, 0, False)):
+        for wd, bar_w, pid in ((76, 8, True), (40, 0, True), (30, 0, False)):
             resize(wd, 30)
             s = wait_for(lambda s: (hl := next((l for l in ul(s) if l.startswith(" PROCESS")), None)) is not None and len(hl) <= wd and (" PID" in hl) == pid
-                         and "MEM ↓" in hl and (" USER" in hl) == (wd >= 74), timeout=3)
+                         and "MEM ↓" in hl and (" USER" in hl) == (wd >= 66), timeout=3)
             lines = ul(s or cap())
             save(f"polish-list-{wd}", "\n".join(lines))
             hi = next((i for i, l in enumerate(lines) if l.startswith(" PROCESS")), None)
