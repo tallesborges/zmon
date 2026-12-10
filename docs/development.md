@@ -380,7 +380,9 @@ Python walk. It checks progress, 4 workers, navigation during a scan (on `--demo
 the `x cancel` hint, `c` not cancelling, `x` cancelling with frozen partial counts,
 restart, and `q`/`ctrl-c` mid-scan. `taskpolicy -a`
 matters: in a background QoS class each 2 ms sleep takes about 50 ms. Set `ZMON_BIN`
-to test another build. Test hooks: `ZMON_PS_BIN=/abs/path` runs that program instead of
+to test another build. Group names as arguments run only those groups
+(`uv run tests/pty_zmon.py sort_checks pe_checks`); each group's checks follow its
+`== <group>` line. Test hooks: `ZMON_PS_BIN=/abs/path` runs that program instead of
 `/bin/ps`; `ZMON_INSPECT_DELAY_MS=N` makes each inspector read wait N ms.
 
 The screen tests must give the same result on a busy Mac (load average 20 to 40). Rules

@@ -4559,9 +4559,8 @@ def polish_checks():
             pass
 
 
-def main():
-    setup()
-
+def demo_checks():
+    """The --demo fixture: layout, keys, exits, the C locale, and the curses library."""
     pfx = start(100, 30, "wide", args=DEMO)
     s = wait_for("1H CHANGE")
     save("100x30", s)
@@ -4632,34 +4631,51 @@ def main():
     curses_syms = [l for l in nm.splitlines() if "(undefined)" in l and any(k in l for k in ("initscr", "wgetch", "mvwaddstr", "endwin", "keypad"))]
     record("curses symbols bind to libncursesw", len(curses_syms) == 5 and all("(from libncursesw)" in l for l in curses_syms), str(len(curses_syms)))
 
-    live_checks()
-    sort_checks()
-    tree_checks()
-    tree_mem_checks()
-    ps_fake_checks()
-    ps_real_checks()
-    search_checks()
-    end_checks()
-    demo_end_check()
-    column_checks()
-    long_name_checks()
-    e_color_checks()
-    pe_checks()
-    mem_disk_color_checks()
-    inspector_checks()
-    width_checks()
-    details_body_checks()
-    boundary_checks()
-    disk_checks()
-    nav_checks()
-    cache_checks()
-    files_checks()
-    scope_checks()
-    selected_checks()
-    net_checks()
-    slow_checks()
-    layout_checks()
-    polish_checks()
+
+GROUPS = (
+    "demo_checks",
+    "live_checks",
+    "sort_checks",
+    "tree_checks",
+    "tree_mem_checks",
+    "ps_fake_checks",
+    "ps_real_checks",
+    "search_checks",
+    "end_checks",
+    "demo_end_check",
+    "column_checks",
+    "long_name_checks",
+    "e_color_checks",
+    "pe_checks",
+    "mem_disk_color_checks",
+    "inspector_checks",
+    "width_checks",
+    "details_body_checks",
+    "boundary_checks",
+    "disk_checks",
+    "nav_checks",
+    "cache_checks",
+    "files_checks",
+    "scope_checks",
+    "selected_checks",
+    "net_checks",
+    "slow_checks",
+    "layout_checks",
+    "polish_checks",
+)
+
+
+def main():
+    """Every group in order, or only the groups named as arguments:
+    uv run tests/pty_zmon.py sort_checks pe_checks"""
+    names = sys.argv[1:] or list(GROUPS)
+    unknown = [n for n in names if n not in GROUPS]
+    if unknown:
+        sys.exit(f"unknown group {' '.join(unknown)}; groups: {' '.join(GROUPS)}")
+    setup()
+    for n in names:
+        print(f"== {n}", flush=True)
+        globals()[n]()
 
     tmux("kill-server", check=False)
     failed = [n for n, ok in RESULTS if not ok]
